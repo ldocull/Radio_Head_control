@@ -4,7 +4,8 @@
 use crate::iq;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::collections::VecDeque;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Wait this long before trying an input again that is not there or went away.
@@ -62,4 +63,322 @@ fn read_once(
         }
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------
+// Playing sound that arrives over the network
+// ---------------------------------------------------------------------
+
+/// Sound kept waiting, so that late packets do not leave holes: to begin with, and at most
+/// after running dry on a poor Wi-Fi. Seconds.
+const WAIT_MIN: f64 = 0.08;
+const WAIT_MAX: f64 = 0.4;
+
+/// Between the sound arriving from one sound card and the one that plays it. The two never
+/// run at exactly the same speed: the sound is stretched or squeezed by a hair (at most
+/// 0.3%) to keep the same amount waiting, instead of clicking now and then.
+pub struct Player {
+    buf: VecDeque<f32>,
+    rate: u32,
+    /// Where the next sample is, past the second in `buf`
+    pos: f64,
+    wait: f64,
+    /// Seconds waiting, averaged
+    fill: f64,
+    filling: bool,
+    steady: f64,
+    last: f32,
+    gain: f32,
+    pub volume: f32,
+}
+
+impl Default for Player {
+    fn default() -> Self {
+        Player {
+            buf: VecDeque::new(),
+            rate: 48_000,
+            pos: 0.0,
+            wait: WAIT_MIN,
+            fill: WAIT_MIN,
+            filling: true,
+            steady: 0.0,
+            last: 0.0,
+            gain: 0.0,
+            volume: 1.0,
+        }
+    }
+}
+
+impl Player {
+    fn waiting(&self) -> f64 {
+        self.buf.len() as f64 / self.rate as f64
+    }
+
+    pub fn push(&mut self, samples: impl Iterator<Item = f32>, rate: u32) {
+        if rate != self.rate {
+            self.buf.clear();
+            self.rate = rate.max(1000);
+            self.filling = true;
+        }
+        self.buf.extend(samples);
+        // Nobody is playing, or a stall's worth came at once: keep the newest
+        if self.waiting() > self.wait + 0.3 {
+            let keep = (self.wait * self.rate as f64) as usize;
+            self.buf.drain(..self.buf.len() - keep);
+            self.fill = self.wait;
+        }
+    }
+
+    /// Fill `out` (mono) for a sound card running at `rate`.
+    pub fn pull(&mut self, out: &mut [f32], rate: u32) {
+        let secs = out.len() as f64 / rate as f64;
+        if self.filling && self.waiting() >= self.wait {
+            self.filling = false;
+            self.fill = self.waiting();
+        }
+        self.fill += (self.waiting() - self.fill) * (secs / 2.0).min(1.0);
+        let stretch = ((self.fill - self.wait) * 0.03).clamp(-0.003, 0.003);
+        let step = self.rate as f64 / rate as f64 * (1.0 + stretch);
+        let ramp = 1.0 / (0.005 * rate as f32);
+        for o in out.iter_mut() {
+            while self.pos >= 1.0 && !self.buf.is_empty() {
+                self.buf.pop_front();
+                self.pos -= 1.0;
+            }
+            if !self.filling && self.buf.len() >= 4 {
+                // A smooth curve through four samples
+                let [a, b, c, d] = [0, 1, 2, 3].map(|i| self.buf[i]);
+                let x = self.pos as f32;
+                self.last = b
+                    + 0.5 * x * (c - a + x * (2.0 * a - 5.0 * b + 4.0 * c - d + x * (3.0 * (b - c) + d - a)));
+                self.pos += step;
+                self.gain = (self.gain + ramp).min(1.0);
+            } else {
+                if !self.filling {
+                    // Ran dry: keep more waiting from now on
+                    self.filling = true;
+                    self.wait = (self.wait * 1.5).min(WAIT_MAX);
+                    self.steady = 0.0;
+                }
+                self.gain = (self.gain - ramp).max(0.0);
+            }
+            *o = self.last * self.gain * self.volume;
+        }
+        // A minute without trouble: a little less waiting will do
+        self.steady += secs;
+        if self.steady > 60.0 {
+            self.steady = 0.0;
+            self.wait = (self.wait * 0.9).max(WAIT_MIN);
+        }
+    }
+}
+
+/// Names of the sound outputs, for Setup.
+pub fn output_devices() -> Vec<String> {
+    cpal::default_host()
+        .output_devices()
+        .map(|it| it.filter_map(|d| d.name().ok()).collect())
+        .unwrap_or_default()
+}
+
+/// Plays a `Player` on a sound output of one's choice, or on none.
+#[derive(Default)]
+pub struct Output {
+    pub player: Arc<Mutex<Player>>,
+    device: Option<String>,
+    problem: Arc<Mutex<String>>,
+    running: Arc<AtomicBool>,
+}
+
+impl Output {
+    /// Play on `device` ("" = the PC's default output); None stops.
+    pub fn set(&mut self, device: Option<&str>) {
+        if device == self.device.as_deref() {
+            return;
+        }
+        self.running.store(false, Ordering::SeqCst);
+        self.device = device.map(str::to_string);
+        self.problem = Arc::default();
+        let Some(device) = self.device.clone() else { return };
+        self.running = Arc::new(AtomicBool::new(true));
+        let (running, problem, player) =
+            (Arc::clone(&self.running), Arc::clone(&self.problem), Arc::clone(&self.player));
+        std::thread::spawn(move || {
+            while running.load(Ordering::SeqCst) {
+                if let Err(e) = play(&device, &player, &running, &problem) {
+                    *problem.lock().unwrap() = e;
+                }
+                let since = Instant::now();
+                while running.load(Ordering::SeqCst) && since.elapsed() < RETRY {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        });
+    }
+
+    /// What is wrong with it ("" = nothing)
+    pub fn problem(&self) -> String {
+        self.problem.lock().unwrap().clone()
+    }
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::SeqCst);
+    }
+}
+
+fn play(
+    name: &str,
+    player: &Arc<Mutex<Player>>,
+    running: &AtomicBool,
+    problem: &Mutex<String>,
+) -> Result<(), String> {
+    let host = cpal::default_host();
+    let device = if name.is_empty() {
+        host.default_output_device().ok_or("this PC has no sound output")?
+    } else {
+        host.output_devices()
+            .map_err(|e| e.to_string())?
+            .find(|d| d.name().is_ok_and(|n| n == name))
+            .ok_or_else(|| format!("sound output \"{}\" not found", name))?
+    };
+    let config = device.default_output_config().map_err(|e| e.to_string())?;
+    let (rate, ch) = (config.sample_rate().0, config.channels() as usize);
+    let failed = Arc::new(Mutex::new(None::<String>));
+    let mut mono = Vec::new();
+    macro_rules! stream {
+        ($t:ty, $conv:expr) => {{
+            let (player, failed) = (Arc::clone(player), Arc::clone(&failed));
+            device.build_output_stream(
+                &config.config(),
+                move |out: &mut [$t], _: &cpal::OutputCallbackInfo| {
+                    mono.resize(out.len() / ch, 0.0);
+                    player.lock().unwrap().pull(&mut mono, rate);
+                    for (frame, &v) in out.chunks_mut(ch).zip(&mono) {
+                        // Left and right; other speakers stay quiet
+                        for (i, s) in frame.iter_mut().enumerate() {
+                            *s = $conv(if i < 2 { v.clamp(-1.0, 1.0) } else { 0.0 });
+                        }
+                    }
+                },
+                move |e| *failed.lock().unwrap() = Some(e.to_string()),
+                None,
+            )
+        }};
+    }
+    let stream = match config.sample_format() {
+        cpal::SampleFormat::F32 => stream!(f32, |v: f32| v),
+        cpal::SampleFormat::I16 => stream!(i16, |v: f32| (v * 32767.0) as i16),
+        cpal::SampleFormat::I32 => stream!(i32, |v: f32| (v as f64 * 2147483647.0) as i32),
+        cpal::SampleFormat::U16 => stream!(u16, |v: f32| ((v + 1.0) * 32767.5) as u16),
+        f => return Err(format!("sound format {} not supported", f)),
+    }
+    .map_err(|e| e.to_string())?;
+    stream.play().map_err(|e| e.to_string())?;
+    problem.lock().unwrap().clear();
+    while running.load(Ordering::SeqCst) {
+        if let Some(e) = failed.lock().unwrap().take() {
+            return Err(e);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Ten minutes between two sound cards that differ by `ppm`, with packets up to `jitter`
+    /// seconds late. Returns (seconds of silence after the start, error of a 700 Hz tone in dB,
+    /// the most seconds waiting).
+    fn run(ppm: f64, jitter: f64, out_rate: u32) -> (f64, f64, f64) {
+        let mut p = Player::default();
+        let in_rate = 48_000.0 * (1.0 + ppm * 1e-6);
+        let (mut sent, mut n, mut seed) = (0u64, 0u64, 1u64);
+        let (mut silent, mut most) = (0.0, 0.0f64);
+        let mut out = [0.0f32; 441];
+        let mut tail = Vec::new();
+        let total = 600.0;
+        loop {
+            let now = n as f64 / out_rate as f64;
+            if now > total {
+                break;
+            }
+            // Packets of 10 ms that should have arrived by now
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let late = jitter * (seed >> 33) as f64 / (1u64 << 31) as f64;
+            while (sent + 480) as f64 / in_rate + late <= now {
+                p.push((sent..sent + 480).map(|i| ((i as f64 * 700.0 / 48_000.0).fract() * std::f64::consts::TAU).sin() as f32 * 0.5), 48_000);
+                sent += 480;
+            }
+            p.pull(&mut out, out_rate);
+            most = most.max(p.waiting());
+            if now > 20.0 {
+                silent += out.iter().filter(|v| v.abs() < 1e-9).count() as f64 / out_rate as f64;
+            }
+            if now > total - 0.5 {
+                tail.extend(out);
+            }
+            n += out.len() as u64;
+        }
+        // What is left after taking the best-fitting sine out
+        let fit = |f: f64| {
+            let (mut s, mut c, mut e, mut n) = (0.0, 0.0, 0.0, 0.0);
+            for (i, &v) in tail.iter().enumerate() {
+                // (faded in and out, so part cycles at the ends do not count)
+                let w = (i as f64 / tail.len() as f64 * std::f64::consts::PI).sin().powi(4);
+                let v = v as f64 * w;
+                n += w;
+                let (a, b) = (i as f64 * f / out_rate as f64 * std::f64::consts::TAU).sin_cos();
+                s += v * a;
+                c += v * b;
+                e += v * v / w.max(1e-12);
+            }
+            1.0 - 2.0 * (s * s + c * c) / n / e
+        };
+        let left = (-300..300).map(|k| fit(700.0 + k as f64 * 0.01)).fold(1.0, f64::min);
+        (silent, 10.0 * left.max(1e-12).log10(), most)
+    }
+
+    #[test]
+    fn two_sound_cards_stay_together() {
+        for (ppm, jitter, rate) in [(0.0, 0.0, 48_000), (200.0, 0.03, 44_100), (-200.0, 0.03, 48_000)] {
+            let (silent, err, most) = run(ppm, jitter, rate);
+            assert!(silent < 0.01, "{} ppm: {} s silent", ppm, silent);
+            assert!(err < -30.0, "{} ppm: tone error {} dB", ppm, err);
+            assert!(most < 0.2, "{} ppm: {} s waiting", ppm, most);
+        }
+    }
+
+    #[test]
+    fn a_stall_is_got_over() {
+        let mut p = Player::default();
+        let mut out = [0.0f32; 480];
+        let mut step = |p: &mut Player, packets: usize| {
+            for _ in 0..packets {
+                p.push(std::iter::repeat_n(0.5, 480), 48_000);
+            }
+            p.pull(&mut out, 48_000);
+            out[479]
+        };
+        for _ in 0..50 {
+            step(&mut p, 1);
+        }
+        assert!((step(&mut p, 1) - 0.5).abs() < 0.01);
+        // Nothing for half a second: silence, without a click
+        for _ in 0..50 {
+            step(&mut p, 0);
+        }
+        assert_eq!(step(&mut p, 0), 0.0);
+        // All of it at once: only a little is kept, so the sound is not late from then on
+        step(&mut p, 50);
+        for _ in 0..20 {
+            step(&mut p, 1);
+        }
+        assert!((step(&mut p, 1) - 0.5).abs() < 0.01 && p.waiting() < 0.25);
+        p.volume = 0.0;
+        assert_eq!(step(&mut p, 1), 0.0);
+    }
 }

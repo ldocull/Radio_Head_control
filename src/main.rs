@@ -329,6 +329,10 @@ struct ElecraftP3App {
     // Two PCs (remote.rs): the link to the base when this is the remote; sharing this PC's
     // radio when this is the base, and what its remote last wanted read from the radio
     link: remote::Link,
+    // The base's sound at the remote: on the speaker, and to programs such as WSJT-X
+    speaker: audio::Output,
+    feed: audio::Output,
+    out_devices: Vec<String>,
     base: remote::Base,
     base_wants: remote::Wants,
     iq_view: iq::IqView,
@@ -502,7 +506,9 @@ impl ElecraftP3App {
         let kx3_serial = Arc::clone(&kx3_active);
         let init_target = config.cat_target();
         let iq = iq::IqMonitor::new();
-        let link = remote::Link::new(iq.tap(), cc.egui_ctx.clone());
+        let (speaker, feed) = (audio::Output::default(), audio::Output::default());
+        let players = [Arc::clone(&speaker.player), Arc::clone(&feed.player)];
+        let link = remote::Link::new(iq.tap(), players, cc.egui_ctx.clone());
         let link_serial = link.clone();
 
         thread::spawn(move || {
@@ -575,6 +581,9 @@ impl ElecraftP3App {
             active_span_label: "100K".to_string(),
             iq,
             link,
+            speaker,
+            feed,
+            out_devices: Vec::new(),
             base: Default::default(),
             base_wants: Default::default(),
             iq_view: iq::IqView::new(),
@@ -697,6 +706,12 @@ impl ElecraftP3App {
     /// Every frame, with two PCs. The remote takes over what radio the base has and tells it
     /// what is on this screen; the base says what it has, and reads for the remote too.
     fn remote_frame(&mut self) {
+        // The feed goes on while the speaker is muted
+        let c = &self.config;
+        self.speaker.set((c.remote_on && !c.remote_mute).then_some(c.remote_speaker.as_str()));
+        self.feed.set(Some(c.remote_feed.as_str()).filter(|d| c.remote_on && !d.is_empty()));
+        // (the ear hears loudness in steps of ratio, not of amount)
+        self.speaker.player.lock().unwrap().volume = c.remote_volume * c.remote_volume;
         if self.config.remote_on {
             if self.link.is_connected() && self.link.info().is_some_and(|i| self.config.follow_base(&i)) {
                 self.apply_p3_present();
@@ -706,6 +721,7 @@ impl ElecraftP3App {
                 lcd: self.config.lcd_shown(),
                 passband: self.config.iq_active(),
                 cw_decode: self.config.cw_decode_enabled,
+                sound: !self.config.remote_mute || !self.config.remote_feed.is_empty(),
                 half_span: self.span_hz,
                 on_b: self.tune_target == TuneTarget::B,
             });
@@ -735,13 +751,15 @@ impl ElecraftP3App {
             cw_problem: if !self.cw_from_audio() {
                 String::new()
             } else if self.config.cw_audio_in.is_empty() {
-                "Choose the radio's sound input in Setup at the base (CW decode)".into()
+                "Choose the radio's sound input in Setup at the base".into()
             } else if !cw.ok {
                 cw.text
             } else {
                 String::new()
             },
             cw_wpm: cw.heard.wpm.map(|w| w.round() as u32),
+            sound_problem: String::new(), // (remote.rs knows it)
+            sound_in: self.config.cw_audio_in.clone(),
             offsets: comms::mode_list().iter().map(|&(name, id)| (id, self.config.iq_offset_in(name))).collect(),
         });
     }
@@ -1505,6 +1523,44 @@ impl ElecraftP3App {
             self.config.save();
             let _ = self.serial_tx.send(SerialCmd::Reconnect(self.config.cat_target()));
         }
+        if self.out_devices.is_empty() {
+            self.out_devices = audio::output_devices();
+        }
+        let was = (self.config.remote_speaker.clone(), self.config.remote_feed.clone());
+        for (label, none, tip, feed) in [
+            ("Speaker:", "Default output", "Where you hear the radio. Volume and Mute are at the bottom of the window.", false),
+            (
+                "Sound to WSJT-X:",
+                "None",
+                "A second copy at full level for a program on this PC, through a virtual audio cable: \
+                 pick the cable's input here (VB-CABLE: \"CABLE Input\") and its output in the program.",
+                true,
+            ),
+        ] {
+            ui.label(label);
+            ui.horizontal(|ui| {
+                let pick = if feed { &mut self.config.remote_feed } else { &mut self.config.remote_speaker };
+                let shown = if pick.is_empty() { none.to_string() } else { pick.clone() };
+                egui::ComboBox::from_id_salt(label)
+                    .width(190.0)
+                    .selected_text(shown)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(pick, String::new(), none);
+                        for d in &self.out_devices {
+                            ui.selectable_value(pick, d.clone(), d);
+                        }
+                    })
+                    .response
+                    .on_hover_text(tip);
+                if !feed && ui.button("Rescan").clicked() {
+                    self.out_devices = audio::output_devices();
+                }
+            });
+            ui.end_row();
+        }
+        if was != (self.config.remote_speaker.clone(), self.config.remote_feed.clone()) {
+            self.config.save();
+        }
         ui.label("");
         ui.vertical(|ui| {
             ui.set_max_width(280.0);
@@ -1517,7 +1573,7 @@ impl ElecraftP3App {
             status_line(ui, color, &text);
             ui.label(
                 egui::RichText::new(
-                    "Control, meters and spectrum. Sound and transmitting are not there yet: \
+                    "Control, meters, spectrum and received sound. Transmitting is not there yet: \
                      nothing here can key the radio.",
                 )
                 .small()
@@ -1526,6 +1582,42 @@ impl ElecraftP3App {
         });
         ui.end_row();
         changed
+    }
+
+    /// The remote's volume and mute, in the status row.
+    fn sound_controls(&mut self, ui: &mut egui::Ui) {
+        ui.separator();
+        let r = ui.add(egui::Button::new(egui::RichText::new("Mute").small()).selected(self.config.remote_mute).small());
+        if r.on_hover_text("The radio's sound on this PC's speaker. WSJT-X still gets it while muted.").clicked() {
+            self.config.remote_mute = !self.config.remote_mute;
+            self.config.save();
+        }
+        ui.scope(|ui| {
+            ui.spacing_mut().slider_width = 110.0;
+            let r = ui
+                .add(egui::Slider::new(&mut self.config.remote_volume, 0.0..=1.0).show_value(false))
+                .on_hover_text("Volume of the radio's sound on this PC");
+            if r.drag_stopped() || r.lost_focus() {
+                self.config.save();
+            }
+        });
+        if let Some(p) = self.sound_problem() {
+            ui.label(egui::RichText::new(format!("⚠ {}", p)).small().color(egui::Color32::from_rgb(230, 170, 40)));
+        }
+    }
+
+    /// Why the remote has no sound, when it should have.
+    fn sound_problem(&self) -> Option<String> {
+        if !self.link.is_connected() {
+            return None; // (the status says so already)
+        }
+        let base = self.link.info()?.sound_problem;
+        let wanted = !self.config.remote_mute || !self.config.remote_feed.is_empty();
+        [base, self.speaker.problem(), self.feed.problem()]
+            .into_iter()
+            .find(|p| !p.is_empty())
+            .or_else(|| (!self.link.hears()).then(|| "waiting for sound".to_string()))
+            .filter(|_| wanted)
     }
 
     /// Setup: share this PC's radio with a remote.
@@ -4307,7 +4399,7 @@ impl ElecraftP3App {
         if self.iq_devices.is_empty() {
             self.iq_devices = iq::input_devices();
         }
-        ui.label("CW decode, sound:");
+        ui.label("Radio's sound:");
         ui.horizontal(|ui| {
             let none = if self.config.radio.is_yaesu() {
                 "None (no CW decode)"
@@ -4329,7 +4421,8 @@ impl ElecraftP3App {
                     "The sound input that carries the radio's received audio. FT-710: its USB cable \
                      brings one, usually called \"USB Audio CODEC\". Other radios: the input \
                      their data jack or line output is connected to. It is only listened to, and \
-                     other programs (WSJT-X) can use it at the same time. With None, a K3 or KX3 \
+                     other programs (WSJT-X) can use it at the same time. A remote gets its sound \
+                     from here too. With None, a K3 or KX3 \
                      shows the text of its own decoder.",
                 );
             if ui.button("Rescan").clicked() {
@@ -6315,7 +6408,7 @@ impl eframe::App for ElecraftP3App {
                     } else if remote && self.config.cw_decode_enabled && !base.cw_problem.is_empty() {
                         format!("⚠ {}", base.cw_problem)
                     } else if ours && !remote && self.config.cw_audio_in.is_empty() {
-                        "Choose the radio's sound input in Setup (CW decode)".to_string()
+                        "Choose the radio's sound input in Setup".to_string()
                     } else if ours && !remote && self.config.cw_decode_enabled && !listener.ok && !listener.text.is_empty() {
                         format!("⚠ {}", listener.text)
                     } else if ours && cw_text.is_empty() {
@@ -6383,6 +6476,9 @@ impl eframe::App for ElecraftP3App {
                     format!("COM {} @ {}", self.config.comm_port, self.config.comm_rate)
                 };
                 ui.label(egui::RichText::new(place).small().weak());
+                if self.config.remote_on {
+                    self.sound_controls(ui);
+                }
                 if let Some(note) = self.link.note().filter(|_| self.config.remote_on) {
                     ui.label(egui::RichText::new(note).small().color(egui::Color32::from_rgb(230, 170, 40)));
                 }

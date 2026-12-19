@@ -54,6 +54,16 @@ pub struct AppConfig {
     pub remote_port: u16,
     #[serde(default)]
     pub remote_password: String,
+    // The radio's sound at the remote: the speaker ("" = the PC's default output), its volume
+    // (0 to 1) and mute, and an output that feeds WSJT-X and the like ("" = none)
+    #[serde(default)]
+    pub remote_speaker: String,
+    #[serde(default = "default_remote_volume")]
+    pub remote_volume: f32,
+    #[serde(default)]
+    pub remote_mute: bool,
+    #[serde(default)]
+    pub remote_feed: String,
     #[serde(default)]
     pub remote_was: Option<RemoteWas>,
     // This PC's radio is shared with one remote on the home network
@@ -311,6 +321,10 @@ pub fn rtl_default_offset(mode: &str) -> i32 {
     }
 }
 
+fn default_remote_volume() -> f32 {
+    0.7
+}
+
 fn default_remote_port() -> u16 {
     crate::remote::DEFAULT_PORT
 }
@@ -446,6 +460,10 @@ impl Default for AppConfig {
             remote_host: String::new(),
             remote_port: default_remote_port(),
             remote_password: String::new(),
+            remote_speaker: String::new(),
+            remote_volume: default_remote_volume(),
+            remote_mute: false,
+            remote_feed: String::new(),
             remote_was: None,
             share_enabled: false,
             share_port: default_remote_port(),

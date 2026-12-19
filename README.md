@@ -450,9 +450,9 @@ messages, rotator and amplifier settings are shared.
 ### Remote: the radio at another PC
 
 Use the radio in the shack from a laptop elsewhere in the house. Both PCs run this program, in
-the same version: the one at the radio is the **base**, the laptop the **remote**. This is the
-first step: **control, meters, spectrum and decoded CW. No sound yet, and the remote cannot
-transmit:** the base passes on only commands that cannot key the radio.
+the same version: the one at the radio is the **base**, the laptop the **remote**. So far:
+**control, meters, spectrum, received sound and decoded CW. The remote cannot transmit yet:**
+the base passes on only commands that cannot key the radio.
 
 1. At the base, in **Setup** under **Remote**, type a password and tick **Share this radio**.
    The line below shows this PC's address. Windows may ask whether to let the program through
@@ -463,7 +463,13 @@ transmit:** the base passes on only commands that cannot key the radio.
 - The remote takes over the base's radio type and panadapter. A P3's picture is not sent.
 - Span, deck, levels and markers are the laptop's own, except an FT-710's span, which is the
   radio's. Both PCs can tune at any time.
-- CW is decoded at the base (pick its sound input there), and shown at both.
+- CW is decoded at the base, and shown at both.
+- **Sound:** pick **Radio's sound** in Setup at the base (the same input as for CW decode). The
+  laptop plays it on its default output or another **Speaker**; **Mute** and the volume are at the
+  bottom of its window. **Sound to WSJT-X** sends a second copy, at full level and also while
+  muted, into a virtual audio cable for a program on the laptop. It is about a tenth of a
+  second behind, more on a poor Wi-Fi, and goes uncompressed (about 0.8 Mbit/s) over UDP, on
+  the same port number.
 - The laptop's own Hamlib server works for frequency, mode and split. PTT is refused.
 - **Disconnect remote** at the bottom of the base's window sends the remote away and keeps it out
   until **Allow remote** is clicked. After a dropped connection the remote tries again by itself.
@@ -631,7 +637,7 @@ near 20.6 MHz from folding onto the display.
   turned off (no `TB;` polling) and the text is cleared; back in CW the line returns, and
   the decoder comes back on if it was on before.
   - The app decodes CW itself, from the radio's received audio, on any radio. In **Setup**,
-    under **CW decode, sound**, pick the sound
+    under **Radio's sound**, pick the sound
     input that carries the radio's audio: on an FT-710 the one its USB cable brings (usually
     *USB Audio CODEC*), on an FT-891, K3 or KX3 the one its interface or cable is on. The
     level shows below it while CW Decode is on in CW. With no input picked, a K3 or KX3 shows

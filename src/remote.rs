@@ -5,7 +5,12 @@
 //! radio's state (`RigState`) whenever it changes, and the finished spectrum, cut to what the
 //! remote has on screen. The remote sends CAT commands, which join the base's own queue.
 //!
-//! Not yet: sound and transmitting. Nothing that could key the transmitter gets through: the
+//! The radio's received sound goes by UDP, uncompressed, when the remote wants it: the remote
+//! knocks on the base's port (the same number as the TCP one) with a token only the two know,
+//! which also opens its own firewall, and the base answers to where the knock came from. A
+//! lost packet is a short silence; nothing waits for it.
+//!
+//! Not yet: transmitting. Nothing that could key the transmitter gets through: the
 //! base takes only the commands `allowed` knows, whatever the other end sends.
 //!
 //! The password is never sent: each end proves it knows it by an HMAC over two random
@@ -15,6 +20,7 @@
 //! On the wire: length (u32, big endian) of what follows, a kind byte, then JSON (`MSG`) or a
 //! packed spectrum (`SPECTRUM`).
 
+use crate::audio::{self, Player};
 use crate::comms::{CatTarget, RigState, SerialCmd};
 use crate::config::Radio;
 use crate::iq::{self, Spectrum};
@@ -31,7 +37,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 /// Both ends must agree on this: raise it when the messages change.
-const PROTO: u32 = 1;
+const PROTO: u32 = 2;
 pub const DEFAULT_PORT: u16 = 4540;
 
 const MSG: u8 = 0;
@@ -48,6 +54,12 @@ const STATE_MAX: Duration = Duration::from_secs(1);
 /// Spectra sent and not yet confirmed: no more than this, so a slow Wi-Fi skips some
 /// instead of falling behind.
 const IN_FLIGHT: u64 = 3;
+/// Knocks for the sound go this often, and it is sent for this long after one
+const KNOCK: Duration = Duration::from_millis(500);
+const KNOCK_LASTS: Duration = Duration::from_secs(3);
+/// Samples in a sound packet, at most (it must fit in one Wi-Fi frame)
+const PACKET: usize = 480;
+const TOKEN: usize = 16;
 /// Points in a spectrum as sent (a screen is hardly wider)
 const MAX_POINTS: usize = 2048;
 
@@ -78,6 +90,11 @@ pub struct BaseInfo {
     /// The CW decoder's trouble, and the sender's speed
     pub cw_problem: String,
     pub cw_wpm: Option<u32>,
+    /// Why there is no sound ("" = there is)
+    pub sound_problem: String,
+    /// The sound input that carries the radio's sound ("" = none chosen)
+    #[serde(skip)]
+    pub sound_in: String,
     /// The I/Q's offset from VFO A by mode (the base uses it, and sends true frequencies)
     #[serde(skip)]
     pub offsets: BTreeMap<u8, i32>,
@@ -90,6 +107,7 @@ pub struct Wants {
     pub lcd: bool,
     pub passband: bool,
     pub cw_decode: bool,
+    pub sound: bool,
     /// Half the span shown, Hz, and whether it is centred on VFO B
     pub half_span: i64,
     pub on_b: bool,
@@ -196,11 +214,17 @@ fn proof(password: &str, who: &str, base: &str, remote: &str) -> String {
     hmac(password, &format!("{} {} {}", who, base, remote))
 }
 
+fn sound_token(password: &str, base: &str, remote: &str) -> String {
+    proof(password, "sound", base, remote)[..TOKEN].to_string()
+}
+
 struct Conn {
     sock: TcpStream,
     buf: Vec<u8>,
     heard: Instant,
     spoke: Instant,
+    /// Marks the sound packets of this connection
+    token: String,
 }
 
 impl Conn {
@@ -209,7 +233,7 @@ impl Conn {
         sock.set_nodelay(true)?;
         sock.set_read_timeout(Some(Duration::from_millis(10)))?;
         sock.set_write_timeout(Some(GONE))?;
-        Ok(Conn { sock, buf: Vec::new(), heard: Instant::now(), spoke: Instant::now() })
+        Ok(Conn { sock, buf: Vec::new(), heard: Instant::now(), spoke: Instant::now(), token: String::new() })
     }
 
     fn send_raw(&mut self, kind: u8, body: &[u8]) -> Result<(), String> {
@@ -351,6 +375,7 @@ struct BaseParts {
     password: String,
     shared: Arc<Mutex<BaseShared>>,
     running: Arc<AtomicBool>,
+    udp: UdpSocket,
 }
 
 impl Base {
@@ -377,6 +402,10 @@ impl Base {
             Ok(_) => return fail(format!("Cannot listen on port {}", port)),
             Err(e) => return fail(format!("Cannot listen on port {}: {}", port, e)),
         };
+        let udp = match UdpSocket::bind(("0.0.0.0", port)) {
+            Ok(u) if u.set_nonblocking(true).is_ok() => u,
+            _ => return fail(format!("Cannot use UDP port {} for the sound", port)),
+        };
         {
             let mut sh = self.shared.lock().unwrap();
             sh.held = false;
@@ -392,6 +421,7 @@ impl Base {
             password: password.trim().to_string(),
             shared: Arc::clone(&self.shared),
             running: Arc::clone(&self.running),
+            udp,
         };
         self.handle = Some(thread::spawn(move || serve(&listener, &parts)));
     }
@@ -507,8 +537,78 @@ fn greet(sock: TcpStream, from: SocketAddr, p: &BaseParts) -> Result<(Conn, Stri
         return refuse("disconnected at the base");
     }
     conn.send(&ToRemote::Welcome { proof: proof(&p.password, "base", &mine, &nonce) })?;
+    conn.token = sound_token(&p.password, &mine, &nonce);
     let name: String = name.chars().filter(|c| !c.is_control()).take(24).collect();
     Ok((conn, if name.is_empty() { from.ip().to_string() } else { format!("{} ({})", name, from.ip()) }))
+}
+
+/// The base's sound: sends blocks from the radio to whoever knocked last.
+struct SoundSender {
+    udp: UdpSocket,
+    peer: IpAddr,
+    token: String,
+    to: Option<(SocketAddr, Instant)>,
+    seq: u32,
+}
+
+impl SoundSender {
+    fn send(&mut self, block: &[f32], rate: u32) {
+        let mut knock = [0u8; 64];
+        // (an error here is an earlier packet that was not wanted: there may be more to read)
+        for _ in 0..20 {
+            match self.udp.recv_from(&mut knock) {
+                Ok((n, from)) if from.ip() == self.peer && same(&String::from_utf8_lossy(&knock[..n]), &self.token) => {
+                    self.to = Some((from, Instant::now()));
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                _ => {}
+            }
+        }
+        for part in block.chunks(PACKET) {
+            if let Some((to, _)) = self.to.filter(|t| t.1.elapsed() < KNOCK_LASTS) {
+                let mut v = Vec::with_capacity(TOKEN + 8 + 2 * part.len());
+                v.extend(self.token.as_bytes());
+                v.extend(self.seq.to_be_bytes());
+                v.extend(rate.to_be_bytes());
+                v.extend(part.iter().flat_map(|s| ((s.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_be_bytes()));
+                let _ = self.udp.send_to(&v, to);
+            }
+            self.seq = self.seq.wrapping_add(1);
+        }
+    }
+}
+
+/// The thread that reads the radio's sound for the remote, stopped when dropped
+struct SoundJob {
+    device: String,
+    running: Arc<AtomicBool>,
+    problem: Arc<Mutex<String>>,
+}
+
+impl SoundJob {
+    fn start(device: &str, mut out: SoundSender) -> Self {
+        let job = SoundJob {
+            device: device.to_string(),
+            running: Arc::new(AtomicBool::new(true)),
+            problem: Arc::default(),
+        };
+        let (device, running, problem) = (job.device.clone(), Arc::clone(&job.running), Arc::clone(&job.problem));
+        thread::spawn(move || {
+            audio::read_input(
+                &device,
+                &running,
+                |text, ok| *problem.lock().unwrap() = if ok { String::new() } else { text },
+                |block, rate| out.send(block, rate),
+            )
+        });
+        job
+    }
+}
+
+impl Drop for SoundJob {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::SeqCst);
+    }
 }
 
 fn session(mut conn: Conn, listener: &TcpListener, p: &BaseParts) -> Result<(), String> {
@@ -517,6 +617,8 @@ fn session(mut conn: Conn, listener: &TcpListener, p: &BaseParts) -> Result<(), 
     let mut sent_info: Option<BaseInfo> = None;
     let (mut last_seq, mut sent, mut got) = (None, 0u64, 0u64);
     let mut rate = 0;
+    let peer = conn.sock.peer_addr().map_err(|e| e.to_string())?.ip();
+    let mut sound: Option<SoundJob> = None;
     while p.running.load(Ordering::SeqCst) {
         for (kind, body) in conn.receive()? {
             if kind != MSG {
@@ -577,7 +679,24 @@ fn session(mut conn: Conn, listener: &TcpListener, p: &BaseParts) -> Result<(), 
             }
         }
 
-        let info = BaseInfo { pan_rate: if info.pan == Pan::None { 0 } else { rate }, ..info };
+        // The sound
+        let want = Some(info.sound_in.as_str()).filter(|d| wants.sound && !d.is_empty());
+        if want != sound.as_ref().map(|s| s.device.as_str()) {
+            sound = match (want, p.udp.try_clone()) {
+                (Some(d), Ok(udp)) => {
+                    let out = SoundSender { udp, peer, token: conn.token.clone(), to: None, seq: 0 };
+                    Some(SoundJob::start(d, out))
+                }
+                _ => None,
+            };
+        }
+        let sound_problem = if info.sound_in.is_empty() {
+            "no sound input chosen in Setup at the base".to_string()
+        } else {
+            sound.as_ref().map(|s| s.problem.lock().unwrap().clone()).unwrap_or_default()
+        };
+
+        let info = BaseInfo { pan_rate: if info.pan == Pan::None { 0 } else { rate }, sound_problem, ..info };
         if sent_info.as_ref() != Some(&info) {
             conn.send(&ToRemote::Info(info.clone()))?;
             sent_info = Some(info);
@@ -621,6 +740,8 @@ struct LinkShared {
     clear_cw: bool,
     note: Option<(String, Instant)>,
     connected: bool,
+    /// When sound last arrived
+    sound_at: Arc<Mutex<Option<Instant>>>,
 }
 
 /// The remote's side, shared by the window and the CAT worker (which runs it in place of a
@@ -629,12 +750,78 @@ struct LinkShared {
 pub struct Link {
     shared: Arc<Mutex<LinkShared>>,
     pan: iq::Tap,
+    /// What plays the radio's sound here: the speaker, and the feed to other programs
+    players: [Arc<Mutex<Player>>; 2],
     ctx: egui::Context,
 }
 
+/// Hear the base's sound until `stop`: knock, and hand what comes to the players.
+fn hear(base: SocketAddr, token: &str, players: &[Arc<Mutex<Player>>; 2], last: &Mutex<Option<Instant>>, stop: &AtomicBool) {
+    let Ok(udp) = UdpSocket::bind("0.0.0.0:0") else { return };
+    if udp.connect(base).is_err() || udp.set_read_timeout(Some(Duration::from_millis(100))).is_err() {
+        return;
+    }
+    let mut knocked: Option<Instant> = None;
+    let mut next: Option<u32> = None;
+    let mut buf = [0u8; 2048];
+    while !stop.load(Ordering::SeqCst) {
+        if knocked.is_none_or(|t| t.elapsed() >= KNOCK) {
+            let _ = udp.send(token.as_bytes());
+            knocked = Some(Instant::now());
+        }
+        let n = match udp.recv(&mut buf) {
+            Ok(n) => n,
+            Err(e) => {
+                // (nobody on that port yet, say: do not spin)
+                if !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                continue;
+            }
+        };
+        let v = &buf[..n];
+        if n < TOKEN + 10 || &v[..TOKEN] != token.as_bytes() {
+            continue;
+        }
+        let word = |at: usize| u32::from_be_bytes([v[at], v[at + 1], v[at + 2], v[at + 3]]);
+        let (seq, rate) = (word(TOKEN), word(TOKEN + 4));
+        if !(8_000..=384_000).contains(&rate) {
+            continue;
+        }
+        let gap = next.map_or(0, |x| seq.wrapping_sub(x) as i32);
+        if (-50..0).contains(&gap) {
+            continue; // late, or twice: its time has passed
+        }
+        next = Some(seq.wrapping_add(1));
+        let sound: Vec<f32> =
+            v[TOKEN + 8..].chunks_exact(2).map(|b| i16::from_be_bytes([b[0], b[1]]) as f32 / 32767.0).collect();
+        // Silence for what got lost, so that programs reading the time from the sound
+        // (WSJT-X) do not see it jump
+        let lost = if gap < 20 { gap.max(0) as usize * sound.len() } else { 0 };
+        for p in players {
+            p.lock().unwrap().push(std::iter::repeat_n(0.0, lost).chain(sound.iter().copied()), rate);
+        }
+        *last.lock().unwrap() = Some(Instant::now());
+    }
+}
+
+/// Stops its thread when the connection ends, however it ends
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 impl Link {
-    pub fn new(pan: iq::Tap, ctx: egui::Context) -> Self {
-        Link { shared: Arc::default(), pan, ctx }
+    pub fn new(pan: iq::Tap, players: [Arc<Mutex<Player>>; 2], ctx: egui::Context) -> Self {
+        Link { shared: Arc::default(), pan, players, ctx }
+    }
+
+    /// Sound has arrived from the base within the last second or so
+    pub fn hears(&self) -> bool {
+        self.shared.lock().unwrap().sound_at.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_millis(1500))
     }
 
     /// What the base has, once it has said so
@@ -755,6 +942,9 @@ impl Link {
 
         *rig.lock().unwrap() = RigState::default();
         self.shared.lock().unwrap().connected = true;
+        let token = sound_token(password.trim(), &theirs, &mine);
+        let sound_at = Arc::clone(&self.shared.lock().unwrap().sound_at);
+        let mut ears: Option<StopOnDrop> = None;
         let mut radio = None;
         let mut told: Option<Wants> = None;
         let mut spectra = 0u64;
@@ -825,6 +1015,15 @@ impl Link {
             if told != Some(wants) {
                 conn.send(&ToBase::Wants(wants))?;
                 told = Some(wants);
+                if wants.sound != ears.is_some() {
+                    ears = wants.sound.then(|| {
+                        let stop = Arc::new(AtomicBool::new(false));
+                        let (token, players, at, off) =
+                            (token.clone(), self.players.clone(), Arc::clone(&sound_at), Arc::clone(&stop));
+                        thread::spawn(move || hear(addr, &token, &players, &at, &off));
+                        StopOnDrop(stop)
+                    });
+                }
             }
             if clear {
                 conn.send(&ToBase::ClearCw)?;
@@ -931,7 +1130,7 @@ mod tests {
         assert!(base.is_running(), "{}", base.status().0);
         let (tx, rx) = mpsc::channel();
         let rig = Arc::new(Mutex::new(RigState::default()));
-        let link = Link::new(iq::Tap::default(), ctx);
+        let link = Link::new(iq::Tap::default(), Default::default(), ctx);
         let running = Arc::new(AtomicBool::new(true));
         let worker = {
             let (link, rig, running, password) = (link.clone(), Arc::clone(&rig), Arc::clone(&running), password.to_string());
@@ -999,6 +1198,50 @@ mod tests {
         let next = s.worker.take().unwrap().join().unwrap();
         assert!(matches!(next, Some(CatTarget::Hamlib { .. })));
         s.base.stop();
+    }
+
+    #[test]
+    fn sound_goes_to_the_one_who_knocks() {
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp.set_nonblocking(true).unwrap();
+        let (base, peer) = (udp.local_addr().unwrap(), "127.0.0.1".parse().unwrap());
+        let token = sound_token("secret", "a", "b");
+        assert_eq!(token.len(), TOKEN);
+        let mut out = SoundSender { udp, peer, token: token.clone(), to: None, seq: u32::MAX - 20 };
+        // Nothing goes out to nobody, nor to somebody with another token
+        let other = UdpSocket::bind("127.0.0.1:0").unwrap();
+        other.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        other.send_to(sound_token("Secret", "a", "b").as_bytes(), base).unwrap();
+        thread::sleep(Duration::from_millis(50));
+        out.send(&[0.5; 480], 48_000);
+        assert!(out.to.is_none() && other.recv(&mut [0; 2048]).is_err());
+
+        let players: [Arc<Mutex<Player>>; 2] = Default::default();
+        let (at, stop) = (Arc::new(Mutex::new(None)), Arc::new(AtomicBool::new(false)));
+        let ear = {
+            let (players, at, stop) = (players.clone(), Arc::clone(&at), Arc::clone(&stop));
+            thread::spawn(move || hear(base, &token, &players, &at, &stop))
+        };
+        // 48 kHz in, 44.1 kHz out, the packet count running over on the way
+        let mut got = [Vec::new(), Vec::new()];
+        for i in 0..60 {
+            if i == 40 {
+                out.seq = out.seq.wrapping_add(2); // two packets lost
+            }
+            out.send(&[0.5; 480], 48_000);
+            thread::sleep(Duration::from_millis(10));
+            for (p, g) in players.iter().zip(&mut got) {
+                let mut b = [0.0; 441];
+                p.lock().unwrap().pull(&mut b, 44_100);
+                g.extend(b);
+            }
+        }
+        stop.store(true, Ordering::SeqCst);
+        ear.join().unwrap();
+        assert!(at.lock().unwrap().is_some());
+        for g in got {
+            assert!(g.iter().filter(|v| (**v - 0.5).abs() < 0.01).count() > 44_100 / 4, "sound missing");
+        }
     }
 
     #[test]
