@@ -731,6 +731,12 @@ impl CwDecoder {
             self.current = best;
         }
 
+        // The sender has stopped: what comes next must open the squelch by itself, or noise would
+        // still slip through for a few seconds after a strong signal
+        let pause = (1.5 * self.step_rate).max(30.0 * self.readers[self.current].dit) as u64;
+        if self.last_given.is_some_and(|g| self.t - g == pause) {
+            self.readers.iter_mut().for_each(|r| r.recent = 0.0);
+        }
         let r = &self.readers[self.current];
         let until = self.t.saturating_sub((7.5 * r.dit) as u64);
         for l in r.text(self.given, until) {
@@ -909,6 +915,23 @@ mod tests {
             let mut v = vec![0.0; 48_000 * 5 + 1234];
             v.extend(audio(QSO, &Sent { wpm: 24.0, tone: 620.0, snr, ..PLAIN }));
             assert_eq!(decode(&v, 48_000, 600.0).0, QSO);
+        }
+    }
+
+    #[test]
+    fn no_stray_letters_after_a_strong_signal() {
+        for seed in 1..=8 {
+            for (snr, wpm) in [(30.0, 25.0), (12.0, 18.0)] {
+                let s = Sent { snr, wpm, seed, ..PLAIN };
+                let mut v = audio("TU 73 DE WR9R K", &s);
+                // Ten more seconds of the same noise
+                let mut rng = Rng(seed + 500);
+                let sigma = (0.005 / 10f32.powf(snr / 10.0) * 24_000.0 / 2500.0).sqrt();
+                v.extend((0..480_000).map(|_| sigma * rng.normal()));
+                // (the first letter is another matter: it comes before the levels are known)
+                let got = decode(&v, 48_000, 600.0).0;
+                assert!(got.ends_with("U 73 DE WR9R K"), "{} dB, seed {}: {}", snr, seed, got);
+            }
         }
     }
 
