@@ -431,7 +431,10 @@ under FT-710 applies except its scope, and:
 - **Panadapter: RTL-SDR (IF tap)** shows the first IF, 69.450 MHz, from a tap inside the
   radio, 200 kHz wide. It starts with the spectrum swapped, since this IF runs backwards.
   Tune to a steady carrier and click **Calibrate on carrier**. The tap must be buffered or
-  lightly coupled, and protect the dongle while transmitting. The dongle setting is
+  lightly coupled, and protect the dongle while transmitting. WR9R's has the **IFace** buffer
+  board from TSP, installed as its maker describes:
+  [tspelettronica.com](https://www.tspelettronica.com/en/2020/04/12/panadapter-sdr-per-ft-891/)
+  (opening the radio is at your own risk). The dongle setting is
   **Tuner (V4)** for every model of dongle.
 - **CW messages** need **04-11 CW MEMORY 5** set to TEXT and **04-01 KEYER TYPE** not OFF
   (both as they come). KEYER is switched on if it is off, and put back with break-in. This radio has no
