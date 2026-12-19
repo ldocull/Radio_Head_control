@@ -489,13 +489,15 @@ VARA and the like running on the laptop.**
   that the first word is not lost, but sends only while PTT is on. The laptop's speaker is
   silent meanwhile. On an FT-710 leave **MOD SOURCE** on AUTO (as it comes): keyed by CAT, it
   takes the sound from USB. A K3 or KX3 must be set to its line input.
-- **WSJT-X, JS8Call, VARA on the laptop** need two virtual audio cables (such as VB-CABLE), one
-  for each direction:
+- **WSJT-X, JS8Call, VARA on the laptop** need one virtual audio cable, such as the free
+  [VB-CABLE](https://vb-audio.com/Cable/) (Windows only lets programs choose sound devices that have a driver, so it cannot be
+  part of this program). It serves both directions: no received sound goes into it while the
+  program transmits.
 
   | | In Radio Head's Setup on the laptop | In the program |
   |---|---|---|
-  | Receive | **Sound to WSJT-X** = cable 1's *Input* | sound input = cable 1's *Output* |
-  | Transmit | **Sound from WSJT-X** = cable 2's *Output* | sound output = cable 2's *Input* |
+  | Receive | **Sound to WSJT-X** = *CABLE Input* | sound input = *CABLE Output* |
+  | Transmit | **Sound from WSJT-X** = *CABLE Output* | sound output = *CABLE Input* |
   | Rig and PTT | **Enable Hamlib server** | rig *Hamlib NET rigctl*, `127.0.0.1:4532`, PTT by CAT |
 
   Sound is about a tenth of a second late each way. FT8 and JS8 do not mind; VARA's quick turns

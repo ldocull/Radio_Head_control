@@ -75,6 +75,7 @@ const SOUND_GRACE: Duration = Duration::from_millis(1500);
 const SOUND_TAIL: Duration = Duration::from_millis(400);
 /// The remote goes on sending its sound for this long after letting go
 const REMOTE_TAIL: Duration = Duration::from_millis(40);
+const CABLE_EMPTIES: Duration = Duration::from_millis(60);
 /// Longest TUNE, and longest of anything else
 const MAX_TUNE: Duration = Duration::from_secs(60);
 const MAX_KEYED: Duration = Duration::from_secs(300);
@@ -1496,7 +1497,13 @@ impl Link {
             }
             let out = self.shared.lock().unwrap().out.clone();
             mic_gain.store((out.mic_gain * 1000.0) as u32, Ordering::Relaxed);
-            data_gate.store(had_sound.0 == Some(Key::Data), Ordering::SeqCst);
+            // Programs get no received sound while they send: so one virtual cable can serve both
+            // ways, and the radio is not sent what it just received
+            let sending = had_sound.0 == Some(Key::Data);
+            self.players[1].lock().unwrap().volume = if sending { 0.0 } else { 1.0 };
+            // (the cable still holds a moment of received sound just after keying)
+            let since = ptt.1.map_or(Duration::ZERO, |t| t.elapsed());
+            data_gate.store(sending && (!ptt.0 || since >= CABLE_EMPTIES), Ordering::SeqCst);
             mic_gate.store(had_sound.0 == Some(Key::Voice), Ordering::SeqCst);
             let want_mic = (out.mic_ready || had_sound.0 == Some(Key::Voice)).then_some(out.mic.as_str());
             if want_mic != mic.as_ref().map(|j| j.device.as_str()) {

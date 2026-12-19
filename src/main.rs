@@ -1718,7 +1718,7 @@ impl ElecraftP3App {
                 "Sound to WSJT-X:",
                 "None",
                 "A second copy at full level for a program on this PC, through a virtual audio cable: \
-                 pick the cable's input here (VB-CABLE: \"CABLE Input\") and its output in the program.",
+                 pick \"CABLE Input\" here, and \"CABLE Output\" as the program's sound input.",
                 true,
             ),
         ] {
@@ -1754,9 +1754,8 @@ impl ElecraftP3App {
             (
                 "Sound from WSJT-X:",
                 "None",
-                "What a program on this PC sends, through a second virtual audio cable: pick the \
-                 cable's output here, and its input in the program. It is sent while the program \
-                 has PTT on.",
+                "What a program on this PC sends while it has PTT on. The same virtual cable does: \
+                 pick \"CABLE Output\" here, and \"CABLE Input\" as the program's sound output.",
                 true,
             ),
         ] {
@@ -1778,6 +1777,14 @@ impl ElecraftP3App {
         }
         if had != (self.config.remote_mic.clone(), self.config.remote_programs.clone()) {
             self.config.save();
+        }
+        if cfg!(windows) {
+            ui.label("");
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("WSJT-X and VARA need a virtual cable:").small().weak());
+                ui.hyperlink_to(egui::RichText::new("get VB-CABLE").small(), "https://vb-audio.com/Cable/");
+            });
+            ui.end_row();
         }
         ui.label("Sidetone:");
         if ui
