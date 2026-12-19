@@ -74,6 +74,72 @@ fn read_once(
 const WAIT_MIN: f64 = 0.08;
 const WAIT_MAX: f64 = 0.4;
 
+/// A tone made here for what the radio sends, when its own sidetone does not come over: the
+/// text it was given, at its keyer's speed, or a carrier.
+#[derive(Default)]
+pub struct Sidetone {
+    /// Characters still to come, then the elements of the one under way: (tone on, dits)
+    text: VecDeque<char>,
+    parts: VecDeque<(bool, f32)>,
+    /// Samples left of the element under way
+    left: f32,
+    on: bool,
+    phase: f32,
+    level: f32,
+    pub pitch: f32,
+    pub wpm: f32,
+    /// The radio is sending: the text goes on only then
+    pub going: bool,
+    pub carrier: bool,
+}
+
+impl Sidetone {
+    pub fn add(&mut self, text: &str) {
+        self.text.extend(text.chars());
+    }
+
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.parts.clear();
+        self.left = 0.0;
+        self.on = false;
+    }
+
+    fn next(&mut self, rate: f32) -> f32 {
+        if self.going && !self.carrier {
+            while self.left <= 0.0 {
+                if let Some((on, dits)) = self.parts.pop_front() {
+                    self.on = on;
+                    self.left += dits * 1.2 / self.wpm.max(5.0) * rate;
+                    continue;
+                }
+                let Some(c) = self.text.pop_front() else {
+                    self.on = false;
+                    self.left = 0.0;
+                    break;
+                };
+                // Each element brings the dit after it, each character two more, a space four
+                match crate::cwdecode::code(c) {
+                    Some(code) => {
+                        for e in code.chars() {
+                            self.parts.extend([(true, if e == '-' { 3.0 } else { 1.0 }), (false, 1.0)]);
+                        }
+                        self.parts.push_back((false, 2.0));
+                    }
+                    None => self.parts.push_back((false, 4.0)),
+                }
+            }
+            self.left -= 1.0;
+        }
+        let on = self.carrier || (self.going && self.on);
+        // 4 ms up and down: no clicks
+        let step = 1.0 / (0.004 * rate);
+        self.level = (self.level + if on { step } else { -step }).clamp(0.0, 1.0);
+        self.phase = (self.phase + self.pitch / rate).fract();
+        0.25 * self.level * self.level * (3.0 - 2.0 * self.level) * (self.phase * std::f32::consts::TAU).sin()
+    }
+}
+
 /// Between the sound arriving from one sound card and the one that plays it. The two never
 /// run at exactly the same speed: the sound is stretched or squeezed by a hair (at most
 /// 0.3%) to keep the same amount waiting, instead of clicking now and then.
@@ -90,6 +156,8 @@ pub struct Player {
     last: f32,
     gain: f32,
     pub volume: f32,
+    /// Mixed in at the same volume (the speaker only)
+    pub side: Sidetone,
 }
 
 impl Default for Player {
@@ -105,6 +173,7 @@ impl Default for Player {
             last: 0.0,
             gain: 0.0,
             volume: 1.0,
+            side: Sidetone { pitch: 600.0, wpm: 20.0, ..Default::default() },
         }
     }
 }
@@ -162,7 +231,7 @@ impl Player {
                 }
                 self.gain = (self.gain - ramp).max(0.0);
             }
-            *o = self.last * self.gain * self.volume;
+            *o = (self.last * self.gain + self.side.next(rate as f32)) * self.volume;
         }
         // A minute without trouble: a little less waiting will do
         self.steady += secs;
@@ -350,6 +419,46 @@ mod tests {
             assert!(err < -30.0, "{} ppm: tone error {} dB", ppm, err);
             assert!(most < 0.2, "{} ppm: {} s waiting", ppm, most);
         }
+    }
+
+    /// Our own decoder reads the sidetone
+    #[test]
+    fn sidetone_sends_the_text() {
+        let mut p = Player::default();
+        (p.side.wpm, p.side.pitch) = (25.0, 650.0);
+        p.side.add("CQ DE WR9R ");
+        p.side.add("WR9R K ");
+        let mut out = vec![0.0f32; 48_000];
+        // Not before the radio sends
+        p.pull(&mut out, 48_000);
+        assert!(out.iter().all(|v| *v == 0.0));
+        let mut d = crate::cwdecode::CwDecoder::new(48_000);
+        let (mut text, mut seed) = (String::new(), 1u64);
+        for i in 0..15 {
+            p.side.going = i > 0;
+            p.pull(&mut out, 48_000);
+            // (the decoder measures the signal against noise, so it gets some)
+            for v in out.iter_mut() {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                *v += ((seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 0.02;
+            }
+            text += &d.push(&out, 600.0);
+        }
+        assert_eq!(text.trim(), "CQ DE WR9R WR9R K");
+        assert!((d.heard().tone_hz - 650.0).abs() < 3.0);
+        // TUNE: a steady tone, then quiet
+        p.side.carrier = true;
+        p.pull(&mut out, 48_000);
+        assert!(out[40_000..].iter().fold(0.0f32, |m, v| m.max(*v)) > 0.24);
+        p.side.carrier = false;
+        p.pull(&mut out, 48_000);
+        assert!(out[1_000..].iter().all(|v| *v == 0.0));
+        // Esc: the rest is dropped
+        p.side.add("PARIS PARIS");
+        p.pull(&mut out, 48_000);
+        p.side.clear();
+        p.pull(&mut out, 48_000);
+        assert!(out[1_000..].iter().all(|v| *v == 0.0));
     }
 
     #[test]

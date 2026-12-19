@@ -472,6 +472,8 @@ WSJT-X cannot transmit from the remote yet.
   the same port number.
 - **Transmitting** is off until **The remote may transmit** is ticked in Setup at the base. Then
   TUNE, the F-key messages and keyboard sending work at the remote; Esc and Stop end them.
+- **Sidetone:** the laptop makes its own for CW and TUNE sent from it, once the radio transmits, at
+  the radio's pitch and keyer speed (**Sidetone** in Setup there turns it off).
 - **Watchdog:** while the remote transmits it says so ten times a second. When the base hears
   nothing for half a second (300 to 1000 ms, in Setup there), it puts the radio back to receive,
   and nothing is keyed until the remote has let go and starts again. It does the same when the

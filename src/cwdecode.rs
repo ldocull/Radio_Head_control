@@ -29,6 +29,14 @@ const CODES: [(char, &str, f32); 47] = [
     ('-', "-....-", 0.5), ('\'', ".----.", 0.3),
 ];
 
+/// A character's dits and dahs, as the keyer sends it
+pub fn code(c: char) -> Option<&'static str> {
+    if c == '!' {
+        return Some("...-.");
+    }
+    CODES.iter().find(|x| x.0 == c).map(|x| x.1)
+}
+
 /// The Morse tree: node 0 is "nothing yet"; each other node is a run of dits and dahs that
 /// begins at least one character.
 struct Tree {

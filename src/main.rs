@@ -339,6 +339,8 @@ struct ElecraftP3App {
     // was last seen sending our CW
     base_trips: u32,
     cw_seen_tx: Option<Instant>,
+    // ...and was last seen transmitting at all (for the sidetone)
+    side_at: Option<Instant>,
     iq_view: iq::IqView,
     iq_devices: Vec<String>,
     // CW decoded from the radio's audio (see sync_cw_decode)
@@ -592,6 +594,7 @@ impl ElecraftP3App {
             base_wants: Default::default(),
             base_trips: 0,
             cw_seen_tx: None,
+            side_at: None,
             iq_view: iq::IqView::new(),
             iq_devices: Vec::new(),
             cw_listener: Default::default(),
@@ -742,6 +745,22 @@ impl ElecraftP3App {
             self.cw_seen_tx = Some(Instant::now());
         } else if self.cw_seen_tx.is_some_and(|t| t.elapsed() > Duration::from_millis(1500)) {
             self.cw_seen_tx = None;
+        }
+        {
+            let st = self.rig_state.lock().unwrap();
+            let (pitch, wpm) = (st.cw_pitch_hz.unwrap_or(600), st.keyer_wpm.unwrap_or(20));
+            drop(st);
+            if sending {
+                self.side_at = Some(Instant::now());
+            }
+            let mut p = self.speaker.player.lock().unwrap();
+            (p.side.pitch, p.side.wpm) = (pitch as f32, wpm as f32);
+            // (with full break-in the radio drops to receive between the dits)
+            p.side.going = self.side_at.is_some_and(|t| t.elapsed() < Duration::from_millis(800));
+            p.side.carrier = self.config.remote_sidetone && self.tune_on && sending;
+            if self.cw_seen_tx.is_none() {
+                p.side.clear();
+            }
         }
         self.link.set_key(if self.tune_on {
             Some(remote::Key::Tune)
@@ -1609,6 +1628,18 @@ impl ElecraftP3App {
             });
             ui.end_row();
         }
+        ui.label("Sidetone:");
+        if ui
+            .checkbox(&mut self.config.remote_sidetone, "Made here, for CW and TUNE")
+            .on_hover_text(
+                "A tone at the radio's pitch and keyer speed, once the radio transmits. Turn it off if \
+                 the radio's own sidetone comes with its sound.",
+            )
+            .changed()
+        {
+            self.config.save();
+        }
+        ui.end_row();
         if was != (self.config.remote_speaker.clone(), self.config.remote_feed.clone()) {
             self.config.save();
         }
@@ -4739,6 +4770,7 @@ impl ElecraftP3App {
 
     fn cw_stop(&mut self) {
         let cmd = self.cw.stop();
+        self.speaker.player.lock().unwrap().side.clear();
         self.cw_waiting_call = None;
         self.send_cat(&cmd);
     }
@@ -4861,6 +4893,10 @@ impl ElecraftP3App {
         // (from a remote once the base has been told: see remote_key)
         if !self.config.remote_on || self.cw_seen_tx.is_some() {
             if let Some(cmd) = self.cw.pump(replies, full) {
+                if self.config.remote_on && self.config.remote_sidetone {
+                    let text = cmd.split(';').filter_map(|c| c.strip_prefix("KY ")).collect::<String>();
+                    self.speaker.player.lock().unwrap().side.add(&text);
+                }
                 self.send_cat(&cmd);
             }
         }
@@ -6415,6 +6451,15 @@ impl eframe::App for ElecraftP3App {
             }
 
             // CW messages (F1-F10), keyboard sending and keyer speed, in CW / DATA modes
+            if self.config.remote_on && self.link.is_connected() && self.cw_decode_mode() && !self.remote_may_tx(false) {
+                ui.label(
+                    egui::RichText::new(
+                        "CW and TUNE are off here: tick \"The remote may transmit\" in Setup at the base (under Remote)",
+                    )
+                    .color(egui::Color32::from_rgb(230, 170, 40)),
+                );
+                ui.add_space(2.0);
+            }
             if self.cw_mode_ok() || self.cw_type_open || self.cw.active_within(Duration::ZERO) {
                 self.cw_bar(ui);
                 ui.add_space(2.0);

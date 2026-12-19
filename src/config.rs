@@ -64,6 +64,9 @@ pub struct AppConfig {
     pub remote_mute: bool,
     #[serde(default)]
     pub remote_feed: String,
+    // Make a sidetone for CW and TUNE sent from here (the radio's own does not come over)
+    #[serde(default = "default_true")]
+    pub remote_sidetone: bool,
     #[serde(default)]
     pub remote_was: Option<RemoteWas>,
     // This PC's radio is shared with one remote on the home network
@@ -473,6 +476,7 @@ impl Default for AppConfig {
             remote_volume: default_remote_volume(),
             remote_mute: false,
             remote_feed: String::new(),
+            remote_sidetone: true,
             remote_was: None,
             share_enabled: false,
             share_port: default_remote_port(),
