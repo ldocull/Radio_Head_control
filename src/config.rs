@@ -73,6 +73,11 @@ pub struct AppConfig {
     pub share_port: u16,
     #[serde(default)]
     pub share_password: String,
+    // The remote may transmit, and the watchdog's time (see remote.rs)
+    #[serde(default)]
+    pub share_tx: bool,
+    #[serde(default = "default_watchdog_ms")]
+    pub share_watchdog_ms: u32,
     pub window_x: f32,
     pub window_y: f32,
     pub window_width: f32,
@@ -321,6 +326,10 @@ pub fn rtl_default_offset(mode: &str) -> i32 {
     }
 }
 
+fn default_watchdog_ms() -> u32 {
+    500
+}
+
 fn default_remote_volume() -> f32 {
     0.7
 }
@@ -468,6 +477,8 @@ impl Default for AppConfig {
             share_enabled: false,
             share_port: default_remote_port(),
             share_password: String::new(),
+            share_tx: false,
+            share_watchdog_ms: default_watchdog_ms(),
             window_x: 100.0,
             window_y: 100.0,
             window_width: 920.0,

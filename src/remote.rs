@@ -8,10 +8,14 @@
 //! The radio's received sound goes by UDP, uncompressed, when the remote wants it: the remote
 //! knocks on the base's port (the same number as the TCP one) with a token only the two know,
 //! which also opens its own firewall, and the base answers to where the knock came from. A
-//! lost packet is a short silence; nothing waits for it.
+//! Each packet also carries a copy of an earlier one, so a lost one seldom shows.
 //!
-//! Not yet: transmitting. Nothing that could key the transmitter gets through: the
-//! base takes only the commands `allowed` knows, whatever the other end sends.
+//! Transmitting (TUNE and CW text so far; only when the base allows it): the remote does not
+//! send the radio a command to key. It says what it wants keyed, and says so again ten times a
+//! second, by TCP and UDP. `Guard`, in a thread of its own at the base, starts it, and puts the
+//! radio back to receive when it has not heard that for half a second, when the connection
+//! ends, or after a time limit. Then nothing is keyed until the remote has let go and asks
+//! again. Every other command must be one that `allowed` knows, whatever the other end sends.
 //!
 //! The password is never sent: each end proves it knows it by an HMAC over two random
 //! numbers. What follows is not encrypted, and the base answers private (home network)
@@ -37,7 +41,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 /// Both ends must agree on this: raise it when the messages change.
-const PROTO: u32 = 2;
+const PROTO: u32 = 3;
 pub const DEFAULT_PORT: u16 = 4540;
 
 const MSG: u8 = 0;
@@ -57,8 +61,15 @@ const IN_FLIGHT: u64 = 3;
 /// Knocks for the sound go this often, and it is sent for this long after one
 const KNOCK: Duration = Duration::from_millis(500);
 const KNOCK_LASTS: Duration = Duration::from_secs(3);
-/// Samples in a sound packet, at most (it must fit in one Wi-Fi frame)
-const PACKET: usize = 480;
+/// Samples in a sound packet (5 ms; with the copy it must fit in one Wi-Fi frame), and how
+/// many packets later its copy goes: Wi-Fi loses a few in a row
+const PACKET: usize = 240;
+const COPY_AFTER: usize = 4;
+/// A remote that keys says so this often
+const KEY_STEP: Duration = Duration::from_millis(100);
+/// Longest TUNE, and longest of anything else
+const MAX_TUNE: Duration = Duration::from_secs(60);
+const MAX_KEYED: Duration = Duration::from_secs(300);
 const TOKEN: usize = 16;
 /// Points in a spectrum as sent (a screen is hardly wider)
 const MAX_POINTS: usize = 2048;
@@ -92,6 +103,16 @@ pub struct BaseInfo {
     pub cw_wpm: Option<u32>,
     /// Why there is no sound ("" = there is)
     pub sound_problem: String,
+    /// The remote may transmit (TUNE, CW)
+    pub may_tx: bool,
+    /// What the remote has keyed, as the base sees it
+    pub keyed: Option<Key>,
+    /// How often the base has had to unkey it, and why last
+    pub trips: u32,
+    pub trip_why: String,
+    /// The base unkeys after hearing nothing for this long, ms
+    #[serde(skip)]
+    pub watchdog_ms: u32,
     /// The sound input that carries the radio's sound ("" = none chosen)
     #[serde(skip)]
     pub sound_in: String,
@@ -113,8 +134,18 @@ pub struct Wants {
     pub on_b: bool,
 }
 
+/// What a remote can have keyed
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Key {
+    Tune,
+    /// CW text is being sent (the radio keys itself)
+    Cw,
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 enum ToBase {
+    /// What is keyed now: sent on a change, and again and again while something is
+    Key(Option<Key>),
     Login { proto: u32, name: String, nonce: String, proof: String },
     Cat(String),
     Pause(u64),
@@ -144,7 +175,7 @@ enum ToRemote {
 
 /// Whether the base passes this on: every command in it must be one of these. A list of what
 /// is fine, not of what is not, so nothing new can transmit by being forgotten here. Left out
-/// on purpose: TX, KY (CW text), the TUNE switch, any other switch, MN (menus) and P3 commands.
+/// on purpose: TX, the TUNE switch (see `Guard`), KY (see `is_cw_text`), any other switch, MN (menus) and P3 commands.
 pub fn allowed(cmds: &str, radio: Radio) -> bool {
     let sw = radio.switches();
     let switch = |c: &str| -> bool {
@@ -181,6 +212,152 @@ pub fn allowed(cmds: &str, radio: Radio) -> bool {
             c.strip_prefix(s).is_some_and(|v| v.bytes().all(|b| b.is_ascii_digit() || b"$+ ".contains(&b)))
         })
     })
+}
+
+/// CW text for the radio's keyer, and nothing else
+fn is_cw_text(cmds: &str) -> bool {
+    let mut list = cmds.split(';');
+    list.next_back() == Some("")
+        && list.all(|c| {
+            c == "KY" || c.strip_prefix("KY ").is_some_and(|t| t.len() <= 24 && t.chars().all(|c| c == ' ' || crate::cw::clean(&c.to_string()).len() == 1))
+        })
+}
+
+/// Stops CW text the radio still has
+const CW_STOP: &str = "KY \u{4};";
+
+// ---------------------------------------------------------------------
+// The transmit watchdog
+// ---------------------------------------------------------------------
+
+struct Keyed {
+    key: Key,
+    since: Instant,
+    heard: Instant,
+}
+
+/// Keys the radio for the remote, and sees to it that it does not stay keyed.
+struct Guard {
+    tx: Sender<SerialCmd>,
+    keyed: Option<Keyed>,
+    /// Unkeyed by the base: deaf until the remote lets go
+    tripped: bool,
+    trips: u32,
+    why: String,
+    may_tx: bool,
+    limit: Duration,
+    /// Count in the last "still keyed" by UDP: an old one sent again does not pass
+    count: u32,
+}
+
+impl Guard {
+    fn new(tx: Sender<SerialCmd>) -> Self {
+        Guard {
+            tx,
+            keyed: None,
+            tripped: false,
+            trips: 0,
+            why: String::new(),
+            may_tx: false,
+            limit: Duration::from_millis(500),
+            count: 0,
+        }
+    }
+
+    /// The remote says what it has keyed. `busy`: the radio is transmitting already.
+    fn key(&mut self, want: Option<Key>, busy: bool, now: Instant) {
+        let Some(key) = want else {
+            self.tripped = false;
+            // (CW text it was done with plays to its end)
+            if self.keyed.take().is_some_and(|k| k.key != Key::Cw) {
+                self.receive();
+            }
+            return;
+        };
+        if self.tripped {
+            return;
+        }
+        match &mut self.keyed {
+            Some(k) if k.key == key => k.heard = now,
+            Some(_) => self.trip("two things were keyed at once"),
+            None if !self.may_tx => self.trip("transmitting is not allowed by the base"),
+            None if busy => self.trip("the radio was transmitting already"),
+            None => {
+                if key == Key::Tune {
+                    let _ = self.tx.send(SerialCmd::Write("SWH16;".into()));
+                }
+                self.keyed = Some(Keyed { key, since: now, heard: now });
+            }
+        }
+    }
+
+    /// "Still keyed" came by UDP, with its count
+    fn still(&mut self, count: u32, now: Instant) {
+        if count > self.count {
+            self.count = count;
+            if let Some(k) = &mut self.keyed {
+                k.heard = now;
+            }
+        }
+    }
+
+    /// Call often.
+    fn check(&mut self, now: Instant) {
+        let Some(k) = &self.keyed else { return };
+        let most = if k.key == Key::Tune { MAX_TUNE } else { MAX_KEYED };
+        if now.saturating_duration_since(k.heard) >= self.limit {
+            self.trip(&format!("nothing heard from the remote for {} ms", self.limit.as_millis()));
+        } else if now.saturating_duration_since(k.since) >= most {
+            self.trip(&format!("keyed for {} seconds", most.as_secs()));
+        } else if !self.may_tx {
+            self.trip("transmitting was turned off at the base");
+        }
+    }
+
+    fn trip(&mut self, why: &str) {
+        self.tripped = true;
+        self.trips += 1;
+        self.why = why.to_string();
+        if self.keyed.take().is_some() {
+            self.receive();
+        }
+    }
+
+    /// Back to receive, whatever was going on. (Ptt goes ahead of anything queued.)
+    fn receive(&self) {
+        let _ = self.tx.send(SerialCmd::Ptt(false));
+        let _ = self.tx.send(SerialCmd::Write(CW_STOP.into()));
+    }
+
+    fn cw_going(&self) -> bool {
+        self.keyed.as_ref().is_some_and(|k| k.key == Key::Cw)
+    }
+}
+
+/// Where the sound goes, and when that was last asked for
+type Listener = Arc<Mutex<Option<(SocketAddr, Instant)>>>;
+
+/// The guard's thread, for one connection: what comes by UDP, and the watchdog. Nothing here
+/// waits for the TCP connection or the window.
+fn watch(udp: &UdpSocket, peer: IpAddr, token: &str, guard: &Mutex<Guard>, to: &Listener, stop: &AtomicBool) {
+    let mut buf = [0u8; 64];
+    while !stop.load(Ordering::SeqCst) {
+        match udp.recv_from(&mut buf) {
+            Ok((n, from)) if from.ip() == peer && n >= TOKEN && buf[..TOKEN] == *token.as_bytes() => match n - TOKEN {
+                0 => *to.lock().unwrap() = Some((from, Instant::now())),
+                4 => {
+                    let count = u32::from_be_bytes([buf[TOKEN], buf[TOKEN + 1], buf[TOKEN + 2], buf[TOKEN + 3]]);
+                    guard.lock().unwrap().still(count, Instant::now());
+                }
+                _ => {}
+            },
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            // (an earlier packet was not wanted)
+            Err(_) => thread::sleep(Duration::from_millis(2)),
+        }
+        guard.lock().unwrap().check(Instant::now());
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -353,6 +530,7 @@ struct BaseShared {
     wants: Wants,
     /// Who is connected
     peer: Option<String>,
+    keyed: Option<Key>,
     /// "Disconnect" was clicked: nobody gets in until it is allowed again
     held: bool,
     status: String,
@@ -403,7 +581,7 @@ impl Base {
             Err(e) => return fail(format!("Cannot listen on port {}: {}", port, e)),
         };
         let udp = match UdpSocket::bind(("0.0.0.0", port)) {
-            Ok(u) if u.set_nonblocking(true).is_ok() => u,
+            Ok(u) if u.set_read_timeout(Some(Duration::from_millis(20))).is_ok() => u,
             _ => return fail(format!("Cannot use UDP port {} for the sound", port)),
         };
         {
@@ -450,6 +628,11 @@ impl Base {
 
     pub fn peer(&self) -> Option<String> {
         self.shared.lock().unwrap().peer.clone()
+    }
+
+    /// What the remote has keyed
+    pub fn keyed(&self) -> Option<Key> {
+        self.shared.lock().unwrap().keyed
     }
 
     pub fn held(&self) -> bool {
@@ -505,6 +688,7 @@ fn serve(listener: &TcpListener, p: &BaseParts) {
         });
         let mut sh = p.shared.lock().unwrap();
         sh.peer = None;
+        sh.keyed = None;
         sh.wants = Wants::default();
         if let Err(e) = result {
             sh.status = format!("Waiting for a remote (last one: {})", e);
@@ -545,36 +729,90 @@ fn greet(sock: TcpStream, from: SocketAddr, p: &BaseParts) -> Result<(Conn, Stri
 /// The base's sound: sends blocks from the radio to whoever knocked last.
 struct SoundSender {
     udp: UdpSocket,
-    peer: IpAddr,
     token: String,
-    to: Option<(SocketAddr, Instant)>,
+    to: Listener,
     seq: u32,
+    waiting: Vec<i16>,
+    /// The last few packets' samples, oldest first
+    sent: VecDeque<Vec<i16>>,
 }
 
 impl SoundSender {
     fn send(&mut self, block: &[f32], rate: u32) {
-        let mut knock = [0u8; 64];
-        // (an error here is an earlier packet that was not wanted: there may be more to read)
-        for _ in 0..20 {
-            match self.udp.recv_from(&mut knock) {
-                Ok((n, from)) if from.ip() == self.peer && same(&String::from_utf8_lossy(&knock[..n]), &self.token) => {
-                    self.to = Some((from, Instant::now()));
-                }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                _ => {}
+        self.waiting.extend(block.iter().map(|s| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16));
+        while self.waiting.len() >= PACKET {
+            let part: Vec<i16> = self.waiting.drain(..PACKET).collect();
+            if self.sent.len() == COPY_AFTER {
+                self.sent.pop_front();
             }
-        }
-        for part in block.chunks(PACKET) {
-            if let Some((to, _)) = self.to.filter(|t| t.1.elapsed() < KNOCK_LASTS) {
-                let mut v = Vec::with_capacity(TOKEN + 8 + 2 * part.len());
+            self.sent.push_back(part);
+            let to = self.to.lock().unwrap().filter(|t| t.1.elapsed() < KNOCK_LASTS);
+            if let Some((to, _)) = to {
+                let mut v = Vec::with_capacity(TOKEN + 8 + 4 * PACKET);
                 v.extend(self.token.as_bytes());
                 v.extend(self.seq.to_be_bytes());
                 v.extend(rate.to_be_bytes());
-                v.extend(part.iter().flat_map(|s| ((s.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_be_bytes()));
+                // This one, and the one COPY_AFTER - 1 before it
+                for part in [self.sent.back(), self.sent.front()].into_iter().flatten() {
+                    v.extend(part.iter().flat_map(|s| s.to_be_bytes()));
+                }
                 let _ = self.udp.send_to(&v, to);
             }
             self.seq = self.seq.wrapping_add(1);
         }
+    }
+}
+
+/// Puts the packets in order at the remote, and covers what is lost for good.
+#[derive(Default)]
+struct Sorter {
+    next: Option<u32>,
+    early: BTreeMap<u32, Vec<f32>>,
+    last: f32,
+    fade_in: bool,
+}
+
+impl Sorter {
+    /// Add what came; returns what can be played now.
+    fn add(&mut self, seq: u32, now: Vec<f32>, copy: Vec<f32>) -> Vec<f32> {
+        let ahead = |next: u32, s: u32| s.wrapping_sub(next) as i32;
+        // The first, or the numbers start afresh
+        let next = match self.next {
+            Some(n) if ahead(n, seq).abs() < 200 => n,
+            _ => {
+                self.early.clear();
+                seq
+            }
+        };
+        for (s, part) in [(seq, now), (seq.wrapping_sub(COPY_AFTER as u32 - 1), copy)] {
+            if ahead(next, s) >= 0 {
+                self.early.entry(s).or_insert(part);
+            }
+        }
+        let mut next = next;
+        let mut out = Vec::new();
+        loop {
+            if let Some(mut part) = self.early.remove(&next) {
+                if std::mem::take(&mut self.fade_in) {
+                    for (i, v) in part.iter_mut().take(96).enumerate() {
+                        *v *= i as f32 / 96.0;
+                    }
+                }
+                self.last = part.last().copied().unwrap_or(0.0);
+                out.extend(part);
+            } else if ahead(next, seq) >= COPY_AFTER as i32 {
+                // Its copy would have come by now: fade to silence of the same length, so that
+                // programs reading the time from the sound (WSJT-X) do not see it jump
+                out.extend((0..PACKET).map(|i| self.last * 0.96f32.powi(i as i32)));
+                self.last = 0.0;
+                self.fade_in = true;
+            } else {
+                break;
+            }
+            next = next.wrapping_add(1);
+        }
+        self.next = Some(next);
+        out
     }
 }
 
@@ -611,6 +849,22 @@ impl Drop for SoundJob {
     }
 }
 
+struct EndOfSession {
+    guard: Arc<Mutex<Guard>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for EndOfSession {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let mut g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
+        if g.keyed.is_some() {
+            g.trip("the connection ended");
+        }
+        g.may_tx = false;
+    }
+}
+
 fn session(mut conn: Conn, listener: &TcpListener, p: &BaseParts) -> Result<(), String> {
     let mut sent_state = String::new();
     let (mut state_at, mut looked_at) = (Instant::now() - STATE_MAX, Instant::now() - STATE_STEP);
@@ -619,6 +873,16 @@ fn session(mut conn: Conn, listener: &TcpListener, p: &BaseParts) -> Result<(), 
     let mut rate = 0;
     let peer = conn.sock.peer_addr().map_err(|e| e.to_string())?.ip();
     let mut sound: Option<SoundJob> = None;
+    let guard = Arc::new(Mutex::new(Guard::new(p.tx.clone())));
+    let listener_at: Listener = Arc::default();
+    let udp = p.udp.try_clone().map_err(|e| e.to_string())?;
+    let stop = Arc::new(AtomicBool::new(false));
+    // However this ends, the radio goes back to receive
+    let _end = EndOfSession { guard: Arc::clone(&guard), stop: Arc::clone(&stop) };
+    {
+        let (token, guard, to) = (conn.token.clone(), Arc::clone(&guard), Arc::clone(&listener_at));
+        thread::spawn(move || watch(&udp, peer, &token, &guard, &to, &stop));
+    }
     while p.running.load(Ordering::SeqCst) {
         for (kind, body) in conn.receive()? {
             if kind != MSG {
@@ -628,7 +892,7 @@ fn session(mut conn: Conn, listener: &TcpListener, p: &BaseParts) -> Result<(), 
             match msg {
                 ToBase::Cat(c) => {
                     let radio = p.shared.lock().unwrap().info.radio;
-                    if allowed(&c, radio) {
+                    if allowed(&c, radio) || c == CW_STOP || (is_cw_text(&c) && guard.lock().unwrap().cw_going()) {
                         let _ = p.tx.send(SerialCmd::Write(c));
                     }
                 }
@@ -643,6 +907,10 @@ fn session(mut conn: Conn, listener: &TcpListener, p: &BaseParts) -> Result<(), 
                     // The window's thread sets the polling (see sync_display_flags)
                     p.ctx.request_repaint();
                 }
+                ToBase::Key(k) => {
+                    let busy = p.rig.lock().unwrap().is_tx;
+                    guard.lock().unwrap().key(k, busy, Instant::now());
+                }
                 ToBase::ClearCw => p.rig.lock().unwrap().cw_text.clear(),
                 ToBase::Got(n) => got = n,
                 ToBase::Alive | ToBase::Login { .. } => {}
@@ -653,6 +921,16 @@ fn session(mut conn: Conn, listener: &TcpListener, p: &BaseParts) -> Result<(), 
             let sh = p.shared.lock().unwrap();
             (sh.info.clone(), sh.wants, sh.held)
         };
+        let info = {
+            let mut g = guard.lock().unwrap();
+            g.may_tx = info.may_tx;
+            g.limit = Duration::from_millis(info.watchdog_ms.clamp(300, 1000) as u64);
+            BaseInfo { keyed: g.keyed.as_ref().map(|k| k.key), trips: g.trips, trip_why: g.why.clone(), ..info }
+        };
+        if p.shared.lock().unwrap().keyed != info.keyed {
+            p.shared.lock().unwrap().keyed = info.keyed;
+            p.ctx.request_repaint();
+        }
         if held {
             let _ = conn.send(&ToRemote::Bye("disconnected at the base".into()));
             return Err("disconnected here".into());
@@ -684,7 +962,14 @@ fn session(mut conn: Conn, listener: &TcpListener, p: &BaseParts) -> Result<(), 
         if want != sound.as_ref().map(|s| s.device.as_str()) {
             sound = match (want, p.udp.try_clone()) {
                 (Some(d), Ok(udp)) => {
-                    let out = SoundSender { udp, peer, token: conn.token.clone(), to: None, seq: 0 };
+                    let out = SoundSender {
+                        udp,
+                        token: conn.token.clone(),
+                        to: Arc::clone(&listener_at),
+                        seq: 0,
+                        waiting: Vec::new(),
+                        sent: VecDeque::new(),
+                    };
                     Some(SoundJob::start(d, out))
                 }
                 _ => None,
@@ -740,6 +1025,8 @@ struct LinkShared {
     clear_cw: bool,
     note: Option<(String, Instant)>,
     connected: bool,
+    /// What is keyed here, and when the window last said so
+    key: Option<(Key, Instant)>,
     /// When sound last arrived
     sound_at: Arc<Mutex<Option<Instant>>>,
 }
@@ -755,17 +1042,35 @@ pub struct Link {
     ctx: egui::Context,
 }
 
-/// Hear the base's sound until `stop`: knock, and hand what comes to the players.
-fn hear(base: SocketAddr, token: &str, players: &[Arc<Mutex<Player>>; 2], last: &Mutex<Option<Instant>>, stop: &AtomicBool) {
+/// What the remote's UDP thread and the link share
+#[derive(Default)]
+struct Ear {
+    stop: AtomicBool,
+    /// The sound is wanted
+    sound: AtomicBool,
+    /// Something is keyed: keep telling the base
+    keyed: AtomicBool,
+}
+
+/// The remote's UDP thread: knock and hand the sound that comes to the players, and tell the
+/// base that something is still keyed (TCP may hold that up on a poor Wi-Fi).
+fn hear(base: SocketAddr, token: &str, players: &[Arc<Mutex<Player>>; 2], last: &Mutex<Option<Instant>>, ear: &Ear) {
     let Ok(udp) = UdpSocket::bind("0.0.0.0:0") else { return };
-    if udp.connect(base).is_err() || udp.set_read_timeout(Some(Duration::from_millis(100))).is_err() {
+    if udp.connect(base).is_err() || udp.set_read_timeout(Some(Duration::from_millis(20))).is_err() {
         return;
     }
     let mut knocked: Option<Instant> = None;
-    let mut next: Option<u32> = None;
+    let mut still = Instant::now() - KEY_STEP;
+    let mut count = 0u32;
+    let mut sorter = Sorter::default();
     let mut buf = [0u8; 2048];
-    while !stop.load(Ordering::SeqCst) {
-        if knocked.is_none_or(|t| t.elapsed() >= KNOCK) {
+    while !ear.stop.load(Ordering::SeqCst) {
+        if ear.keyed.load(Ordering::SeqCst) && still.elapsed() >= KEY_STEP {
+            still = Instant::now();
+            count += 1;
+            let _ = udp.send(&[token.as_bytes(), &count.to_be_bytes()].concat());
+        }
+        if ear.sound.load(Ordering::SeqCst) && knocked.is_none_or(|t| t.elapsed() >= KNOCK) {
             let _ = udp.send(token.as_bytes());
             knocked = Some(Instant::now());
         }
@@ -774,13 +1079,13 @@ fn hear(base: SocketAddr, token: &str, players: &[Arc<Mutex<Player>>; 2], last: 
             Err(e) => {
                 // (nobody on that port yet, say: do not spin)
                 if !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
-                    thread::sleep(Duration::from_millis(50));
+                    thread::sleep(Duration::from_millis(20));
                 }
                 continue;
             }
         };
         let v = &buf[..n];
-        if n < TOKEN + 10 || &v[..TOKEN] != token.as_bytes() {
+        if n != TOKEN + 8 + 4 * PACKET || &v[..TOKEN] != token.as_bytes() {
             continue;
         }
         let word = |at: usize| u32::from_be_bytes([v[at], v[at + 1], v[at + 2], v[at + 3]]);
@@ -788,29 +1093,23 @@ fn hear(base: SocketAddr, token: &str, players: &[Arc<Mutex<Player>>; 2], last: 
         if !(8_000..=384_000).contains(&rate) {
             continue;
         }
-        let gap = next.map_or(0, |x| seq.wrapping_sub(x) as i32);
-        if (-50..0).contains(&gap) {
-            continue; // late, or twice: its time has passed
-        }
-        next = Some(seq.wrapping_add(1));
-        let sound: Vec<f32> =
-            v[TOKEN + 8..].chunks_exact(2).map(|b| i16::from_be_bytes([b[0], b[1]]) as f32 / 32767.0).collect();
-        // Silence for what got lost, so that programs reading the time from the sound
-        // (WSJT-X) do not see it jump
-        let lost = if gap < 20 { gap.max(0) as usize * sound.len() } else { 0 };
+        let samples = |at: usize| -> Vec<f32> {
+            v[at..at + 2 * PACKET].chunks_exact(2).map(|b| i16::from_be_bytes([b[0], b[1]]) as f32 / 32767.0).collect()
+        };
+        let sound = sorter.add(seq, samples(TOKEN + 8), samples(TOKEN + 8 + 2 * PACKET));
         for p in players {
-            p.lock().unwrap().push(std::iter::repeat_n(0.0, lost).chain(sound.iter().copied()), rate);
+            p.lock().unwrap().push(sound.iter().copied(), rate);
         }
         *last.lock().unwrap() = Some(Instant::now());
     }
 }
 
 /// Stops its thread when the connection ends, however it ends
-struct StopOnDrop(Arc<AtomicBool>);
+struct StopOnDrop(Arc<Ear>);
 
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.0.stop.store(true, Ordering::SeqCst);
     }
 }
 
@@ -835,6 +1134,11 @@ impl Link {
 
     pub fn set_wants(&self, wants: Wants) {
         self.shared.lock().unwrap().wants = wants;
+    }
+
+    /// What is keyed here now. Call every frame: it counts for a second.
+    pub fn set_key(&self, key: Option<Key>) {
+        self.shared.lock().unwrap().key = key.map(|k| (k, Instant::now()));
     }
 
     pub fn clear_cw(&self) {
@@ -889,6 +1193,7 @@ impl Link {
         {
             let mut sh = self.shared.lock().unwrap();
             sh.connected = false;
+            sh.key = None;
         }
         self.pan.put(None, why, false);
         let mut st = rig.lock().unwrap();
@@ -944,7 +1249,13 @@ impl Link {
         self.shared.lock().unwrap().connected = true;
         let token = sound_token(password.trim(), &theirs, &mine);
         let sound_at = Arc::clone(&self.shared.lock().unwrap().sound_at);
-        let mut ears: Option<StopOnDrop> = None;
+        let ear = StopOnDrop(Arc::default());
+        {
+            let (players, flags) = (self.players.clone(), Arc::clone(&ear.0));
+            thread::spawn(move || hear(addr, &token, &players, &sound_at, &flags));
+        }
+        let mut keyed: Option<Key> = None;
+        let mut key_at = Instant::now();
         let mut radio = None;
         let mut told: Option<Wants> = None;
         let mut spectra = 0u64;
@@ -987,14 +1298,23 @@ impl Link {
                 self.ctx.request_repaint();
             }
 
+            // (commands first, then the key: CW text must not go ahead of the word that CW is keyed)
             queue.extend(rx.try_iter());
+            // Keyed only while the window keeps saying so: if it hangs, nobody could stop it
+            let want = self.shared.lock().unwrap().key.filter(|k| k.1.elapsed() < Duration::from_secs(1)).map(|k| k.0);
+            if want != keyed || (want.is_some() && key_at.elapsed() >= KEY_STEP) {
+                keyed = want;
+                key_at = Instant::now();
+                ear.0.keyed.store(want.is_some(), Ordering::SeqCst);
+                conn.send(&ToBase::Key(want))?;
+            }
             while let Some(cmd) = queue.pop_front() {
                 match cmd {
                     SerialCmd::Reconnect(t) => return Ok(Some(t)),
-                    SerialCmd::Write(c) if radio.is_some_and(|r| allowed(&c, r)) => conn.send(&ToBase::Cat(c))?,
+                    SerialCmd::Write(c) if radio.is_some_and(|r| allowed(&c, r)) || is_cw_text(&c) || c == CW_STOP => conn.send(&ToBase::Cat(c))?,
                     SerialCmd::Write(c) => {
                         // Only what was clicked deserves a word, not the window's own reads
-                        if ["TX", "KY", "SWH16", "MN"].iter().any(|p| c.starts_with(p)) {
+                        if ["TX", "SWH16", "MN"].iter().any(|p| c.starts_with(p)) {
                             self.set_note("Not available from the remote yet");
                         }
                     }
@@ -1015,15 +1335,7 @@ impl Link {
             if told != Some(wants) {
                 conn.send(&ToBase::Wants(wants))?;
                 told = Some(wants);
-                if wants.sound != ears.is_some() {
-                    ears = wants.sound.then(|| {
-                        let stop = Arc::new(AtomicBool::new(false));
-                        let (token, players, at, off) =
-                            (token.clone(), self.players.clone(), Arc::clone(&sound_at), Arc::clone(&stop));
-                        thread::spawn(move || hear(addr, &token, &players, &at, &off));
-                        StopOnDrop(stop)
-                    });
-                }
+                ear.0.sound.store(wants.sound, Ordering::SeqCst);
             }
             if clear {
                 conn.send(&ToBase::ClearCw)?;
@@ -1182,6 +1494,52 @@ mod tests {
             })
             .collect();
         assert_eq!(got, ["FA00007040000;FA;", "MD2;"]);
+        // TUNE, not allowed at first
+        s.link.set_key(Some(Key::Tune));
+        wait("refusal", || s.link.info().is_some_and(|i| i.trips == 1 && i.trip_why.contains("not allowed")));
+        assert!(s.base_rx.try_recv().is_err());
+        s.link.set_key(None);
+        s.base.set_info(BaseInfo { radio: Radio::FT710, pan: Pan::Scope, may_tx: true, watchdog_ms: 500, ..Default::default() });
+        wait("allowed", || s.link.info().is_some_and(|i| i.may_tx));
+        let next = |what: &str| match s.base_rx.recv_timeout(Duration::from_secs(5)).expect(what) {
+            SerialCmd::Write(c) => c,
+            SerialCmd::Ptt(on) => format!("ptt {}", on),
+            _ => panic!("{}", what),
+        };
+        s.link.set_key(Some(Key::Tune));
+        assert_eq!(next("tune"), "SWH16;");
+        // Kept up for longer than the watchdog's time
+        for _ in 0..15 {
+            s.link.set_key(Some(Key::Tune));
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert!(s.base_rx.try_recv().is_err() && s.base.keyed() == Some(Key::Tune));
+        s.link.set_key(None);
+        assert_eq!((next("off"), next("off")), ("ptt false".into(), CW_STOP.into()));
+        // The window hangs: it is off within a second and a bit
+        s.link.set_key(Some(Key::Tune));
+        assert_eq!(next("tune again"), "SWH16;");
+        let t = Instant::now();
+        assert_eq!((next("off by itself"), next("off by itself")), ("ptt false".into(), CW_STOP.into()));
+        assert!(t.elapsed() < Duration::from_millis(1400), "{:?}", t.elapsed());
+        // CW text goes through while CW is keyed, and only then
+        s.tx.send(SerialCmd::Write("KY NO;KY;".into())).unwrap();
+        thread::sleep(Duration::from_millis(200));
+        assert!(s.base_rx.try_recv().is_err());
+        s.link.set_key(Some(Key::Cw));
+        wait("cw", || s.base.keyed() == Some(Key::Cw));
+        s.tx.send(SerialCmd::Write("KY CQ DE W1AW ;KY;".into())).unwrap();
+        assert_eq!(next("text"), "KY CQ DE W1AW ;KY;");
+        s.link.set_key(None);
+        wait("cw done", || s.base.keyed().is_none());
+        assert!(s.base_rx.try_recv().is_err(), "the text plays to its end");
+        // Sent away while tuning: unkeyed at once
+        s.link.set_key(Some(Key::Tune));
+        assert_eq!(next("tune"), "SWH16;");
+        s.base.hold(true);
+        assert_eq!((next("off"), next("off")), ("ptt false".into(), CW_STOP.into()));
+        s.base.hold(false);
+        wait("back again", || s.link.is_connected());
         assert!(s.link.note().is_some());
         // What is on the remote's screen
         s.link.set_wants(Wants { meters: true, ..Default::default() });
@@ -1203,24 +1561,39 @@ mod tests {
     #[test]
     fn sound_goes_to_the_one_who_knocks() {
         let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
-        udp.set_nonblocking(true).unwrap();
         let (base, peer) = (udp.local_addr().unwrap(), "127.0.0.1".parse().unwrap());
         let token = sound_token("secret", "a", "b");
         assert_eq!(token.len(), TOKEN);
-        let mut out = SoundSender { udp, peer, token: token.clone(), to: None, seq: u32::MAX - 20 };
+        udp.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let (guard, to, off) = (Arc::new(Mutex::new(Guard::new(tx))), Listener::default(), Arc::new(AtomicBool::new(false)));
+        {
+            let (udp, token, guard, to, off) =
+                (udp.try_clone().unwrap(), token.clone(), Arc::clone(&guard), Arc::clone(&to), Arc::clone(&off));
+            thread::spawn(move || watch(&udp, peer, &token, &guard, &to, &off));
+        }
+        let mut out = SoundSender {
+            udp,
+            token: token.clone(),
+            to: Arc::clone(&to),
+            seq: u32::MAX - 20,
+            waiting: Vec::new(),
+            sent: VecDeque::new(),
+        };
         // Nothing goes out to nobody, nor to somebody with another token
         let other = UdpSocket::bind("127.0.0.1:0").unwrap();
         other.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
         other.send_to(sound_token("Secret", "a", "b").as_bytes(), base).unwrap();
         thread::sleep(Duration::from_millis(50));
         out.send(&[0.5; 480], 48_000);
-        assert!(out.to.is_none() && other.recv(&mut [0; 2048]).is_err());
+        assert!(to.lock().unwrap().is_none() && other.recv(&mut [0; 2048]).is_err());
 
         let players: [Arc<Mutex<Player>>; 2] = Default::default();
-        let (at, stop) = (Arc::new(Mutex::new(None)), Arc::new(AtomicBool::new(false)));
+        let (at, flags) = (Arc::new(Mutex::new(None)), Arc::new(Ear::default()));
+        flags.sound.store(true, Ordering::SeqCst);
         let ear = {
-            let (players, at, stop) = (players.clone(), Arc::clone(&at), Arc::clone(&stop));
-            thread::spawn(move || hear(base, &token, &players, &at, &stop))
+            let (players, at, flags) = (players.clone(), Arc::clone(&at), Arc::clone(&flags));
+            thread::spawn(move || hear(base, &token, &players, &at, &flags))
         };
         // 48 kHz in, 44.1 kHz out, the packet count running over on the way
         let mut got = [Vec::new(), Vec::new()];
@@ -1236,11 +1609,94 @@ mod tests {
                 g.extend(b);
             }
         }
-        stop.store(true, Ordering::SeqCst);
+        flags.stop.store(true, Ordering::SeqCst);
+        off.store(true, Ordering::SeqCst);
         ear.join().unwrap();
         assert!(at.lock().unwrap().is_some());
         for g in got {
             assert!(g.iter().filter(|v| (**v - 0.5).abs() < 0.01).count() > 44_100 / 4, "sound missing");
+        }
+    }
+
+    #[test]
+    fn lost_packets_are_made_good_or_faded() {
+        let part = |n: u32| vec![n as f32; PACKET];
+        let back = COPY_AFTER as u32 - 1;
+        let run = |drop: &dyn Fn(u32) -> bool| -> Vec<f32> {
+            let mut s = Sorter::default();
+            (100..160).filter(|n| !drop(*n)).flat_map(|n| s.add(n, part(n), part(n - back))).collect()
+        };
+        let whole = run(&|_| false);
+        assert_eq!(whole.len(), 60 * PACKET);
+        assert!(whole.chunks(PACKET).zip(100..).all(|(c, n)| c == part(n)));
+        // Three in a row come back from the copies
+        assert_eq!(run(&|n| (120..123).contains(&n)), whole);
+        // Out of order and twice is no matter either
+        let mut s = Sorter::default();
+        let mixed: Vec<f32> = [100, 102, 101, 101, 103, 105, 104, 106].into_iter().flat_map(|n| s.add(n, part(n), part(n - back))).collect();
+        assert_eq!(mixed, whole[..7 * PACKET]);
+        // Ten in a row do not, but the time is right and it fades
+        let holed = run(&|n| (120..130).contains(&n));
+        assert_eq!(holed.len(), whole.len());
+        assert!(holed[20 * PACKET + 200].abs() < 1.0 && holed[45 * PACKET] == 145.0);
+    }
+
+    #[test]
+    fn the_watchdog() {
+        let (tx, rx) = mpsc::channel();
+        let sent = || -> Vec<String> {
+            rx.try_iter()
+                .map(|c| match c {
+                    SerialCmd::Write(c) => c,
+                    SerialCmd::Ptt(on) => format!("ptt {}", on),
+                    _ => "?".into(),
+                })
+                .collect()
+        };
+        let off = || vec!["ptt false".to_string(), CW_STOP.to_string()];
+        let (mut g, t) = (Guard::new(tx), Instant::now());
+        let ms = |n: u64| t + Duration::from_millis(n);
+        g.may_tx = true;
+        g.key(Some(Key::Tune), false, ms(0));
+        assert_eq!(sent(), ["SWH16;"]);
+        // Heard by TCP or UDP
+        g.key(Some(Key::Tune), true, ms(400));
+        g.check(ms(800));
+        g.still(1, ms(800));
+        g.check(ms(1299));
+        assert!(g.keyed.is_some() && sent().is_empty());
+        // An old packet sent again does not keep it up
+        g.still(1, ms(1290));
+        g.check(ms(1300));
+        assert!(g.keyed.is_none() && g.trips == 1);
+        assert_eq!(sent(), off());
+        // Deaf until let go
+        g.key(Some(Key::Tune), false, ms(1310));
+        g.still(2, ms(1310));
+        assert!(g.keyed.is_none() && sent().is_empty());
+        g.key(None, false, ms(1400));
+        g.key(Some(Key::Tune), false, ms(1500));
+        assert_eq!(sent(), ["SWH16;"]);
+        // The time limit
+        let mut at = 1500;
+        while g.keyed.is_some() && at < 100_000 {
+            at += 100;
+            g.key(Some(Key::Tune), true, ms(at));
+            g.check(ms(at));
+        }
+        assert_eq!((at, sent()), (61_500, off()));
+        // Someone at the base is transmitting; turned off at the base
+        g.key(None, false, ms(at));
+        g.key(Some(Key::Tune), true, ms(at));
+        assert!(g.keyed.is_none() && sent().is_empty());
+        g.key(None, false, ms(at));
+        g.key(Some(Key::Cw), false, ms(at));
+        assert!(g.cw_going() && sent().is_empty());
+        g.may_tx = false;
+        g.check(ms(at));
+        assert_eq!(sent(), off());
+        for (c, ok) in [("KY CQ DE WR9R ;KY;", true), ("KY;", true), ("KY A;TX;", false), ("KY <;", false), ("KYA;", false), ("KY A", false)] {
+            assert_eq!(is_cw_text(c), ok, "{}", c);
         }
     }
 

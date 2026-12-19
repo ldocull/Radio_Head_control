@@ -419,9 +419,7 @@ pub struct RigState {
     pub keyer_wpm: Option<u32>,
     // KY; reply: the K3's CW text buffer is full. ky_replies counts the replies, so the
     // keyer can tell a fresh answer from an old one.
-    #[serde(skip)]
     pub ky_full: bool,
-    #[serde(skip)]
     pub ky_replies: u64,
 }
 

@@ -335,6 +335,10 @@ struct ElecraftP3App {
     out_devices: Vec<String>,
     base: remote::Base,
     base_wants: remote::Wants,
+    // At the remote: how often the base had unkeyed us when last looked, and when the radio
+    // was last seen sending our CW
+    base_trips: u32,
+    cw_seen_tx: Option<Instant>,
     iq_view: iq::IqView,
     iq_devices: Vec<String>,
     // CW decoded from the radio's audio (see sync_cw_decode)
@@ -586,6 +590,8 @@ impl ElecraftP3App {
             out_devices: Vec::new(),
             base: Default::default(),
             base_wants: Default::default(),
+            base_trips: 0,
+            cw_seen_tx: None,
             iq_view: iq::IqView::new(),
             iq_devices: Vec::new(),
             cw_listener: Default::default(),
@@ -705,6 +711,45 @@ impl ElecraftP3App {
 
     /// Every frame, with two PCs. The remote takes over what radio the base has and tells it
     /// what is on this screen; the base says what it has, and reads for the remote too.
+    /// At the remote: the base is there and lets us transmit. Says why not, if asked to.
+    fn remote_may_tx(&self, say: bool) -> bool {
+        let ok = self.link.is_connected() && self.link.info().is_some_and(|i| i.may_tx);
+        if !ok && say {
+            self.link.set_note("The base does not let the remote transmit (its Setup)");
+        }
+        ok
+    }
+
+    /// At the remote: tell the base what is keyed here, every frame (see remote::Guard), and
+    /// let go when the base has unkeyed us.
+    fn remote_key(&mut self) {
+        let info = self.link.info().filter(|_| self.link.is_connected());
+        let trips = info.as_ref().map_or(0, |i| i.trips);
+        if info.is_none() || trips > self.base_trips {
+            if let Some(i) = info.as_ref() {
+                self.link.set_note(&format!("Back to receive: {}", i.trip_why));
+            }
+            self.tune_on = false;
+            if self.cw.active_within(Duration::from_secs(30)) || self.cw_seen_tx.is_some() {
+                self.cw_stop();
+            }
+            self.cw_seen_tx = None;
+        }
+        self.base_trips = trips;
+        // CW is keyed until the radio has sent what it was given, not just until it has it
+        let sending = self.rig_state.lock().unwrap().is_tx;
+        if self.cw.active_within(Duration::from_secs(2)) || (sending && self.cw_seen_tx.is_some()) {
+            self.cw_seen_tx = Some(Instant::now());
+        } else if self.cw_seen_tx.is_some_and(|t| t.elapsed() > Duration::from_millis(1500)) {
+            self.cw_seen_tx = None;
+        }
+        self.link.set_key(if self.tune_on {
+            Some(remote::Key::Tune)
+        } else {
+            self.cw_seen_tx.map(|_| remote::Key::Cw)
+        });
+    }
+
     fn remote_frame(&mut self) {
         // The feed goes on while the speaker is muted
         let c = &self.config;
@@ -713,6 +758,7 @@ impl ElecraftP3App {
         // (the ear hears loudness in steps of ratio, not of amount)
         self.speaker.player.lock().unwrap().volume = c.remote_volume * c.remote_volume;
         if self.config.remote_on {
+            self.remote_key();
             if self.link.is_connected() && self.link.info().is_some_and(|i| self.config.follow_base(&i)) {
                 self.apply_p3_present();
             }
@@ -760,6 +806,11 @@ impl ElecraftP3App {
             cw_wpm: cw.heard.wpm.map(|w| w.round() as u32),
             sound_problem: String::new(), // (remote.rs knows it)
             sound_in: self.config.cw_audio_in.clone(),
+            may_tx: self.config.share_tx,
+            watchdog_ms: self.config.share_watchdog_ms,
+            keyed: None,
+            trips: 0,
+            trip_why: String::new(), // (these too)
             offsets: comms::mode_list().iter().map(|&(name, id)| (id, self.config.iq_offset_in(name))).collect(),
         });
     }
@@ -1573,8 +1624,8 @@ impl ElecraftP3App {
             status_line(ui, color, &text);
             ui.label(
                 egui::RichText::new(
-                    "Control, meters, spectrum and received sound. Transmitting is not there yet: \
-                     nothing here can key the radio.",
+                    "Control, meters, spectrum, received sound, TUNE and CW. Voice and WSJT-X cannot \
+                     transmit from here yet.",
                 )
                 .small()
                 .weak(),
@@ -1626,7 +1677,7 @@ impl ElecraftP3App {
         ui.label(
             egui::RichText::new(
                 "For a laptop on your home network running this program, with \"at another PC\" \
-                 chosen in its Setup. One at a time; it cannot transmit yet.",
+                 chosen in its Setup. One at a time.",
             )
             .small()
             .weak(),
@@ -1653,6 +1704,28 @@ impl ElecraftP3App {
             self.config.share_enabled = self.base.is_running();
             self.config.save();
         }
+        ui.horizontal(|ui| {
+            if ui
+                .checkbox(&mut self.config.share_tx, "The remote may transmit (TUNE, CW)")
+                .on_hover_text("Off: it can tune and listen only")
+                .changed()
+            {
+                self.config.save();
+            }
+            let r = ui
+                .add_enabled(
+                    self.config.share_tx,
+                    egui::DragValue::new(&mut self.config.share_watchdog_ms).range(300..=1000).speed(10).suffix(" ms"),
+                )
+                .on_hover_text(
+                    "Watchdog: when nothing is heard from the remote for this long while it transmits, \
+                     the radio goes back to receive and stays there until it is keyed again. Longer \
+                     for a poor Wi-Fi.",
+                );
+            if r.drag_stopped() || r.lost_focus() {
+                self.config.save();
+            }
+        });
         let (status, ok) = self.base.status();
         let color = if ok { egui::Color32::from_rgb(60, 190, 110) } else { egui::Color32::from_rgb(230, 70, 70) };
         if self.base.is_running() {
@@ -3331,6 +3404,7 @@ impl ElecraftP3App {
     /// Never leave the transmitter keyed: if TUNE is on, drop back to receive.
     fn stop_tune_if_active(&mut self) {
         if self.tune_on {
+            self.link.set_key(None);
             self.send_cat("RX;");
             self.tune_on = false;
             self.tune_seen_tx = false;
@@ -4385,8 +4459,8 @@ impl ElecraftP3App {
     /// VFO A is in a mode the K3 keys KY text in: CW / CW-REV, or DATA / DATA-REV (the
     /// K3 sends the text as RTTY or PSK31 there).
     fn cw_mode_ok(&self) -> bool {
-        if self.config.remote_on {
-            return false; // (nothing is transmitted from a remote yet)
+        if self.config.remote_on && !self.remote_may_tx(false) {
+            return false;
         }
         let mode = self.rig_state.lock().unwrap().mode_a;
         // (a Yaesu's keyer memories are CW only)
@@ -4584,8 +4658,7 @@ impl ElecraftP3App {
             self.cw_set_note(&format!("F{} has no message (CW messages…)", n));
             return;
         }
-        if self.config.remote_on {
-            self.link.set_note("CW cannot be sent from the remote yet");
+        if self.config.remote_on && !self.remote_may_tx(true) {
             return;
         }
         if !self.cw_mode_ok() {
@@ -4703,7 +4776,7 @@ impl ElecraftP3App {
         for n in pressed {
             self.fire_cw_macro(n);
         }
-        if f12 && !self.config.remote_on {
+        if f12 && (!self.config.remote_on || self.remote_may_tx(true)) {
             self.cw_type_open = !self.cw_type_open;
         }
         // Esc stops CW first; with no CW going it clears N3FJP's entry (when turned on)
@@ -4785,8 +4858,11 @@ impl ElecraftP3App {
             let st = self.rig_state.lock().unwrap();
             (st.ky_replies, st.ky_full)
         };
-        if let Some(cmd) = self.cw.pump(replies, full) {
-            self.send_cat(&cmd);
+        // (from a remote once the base has been told: see remote_key)
+        if !self.config.remote_on || self.cw_seen_tx.is_some() {
+            if let Some(cmd) = self.cw.pump(replies, full) {
+                self.send_cat(&cmd);
+            }
         }
         if self.cw.active_within(Duration::from_secs(2)) || self.cw_waiting_call.is_some() {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -5922,7 +5998,8 @@ impl eframe::App for ElecraftP3App {
                                     self.send_cat("RX;");
                                     self.tune_on = false;
                                 } else if self.config.remote_on {
-                                    self.link.set_note("TUNE is not available from the remote yet");
+                                    // (remote_key has the base do it)
+                                    self.tune_on = self.remote_may_tx(true);
                                 } else {
                                     self.send_cat(&format!("SWH{};", sw.tune));
                                     self.tune_on = true;
@@ -6485,11 +6562,12 @@ impl eframe::App for ElecraftP3App {
                 if self.base.is_running() {
                     ui.separator();
                     if let Some(peer) = self.base.peer() {
-                        ui.label(
-                            egui::RichText::new(format!("Remote: {}", peer))
-                                .small()
-                                .color(egui::Color32::from_rgb(60, 190, 110)),
-                        );
+                        let (what, color) = match self.base.keyed() {
+                            Some(remote::Key::Tune) => (" TUNE", widgets::TX_COLOR),
+                            Some(remote::Key::Cw) => (" sending CW", widgets::TX_COLOR),
+                            None => ("", egui::Color32::from_rgb(60, 190, 110)),
+                        };
+                        ui.label(egui::RichText::new(format!("Remote: {}{}", peer, what)).small().color(color));
                         if ui
                             .small_button("Disconnect remote")
                             .on_hover_text("Send it away and keep it out until allowed again")

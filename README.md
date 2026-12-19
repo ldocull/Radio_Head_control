@@ -451,8 +451,8 @@ messages, rotator and amplifier settings are shared.
 
 Use the radio in the shack from a laptop elsewhere in the house. Both PCs run this program, in
 the same version: the one at the radio is the **base**, the laptop the **remote**. So far:
-**control, meters, spectrum, received sound and decoded CW. The remote cannot transmit yet:**
-the base passes on only commands that cannot key the radio.
+**control, meters, spectrum, received sound, decoded CW, TUNE and sending CW.** Voice and
+WSJT-X cannot transmit from the remote yet.
 
 1. At the base, in **Setup** under **Remote**, type a password and tick **Share this radio**.
    The line below shows this PC's address. Windows may ask whether to let the program through
@@ -470,6 +470,15 @@ the base passes on only commands that cannot key the radio.
   muted, into a virtual audio cable for a program on the laptop. It is about a tenth of a
   second behind, more on a poor Wi-Fi, and goes uncompressed (about 0.8 Mbit/s) over UDP, on
   the same port number.
+- **Transmitting** is off until **The remote may transmit** is ticked in Setup at the base. Then
+  TUNE, the F-key messages and keyboard sending work at the remote; Esc and Stop end them.
+- **Watchdog:** while the remote transmits it says so ten times a second. When the base hears
+  nothing for half a second (300 to 1000 ms, in Setup there), it puts the radio back to receive,
+  and nothing is keyed until the remote has let go and starts again. It does the same when the
+  connection ends, when the remote's window hangs, after 60 seconds of TUNE and after 5 minutes
+  of CW. The base itself must be running for this: as a last resort, also set the radio's own
+  time-out timer (TOT) if it has one. An FT-891 cannot be stopped in the middle of a CW memory
+  (see above), so up to 49 characters may still go out.
 - The laptop's own Hamlib server works for frequency, mode and split. PTT is refused.
 - **Disconnect remote** at the bottom of the base's window sends the remote away and keeps it out
   until **Allow remote** is clicked. After a dropped connection the remote tries again by itself.
