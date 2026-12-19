@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 /// Wait this long before trying an input again that is not there or went away.
 const RETRY: Duration = Duration::from_secs(3);
 
-/// Read `device` until `running` is cleared: mono blocks with their sample rate go to
+/// Read `device` ("" = the PC's default input) until `running` is cleared: mono blocks with their sample rate go to
 /// `block`, what is going on to `status` (text, working). An input that is missing or stops
 /// (a USB plug pulled, a radio switched off) is tried again until it is back.
 pub fn read_input(
@@ -37,11 +37,15 @@ fn read_once(
     status: &mut impl FnMut(String, bool),
     block: &mut impl FnMut(&[f32], u32),
 ) -> Result<(), String> {
-    let device = cpal::default_host()
-        .input_devices()
-        .map_err(|e| e.to_string())?
-        .find(|d| d.name().is_ok_and(|n| n == name))
-        .ok_or_else(|| format!("sound input \"{}\" not found", name))?;
+    let host = cpal::default_host();
+    let device = if name.is_empty() {
+        host.default_input_device().ok_or("this PC has no sound input")?
+    } else {
+        host.input_devices()
+            .map_err(|e| e.to_string())?
+            .find(|d| d.name().is_ok_and(|n| n == name))
+            .ok_or_else(|| format!("sound input \"{}\" not found", name))?
+    };
     let config = device.default_input_config().map_err(|e| e.to_string())?;
     let rate = config.sample_rate().0;
     let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(64);
@@ -181,6 +185,19 @@ impl Default for Player {
 impl Player {
     fn waiting(&self) -> f64 {
         self.buf.len() as f64 / self.rate as f64
+    }
+
+    /// Nothing left to play
+    pub fn is_dry(&self) -> bool {
+        self.filling || self.buf.len() < 4
+    }
+
+    /// Drop what is waiting, for a fresh start
+    pub fn clear(&mut self) {
+        self.buf.clear();
+        self.pos = 0.0;
+        self.filling = true;
+        self.gain = 0.0;
     }
 
     pub fn push(&mut self, samples: impl Iterator<Item = f32>, rate: u32) {

@@ -451,8 +451,8 @@ messages, rotator and amplifier settings are shared.
 
 Use the radio in the shack from a laptop elsewhere in the house. Both PCs run this program, in
 the same version: the one at the radio is the **base**, the laptop the **remote**. So far:
-**control, meters, spectrum, received sound, decoded CW, TUNE and sending CW.** Voice and
-WSJT-X cannot transmit from the remote yet.
+**control, meters, spectrum, sound both ways, CW (decoded and sent), TUNE, voice, and WSJT-X,
+VARA and the like running on the laptop.**
 
 1. At the base, in **Setup** under **Remote**, type a password and tick **Share this radio**.
    The line below shows this PC's address. Windows may ask whether to let the program through
@@ -477,11 +477,29 @@ WSJT-X cannot transmit from the remote yet.
 - **Watchdog:** while the remote transmits it says so ten times a second. When the base hears
   nothing for half a second (300 to 1000 ms, in Setup there), it puts the radio back to receive,
   and nothing is keyed until the remote has let go and starts again. It does the same when the
-  connection ends, when the remote's window hangs, after 60 seconds of TUNE and after 5 minutes
-  of CW. The base itself must be running for this: as a last resort, also set the radio's own
+  connection ends, when the remote's window hangs, when voice or data comes without its sound,
+  after 60 seconds of TUNE and after 5 minutes of anything else. The base itself must be running for this: as a last resort, also set the radio's own
   time-out timer (TOT) if it has one. An FT-891 cannot be stopped in the middle of a CW memory
   (see above), so up to 49 characters may still go out.
-- The laptop's own Hamlib server works for frequency, mode and split. PTT is refused.
+- **Voice:** at the base, under **Remote** in Setup, pick **Sound to the radio** (the output WSJT-X
+  uses there; on an FT-710 *USB Audio CODEC*). In LSB, USB, AM and FM the laptop then has a **PTT**
+  button: click to talk, click again to stop. With **SPACE talks** ticked, hold the space bar
+  instead; it does nothing while a box is being typed in or another window is in front. Set
+  **Mic** by the bar beside it and the radio's ALC. The microphone is open in these modes, so
+  that the first word is not lost, but sends only while PTT is on. The laptop's speaker is
+  silent meanwhile. On an FT-710 leave **MOD SOURCE** on AUTO (as it comes): keyed by CAT, it
+  takes the sound from USB. A K3 or KX3 must be set to its line input.
+- **WSJT-X, JS8Call, VARA on the laptop** need two virtual audio cables (such as VB-CABLE), one
+  for each direction:
+
+  | | In Radio Head's Setup on the laptop | In the program |
+  |---|---|---|
+  | Receive | **Sound to WSJT-X** = cable 1's *Input* | sound input = cable 1's *Output* |
+  | Transmit | **Sound from WSJT-X** = cable 2's *Output* | sound output = cable 2's *Input* |
+  | Rig and PTT | **Enable Hamlib server** | rig *Hamlib NET rigctl*, `127.0.0.1:4532`, PTT by CAT |
+
+  Sound is about a tenth of a second late each way. FT8 and JS8 do not mind; VARA's quick turns
+  may.
 - **Disconnect remote** at the bottom of the base's window sends the remote away and keeps it out
   until **Allow remote** is clicked. After a dropped connection the remote tries again by itself.
 - One remote at a time, from private (home network) addresses only. The password is never sent,

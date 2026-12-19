@@ -332,6 +332,12 @@ struct ElecraftP3App {
     // The base's sound at the remote: on the speaker, and to programs such as WSJT-X
     speaker: audio::Output,
     feed: audio::Output,
+    // At the base: the remote's sound, into the radio
+    radio_out: audio::Output,
+    // The PTT button at the remote is on; the space bar must be let go first (the base ended
+    // what it keyed)
+    ptt_click: bool,
+    space_dead: std::cell::Cell<bool>,
     out_devices: Vec<String>,
     base: remote::Base,
     base_wants: remote::Wants,
@@ -589,6 +595,9 @@ impl ElecraftP3App {
             link,
             speaker,
             feed,
+            radio_out: Default::default(),
+            ptt_click: false,
+            space_dead: Default::default(),
             out_devices: Vec::new(),
             base: Default::default(),
             base_wants: Default::default(),
@@ -708,6 +717,7 @@ impl ElecraftP3App {
             Arc::clone(&self.rig_state),
             self.serial_tx.clone(),
             self.iq.tap(),
+            Arc::clone(&self.radio_out.player),
             self.egui_ctx.clone(),
         );
     }
@@ -723,6 +733,86 @@ impl ElecraftP3App {
         ok
     }
 
+    /// VFO A is in a voice mode
+    fn voice_mode(&self) -> bool {
+        matches!(self.rig_state.lock().unwrap().mode_a, Some(1) | Some(2) | Some(4) | Some(5))
+    }
+
+    /// At the remote: PTT is on, by the button or the space bar. (Not the space bar while any
+    /// box is being typed in, nor with the window in the background.)
+    fn talks(&self) -> bool {
+        let down = self.egui_ctx.input(|i| i.key_down(egui::Key::Space));
+        if !down {
+            self.space_dead.set(false);
+        }
+        let space = self.config.remote_space_ptt
+            && down
+            && !self.space_dead.get()
+            && !self.egui_ctx.wants_keyboard_input()
+            && self.egui_ctx.input(|i| i.focused);
+        (self.ptt_click || space)
+            && !self.tune_on
+            && self.voice_mode()
+            && self.remote_may_tx(false)
+            && self.link.info().is_some_and(|i| i.tx_problem.is_empty())
+    }
+
+    /// At the remote, in a voice mode: PTT, the space bar for it, and the microphone.
+    fn ptt_row(&mut self, ui: &mut egui::Ui) {
+        let amber = egui::Color32::from_rgb(230, 170, 40);
+        let on = self.talks();
+        ui.horizontal(|ui| {
+            let text = egui::RichText::new(if on { "  TALKING  " } else { "     PTT     " }).size(20.0).strong();
+            let mut b = egui::Button::new(if on { text.color(egui::Color32::WHITE) } else { text });
+            if on {
+                b = b.fill(widgets::TX_COLOR);
+            }
+            if ui.add(b).on_hover_text("Click to talk, click again to stop").clicked() {
+                self.ptt_click = !self.ptt_click;
+                if self.ptt_click {
+                    let problem = self.link.info().map_or(String::new(), |i| i.tx_problem);
+                    if !self.remote_may_tx(true) || !problem.is_empty() {
+                        self.ptt_click = false;
+                        if !problem.is_empty() {
+                            self.link.set_note(&format!("No voice: {}", problem));
+                        }
+                    }
+                }
+            }
+            if ui
+                .checkbox(&mut self.config.remote_space_ptt, "SPACE talks")
+                .on_hover_text(
+                    "Hold the space bar to talk. It does nothing while a box (the log line, Setup) is \
+                     being typed in, or while another window is in front.",
+                )
+                .changed()
+            {
+                self.config.save();
+            }
+            ui.separator();
+            ui.label("Mic");
+            ui.scope(|ui| {
+                ui.spacing_mut().slider_width = 130.0;
+                let r = ui
+                    .add(egui::Slider::new(&mut self.config.remote_mic_gain, 0.0..=4.0).show_value(false))
+                    .on_hover_text("Microphone gain. Aim for the middle of the bar, and watch the radio's ALC.");
+                if r.drag_stopped() || r.lost_focus() {
+                    self.config.save();
+                }
+            });
+            // The level sent, in dB: -50 to 0
+            let level = self.link.level();
+            let part = (1.0 + 20.0 * level.max(1e-5).log10() / 50.0).clamp(0.0, 1.0);
+            let color = if level >= 0.98 { widgets::TX_COLOR } else { egui::Color32::from_rgb(60, 190, 110) };
+            ui.add(egui::ProgressBar::new(part).desired_width(160.0).desired_height(12.0).fill(color));
+            let problem = self.link.out_problem();
+            if !problem.is_empty() {
+                ui.label(egui::RichText::new(format!("⚠ {}", problem)).color(amber));
+            }
+        });
+        ui.add_space(2.0);
+    }
+
     /// At the remote: tell the base what is keyed here, every frame (see remote::Guard), and
     /// let go when the base has unkeyed us.
     fn remote_key(&mut self) {
@@ -733,6 +823,8 @@ impl ElecraftP3App {
                 self.link.set_note(&format!("Back to receive: {}", i.trip_why));
             }
             self.tune_on = false;
+            self.ptt_click = false;
+            self.space_dead.set(true);
             if self.cw.active_within(Duration::from_secs(30)) || self.cw_seen_tx.is_some() {
                 self.cw_stop();
             }
@@ -762,8 +854,13 @@ impl ElecraftP3App {
                 p.side.clear();
             }
         }
+        if !self.voice_mode() {
+            self.ptt_click = false;
+        }
         self.link.set_key(if self.tune_on {
             Some(remote::Key::Tune)
+        } else if self.talks() {
+            Some(remote::Key::Voice)
         } else {
             self.cw_seen_tx.map(|_| remote::Key::Cw)
         });
@@ -775,9 +872,22 @@ impl ElecraftP3App {
         self.speaker.set((c.remote_on && !c.remote_mute).then_some(c.remote_speaker.as_str()));
         self.feed.set(Some(c.remote_feed.as_str()).filter(|d| c.remote_on && !d.is_empty()));
         // (the ear hears loudness in steps of ratio, not of amount)
-        self.speaker.player.lock().unwrap().volume = c.remote_volume * c.remote_volume;
+        // (silent while talking: the microphone would hear it)
+        let talking = self.talks();
+        let c = &self.config;
+        self.speaker.player.lock().unwrap().volume =
+            if c.remote_on && talking { 0.0 } else { c.remote_volume * c.remote_volume };
+        let out = Some(c.radio_sound_out.as_str())
+            .filter(|d| !c.remote_on && c.share_tx && !d.is_empty() && self.base.peer().is_some());
+        self.radio_out.set(out);
         if self.config.remote_on {
             self.remote_key();
+            self.link.set_sound_out(remote::SoundOut {
+                mic: self.config.remote_mic.clone(),
+                mic_gain: self.config.remote_mic_gain,
+                mic_ready: self.voice_mode() && self.remote_may_tx(false) && self.link.info().is_some_and(|i| i.tx_problem.is_empty()),
+                programs: self.config.remote_programs.clone(),
+            });
             if self.link.is_connected() && self.link.info().is_some_and(|i| self.config.follow_base(&i)) {
                 self.apply_p3_present();
             }
@@ -826,6 +936,11 @@ impl ElecraftP3App {
             sound_problem: String::new(), // (remote.rs knows it)
             sound_in: self.config.cw_audio_in.clone(),
             may_tx: self.config.share_tx,
+            tx_problem: if self.config.radio_sound_out.is_empty() {
+                "choose \"Sound to the radio\" in Setup at the base".into()
+            } else {
+                self.radio_out.problem()
+            },
             watchdog_ms: self.config.share_watchdog_ms,
             keyed: None,
             trips: 0,
@@ -1624,9 +1739,45 @@ impl ElecraftP3App {
                     .on_hover_text(tip);
                 if !feed && ui.button("Rescan").clicked() {
                     self.out_devices = audio::output_devices();
+                    self.iq_devices = iq::input_devices();
                 }
             });
             ui.end_row();
+        }
+        if self.iq_devices.is_empty() {
+            self.iq_devices = iq::input_devices();
+        }
+        let had = (self.config.remote_mic.clone(), self.config.remote_programs.clone());
+        for (label, none, tip, programs) in [
+            ("Microphone:", "Default input", "For SSB, AM and FM. It is open in those modes, so the bar beside PTT shows its level, but \
+                 nothing is sent unless PTT is on.", false),
+            (
+                "Sound from WSJT-X:",
+                "None",
+                "What a program on this PC sends, through a second virtual audio cable: pick the \
+                 cable's output here, and its input in the program. It is sent while the program \
+                 has PTT on.",
+                true,
+            ),
+        ] {
+            ui.label(label);
+            let pick = if programs { &mut self.config.remote_programs } else { &mut self.config.remote_mic };
+            let shown = if pick.is_empty() { none.to_string() } else { pick.clone() };
+            egui::ComboBox::from_id_salt(label)
+                .width(190.0)
+                .selected_text(shown)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(pick, String::new(), none);
+                    for d in &self.iq_devices {
+                        ui.selectable_value(pick, d.clone(), d);
+                    }
+                })
+                .response
+                .on_hover_text(tip);
+            ui.end_row();
+        }
+        if had != (self.config.remote_mic.clone(), self.config.remote_programs.clone()) {
+            self.config.save();
         }
         ui.label("Sidetone:");
         if ui
@@ -1655,8 +1806,8 @@ impl ElecraftP3App {
             status_line(ui, color, &text);
             ui.label(
                 egui::RichText::new(
-                    "Control, meters, spectrum, received sound, TUNE and CW. Voice and WSJT-X cannot \
-                     transmit from here yet.",
+                    "WSJT-X and VARA here: rig Hamlib NET rigctl at 127.0.0.1, port and switch at the \
+                     right; PTT by CAT.",
                 )
                 .small()
                 .weak(),
@@ -1737,7 +1888,7 @@ impl ElecraftP3App {
         }
         ui.horizontal(|ui| {
             if ui
-                .checkbox(&mut self.config.share_tx, "The remote may transmit (TUNE, CW)")
+                .checkbox(&mut self.config.share_tx, "The remote may transmit")
                 .on_hover_text("Off: it can tune and listen only")
                 .changed()
             {
@@ -1754,6 +1905,33 @@ impl ElecraftP3App {
                      for a poor Wi-Fi.",
                 );
             if r.drag_stopped() || r.lost_focus() {
+                self.config.save();
+            }
+        });
+        if self.out_devices.is_empty() {
+            self.out_devices = audio::output_devices();
+        }
+        ui.horizontal(|ui| {
+            ui.label("Sound to the radio:");
+            let none = "None (TUNE and CW only)";
+            let was = self.config.radio_sound_out.clone();
+            egui::ComboBox::from_id_salt("radio_out_combo")
+                .width(190.0)
+                .selected_text(if was.is_empty() { none } else { &was })
+                .show_ui(ui, |ui| {
+                    let pick = &mut self.config.radio_sound_out;
+                    ui.selectable_value(pick, String::new(), none);
+                    for d in &self.out_devices {
+                        ui.selectable_value(pick, d.clone(), d);
+                    }
+                })
+                .response
+                .on_hover_text(
+                    "The sound output that feeds the radio, for the remote's voice and WSJT-X. FT-710: \
+                     its USB cable brings one, usually \"USB Audio CODEC\". Use the same one as \
+                     WSJT-X does on this PC. Its level is set in Windows' sound settings.",
+                );
+            if was != self.config.radio_sound_out {
                 self.config.save();
             }
         });
@@ -6460,6 +6638,9 @@ impl eframe::App for ElecraftP3App {
                 );
                 ui.add_space(2.0);
             }
+            if self.config.remote_on && self.voice_mode() && self.remote_may_tx(false) {
+                self.ptt_row(ui);
+            }
             if self.cw_mode_ok() || self.cw_type_open || self.cw.active_within(Duration::ZERO) {
                 self.cw_bar(ui);
                 ui.add_space(2.0);
@@ -6608,11 +6789,10 @@ impl eframe::App for ElecraftP3App {
                     ui.separator();
                     if let Some(peer) = self.base.peer() {
                         let (what, color) = match self.base.keyed() {
-                            Some(remote::Key::Tune) => (" TUNE", widgets::TX_COLOR),
-                            Some(remote::Key::Cw) => (" sending CW", widgets::TX_COLOR),
+                            Some(k) => (k.label(), widgets::TX_COLOR),
                             None => ("", egui::Color32::from_rgb(60, 190, 110)),
                         };
-                        ui.label(egui::RichText::new(format!("Remote: {}{}", peer, what)).small().color(color));
+                        ui.label(egui::RichText::new(format!("Remote: {} {}", peer, what)).small().color(color));
                         if ui
                             .small_button("Disconnect remote")
                             .on_hover_text("Send it away and keep it out until allowed again")

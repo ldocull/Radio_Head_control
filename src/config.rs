@@ -67,6 +67,16 @@ pub struct AppConfig {
     // Make a sidetone for CW and TUNE sent from here (the radio's own does not come over)
     #[serde(default = "default_true")]
     pub remote_sidetone: bool,
+    // Sending from the remote: the microphone ("" = the PC's default input) and its gain, the
+    // input that carries WSJT-X's sound ("" = none), and the space bar as PTT
+    #[serde(default)]
+    pub remote_mic: String,
+    #[serde(default = "default_one")]
+    pub remote_mic_gain: f32,
+    #[serde(default)]
+    pub remote_programs: String,
+    #[serde(default)]
+    pub remote_space_ptt: bool,
     #[serde(default)]
     pub remote_was: Option<RemoteWas>,
     // This PC's radio is shared with one remote on the home network
@@ -81,6 +91,9 @@ pub struct AppConfig {
     pub share_tx: bool,
     #[serde(default = "default_watchdog_ms")]
     pub share_watchdog_ms: u32,
+    // The sound output that feeds the radio, for a remote's voice and data ("" = none; per rig)
+    #[serde(default)]
+    pub radio_sound_out: String,
     pub window_x: f32,
     pub window_y: f32,
     pub window_width: f32,
@@ -477,12 +490,17 @@ impl Default for AppConfig {
             remote_mute: false,
             remote_feed: String::new(),
             remote_sidetone: true,
+            remote_mic: String::new(),
+            remote_mic_gain: 1.0,
+            remote_programs: String::new(),
+            remote_space_ptt: false,
             remote_was: None,
             share_enabled: false,
             share_port: default_remote_port(),
             share_password: String::new(),
             share_tx: false,
             share_watchdog_ms: default_watchdog_ms(),
+            radio_sound_out: String::new(),
             window_x: 100.0,
             window_y: 100.0,
             window_width: 920.0,
@@ -658,10 +676,10 @@ pub struct Rig {
 
 /// The settings a rig keeps, with everything that starts "iq_", "rtl_" or "remote_". The rest (window,
 /// logger, spots, CW messages, rotator, amplifier, ...) is the same for every rig.
-const RIG_SETTINGS: [&str; 17] = [
+const RIG_SETTINGS: [&str; 18] = [
     "radio", "comm_port", "comm_rate", "cat_link", "rigctld_host", "rigctld_port", "video_source",
     "p3_present", "p3_deck", "bare_deck", "show_meters", "mic_line_in", "two_speakers", "has_2m",
-    "scope_avg", "classic_meter", "cw_audio_in",
+    "scope_avg", "classic_meter", "cw_audio_in", "radio_sound_out",
 ];
 
 /// What goes with a make of radio: its COM port and the way its spectrum is shown.
