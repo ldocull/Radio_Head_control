@@ -272,6 +272,19 @@ pub fn output_devices() -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// What "" stands for as a sound output: what Windows plays on now
+pub fn default_output() -> String {
+    cpal::default_host().default_output_device().and_then(|d| d.name().ok()).unwrap_or_default()
+}
+
+/// Whether sound played on `out` goes into the virtual cable that programs listen to (`feed`)
+/// or are heard by (`programs`, its other end: the two names share what is in brackets).
+/// The received sound would be in it twice, a moment apart, or go round in it.
+pub fn into_cable(out: &str, feed: &str, programs: &str) -> bool {
+    let maker = |d: &str| d.rsplit_once('(').map(|p| p.1.to_lowercase()).filter(|m| m.contains("cable"));
+    !out.is_empty() && (out == feed || maker(out).is_some_and(|m| maker(programs) == Some(m)))
+}
+
 /// Plays a `Player` on a sound output of one's choice, or on none.
 #[derive(Default)]
 pub struct Output {
@@ -380,6 +393,17 @@ fn play(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_speaker_is_not_the_cable() {
+        let (input, output) = ("CABLE Input (VB-Audio Virtual Cable)", "CABLE Output (VB-Audio Virtual Cable)");
+        assert!(into_cable(input, input, ""));
+        assert!(into_cable(input, "", output));
+        assert!(!into_cable("Speakers (Realtek(R) Audio)", input, output));
+        assert!(!into_cable("CABLE-B Input (VB-Audio Cable B)", input, output));
+        assert!(!into_cable("Speakers (4- USB Audio Device)", input, "Microphone (4- USB Audio Device)"));
+        assert!(!into_cable("", "", ""));
+    }
 
     /// Ten minutes between two sound cards that differ by `ppm`, with packets up to `jitter`
     /// seconds late. Returns (seconds of silence after the start, error of a 700 Hz tone in dB,

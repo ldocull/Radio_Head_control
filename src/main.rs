@@ -347,6 +347,9 @@ struct ElecraftP3App {
     base_wants: remote::Wants,
     /// At the remote: when the KAT500's TUNE was clicked
     kat_asked: Option<Instant>,
+    /// At the remote: Windows' default sound output, and when it was looked up
+    default_out: (String, Option<Instant>),
+    speaker_is_cable: bool,
     /// The radio was asked whether it transmits, for a wish for OPER
     kpa_asked: bool,
     // At the remote: how often the base had unkeyed us when last looked, and when the radio
@@ -618,6 +621,8 @@ impl ElecraftP3App {
             base: Default::default(),
             base_wants: Default::default(),
             kat_asked: None,
+            default_out: Default::default(),
+            speaker_is_cable: false,
             kpa_asked: false,
             base_trips: 0,
             wsjtx_now: Default::default(),
@@ -1265,8 +1270,16 @@ impl ElecraftP3App {
 
     fn remote_frame(&mut self) {
         // The feed goes on while the speaker is muted
+        // Never the speaker into the cable: VARA and WSJT-X would hear everything twice. Windows
+        // may have made the cable its default output, so that is looked up now and then.
+        if self.config.remote_on && self.default_out.1.is_none_or(|t| t.elapsed() > Duration::from_secs(3)) {
+            self.default_out = (audio::default_output(), Some(Instant::now()));
+        }
         let c = &self.config;
-        self.speaker.set((c.remote_on && !c.remote_mute).then_some(c.remote_speaker.as_str()));
+        let plays_on = if c.remote_speaker.is_empty() { &self.default_out.0 } else { &c.remote_speaker };
+        self.speaker_is_cable = !c.remote_feed.is_empty() && audio::into_cable(plays_on, &c.remote_feed, &c.remote_programs);
+        let monitor_is_cable = audio::into_cable(plays_on, &c.remote_feed, &c.remote_programs);
+        self.speaker.set((c.remote_on && !c.remote_mute && !self.speaker_is_cable).then_some(c.remote_speaker.as_str()));
         self.feed.set(Some(c.remote_feed.as_str()).filter(|d| c.remote_on && !d.is_empty()));
         // (the ear hears loudness in steps of ratio, not of amount)
         // (silent while talking: the microphone would hear it)
@@ -1275,7 +1288,7 @@ impl ElecraftP3App {
         self.speaker.player.lock().unwrap().volume =
             if c.remote_on && talking { 0.0 } else { c.remote_volume * c.remote_volume };
         // (its own level: neither the volume nor Mute touches it)
-        let monitors = c.remote_on && c.remote_monitor > 0.0 && !c.remote_programs.is_empty();
+        let monitors = c.remote_on && c.remote_monitor > 0.0 && !c.remote_programs.is_empty() && !monitor_is_cable;
         self.monitor.set(monitors.then_some(c.remote_speaker.as_str()));
         self.monitor.player.lock().unwrap().volume = c.remote_monitor * c.remote_monitor;
         let out = Some(c.radio_sound_out.as_str())
@@ -2309,6 +2322,16 @@ impl ElecraftP3App {
         }
         let base = self.link.info()?.sound_problem;
         let wanted = !self.config.remote_mute || !self.config.remote_feed.is_empty();
+        if self.speaker_is_cable && !self.config.remote_mute {
+            return Some(
+                if self.config.remote_speaker.is_empty() {
+                    "Windows' default speaker is the cable: pick your own Speaker in Setup"
+                } else {
+                    "Speaker is set to the cable: pick your own in Setup"
+                }
+                .to_string(),
+            );
+        }
         [base, self.speaker.problem(), self.feed.problem()]
             .into_iter()
             .find(|p| !p.is_empty())

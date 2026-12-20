@@ -93,6 +93,9 @@ const SOUND_GRACE: Duration = Duration::from_millis(1500);
 const SOUND_TAIL: Duration = Duration::from_millis(400);
 /// The remote goes on sending its sound for this long after letting go
 const REMOTE_TAIL: Duration = Duration::from_millis(40);
+/// The base sends silence while the remote has it keyed, and for this long after: a K3's line
+/// output may carry what it transmits, and the remote would get its own sound back late.
+const OWN_TX_ENDS: Duration = Duration::from_millis(60);
 const CABLE_EMPTIES: Duration = Duration::from_millis(60);
 /// Longest TUNE, and longest of anything else
 const MAX_TUNE: Duration = Duration::from_secs(60);
@@ -1454,6 +1457,7 @@ fn session(mut conn: Conn, listener: &TcpListener, p: &BaseParts) -> Result<(), 
     let peer = conn.sock.peer_addr().map_err(|e| e.to_string())?.ip();
     let mut sound: Option<SoundJob> = None;
     let mut logger = LoggerBase::new();
+    let (quiet, mut own_tx) = (Arc::new(AtomicBool::new(false)), None::<Instant>);
     let guard = Arc::new(Mutex::new(Guard::new(p.tx.clone(), Arc::clone(&p.radio_out), p.tuner.clone(), p.amp.clone())));
     let listener_at: Listener = Arc::default();
     let udp = p.udp.try_clone().map_err(|e| e.to_string())?;
@@ -1575,6 +1579,11 @@ fn session(mut conn: Conn, listener: &TcpListener, p: &BaseParts) -> Result<(), 
             p.shared.lock().unwrap().keyed = info.keyed;
             p.ctx.request_repaint();
         }
+        // (not in CW: the band is heard between the letters)
+        if info.keyed.is_some_and(|k| k != Key::Cw) {
+            own_tx = Some(Instant::now());
+        }
+        quiet.store(own_tx.is_some_and(|t| t.elapsed() < OWN_TX_ENDS), Ordering::SeqCst);
         if held {
             let _ = conn.send(&ToRemote::Bye("disconnected at the base".into()));
             return Err("disconnected here".into());
@@ -1607,7 +1616,16 @@ fn session(mut conn: Conn, listener: &TcpListener, p: &BaseParts) -> Result<(), 
             sound = match (want, p.udp.try_clone()) {
                 (Some(d), Ok(udp)) => {
                     let mut out = SoundSender::new(udp, &conn.token, Dest::Knocked(Arc::clone(&listener_at)));
-                    Some(SoundJob::start(d, move |block, rate| out.send(block, rate)))
+                    let quiet = Arc::clone(&quiet);
+                    let mut silence = Vec::new();
+                    Some(SoundJob::start(d, move |block, rate| {
+                        if quiet.load(Ordering::SeqCst) {
+                            silence.resize(block.len(), 0.0);
+                            out.send(&silence, rate)
+                        } else {
+                            out.send(block, rate)
+                        }
+                    }))
                 }
                 _ => None,
             };
