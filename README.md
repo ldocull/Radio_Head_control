@@ -470,9 +470,10 @@ VARA and the like running on the laptop.**
 - **Sound:** pick **Sound from the radio** under **Remote** in Setup at the base (CW decode listens to it too; each saved rig has its own). The
   laptop plays it on its default output or another **Speaker**; **Mute** and the volume are at the
   bottom of its window. **Sound to WSJT-X** sends a second copy, at full level and also while
-  muted, into a virtual audio cable for a program on the laptop. It is about a tenth of a
-  second behind, more on a poor Wi-Fi, and goes uncompressed (about 0.8 Mbit/s) over UDP, on
-  the same port number.
+  muted, into a virtual audio cable for a program on the laptop. It is a little
+  behind, more on a poor Wi-Fi, and goes uncompressed (16-bit mono, under 2 Mbit/s) over UDP, on
+  the same port number. The base sends silence while the remote has voice, data or TUNE keyed, so
+  that the radio's own transmission does not come back.
 - **Transmitting** is off until **The remote may transmit** is ticked in Setup at the base. Then
   TUNE, the F-key messages and keyboard sending work at the remote; Esc and Stop end them.
 - **Sidetone:** the laptop makes its own for CW and TUNE sent from it, once the radio transmits, at
@@ -527,8 +528,9 @@ VARA and the like running on the laptop.**
   coming round: the cable works), and PTT. **monitor** plays what the program sends on the
   laptop's speaker, with its own level; all the way left is off.
 
-  Sound is about a tenth of a second late each way. FT8 and JS8 do not mind; VARA's quick turns
-  may.
+  Little sound is kept waiting (45 ms to begin with, more only as the network needs it), as VARA
+  and ARDOP need quick turns between sending and receiving. On Windows, set the cable and the
+  sound interface to 48000 Hz on both PCs.
 - **Disconnect remote** at the bottom of the base's window sends the remote away and keeps it out
   until **Allow remote** is clicked. After a dropped connection the remote tries again by itself.
 - One remote at a time, from private (home network) addresses only. The password is never sent,
