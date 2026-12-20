@@ -772,7 +772,8 @@ impl ElecraftP3App {
     fn programs_row(&mut self, ui: &mut egui::Ui) {
         let clients = self.rigctl.client_count();
         let (to, from) = (self.config.remote_feed.clone(), self.config.remote_programs.clone());
-        if clients == 0 && to.is_empty() && from.is_empty() {
+        let reports = self.link.logger_counts();
+        if clients == 0 && to.is_empty() && from.is_empty() && reports.0 == 0 {
             return;
         }
         let amber = egui::Color32::from_rgb(230, 170, 40);
@@ -845,6 +846,22 @@ impl ElecraftP3App {
                 }
             }
         });
+        if self.config.remote_logger {
+            // 4. WSJT-X's reports to the base's N3FJP
+            let problem = [self.link.logger_problem(), self.link.info().map_or(String::new(), |i| i.wsjtx_problem)]
+                .into_iter()
+                .find(|p| !p.is_empty());
+            ui.horizontal(|ui| {
+                ui.label(small("Logging to N3FJP:".into()).strong());
+                if let Some(p) = problem {
+                    ui.label(small(format!("\u{26a0} {}", p)).color(amber));
+                } else if reports.0 == 0 {
+                    ui.label(small("nothing from WSJT-X yet (its Settings > Reporting: UDP server 127.0.0.1, port 2237)".into()).weak());
+                } else {
+                    ui.label(small(format!("{} reports passed on to the shack PC, {} answers back", reports.0, reports.1)).color(green));
+                }
+            });
+        }
         ui.add_space(2.0);
     }
 
@@ -1039,6 +1056,7 @@ impl ElecraftP3App {
             keyed: None,
             trips: 0,
             trip_why: String::new(), // (these too)
+            wsjtx_problem: String::new(),
             offsets: comms::mode_list().iter().map(|&(name, id)| (id, self.config.iq_offset_in(name))).collect(),
         });
     }

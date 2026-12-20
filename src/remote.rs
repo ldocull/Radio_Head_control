@@ -47,7 +47,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 /// Both ends must agree on this: raise it when the messages change.
-const PROTO: u32 = 6;
+const PROTO: u32 = 7;
 pub const DEFAULT_PORT: u16 = 4540;
 
 const MSG: u8 = 0;
@@ -57,10 +57,10 @@ const PIPE: u8 = 2;
 const OPEN: u8 = 0;
 const DATA: u8 = 1;
 const SHUT: u8 = 2;
-/// One UDP packet of WSJT-X's, or an answer to it
+/// One UDP packet of WSJT-X's, or an answer to it: which of its ports (u8), the bytes
 const WSJTX: u8 = 3;
-/// Where WSJT-X reports to, and N3FJP listens, unless told otherwise
-const WSJTX_PORT: u16 = 2237;
+/// Where WSJT-X reports to unless told otherwise: its UDP server, and the secondary one
+const WSJTX_PORTS: [u16; 2] = [2237, 2333];
 /// Programs at the remote connected to the logger at once, at most
 const MAX_PIPES: usize = 8;
 /// Nothing on the wire is longer (a spectrum is about 4 kB)
@@ -137,6 +137,8 @@ pub struct BaseInfo {
     /// How often the base has had to unkey it, and why last
     pub trips: u32,
     pub trip_why: String,
+    /// Why WSJT-X's reports do not arrive at the base's N3FJP ("" = no trouble known)
+    pub wsjtx_problem: String,
     /// Where the base's N3FJP is
     #[serde(skip)]
     pub logger: (String, u16),
@@ -669,12 +671,31 @@ struct LoggerBase {
     /// Connections being made, each in its own thread (it can take Windows two seconds to say
     /// that nobody is there), with what the program has already sent
     coming: Vec<(u32, Receiver<Option<TcpStream>>, Vec<u8>)>,
-    udp: Option<UdpSocket>,
+    /// One for each of WSJT-X's ports, with when Windows last said that nobody listens there,
+    /// and when something was last sent or heard
+    udp: [(Option<UdpSocket>, Option<Instant>); 2],
+}
+
+/// The next packet waiting; None when there is none. Windows gives an error for an earlier
+/// packet that nobody took: noted in `refused`, and the next one is tried.
+fn next_packet(u: &UdpSocket, buf: &mut [u8], refused: &mut Option<Instant>) -> Option<(usize, SocketAddr)> {
+    for _ in 0..100 {
+        match u.recv_from(buf) {
+            Ok(x) => return Some(x),
+            Err(e) if matches!(e.kind(), ErrorKind::ConnectionReset | ErrorKind::ConnectionRefused) => {
+                *refused = Some(Instant::now());
+            }
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 impl LoggerBase {
     fn new() -> Self {
-        let udp = UdpSocket::bind("0.0.0.0:0").ok().filter(|u| u.set_nonblocking(true).is_ok());
+        let udp = [0, 1].map(|_| {
+            (UdpSocket::bind("0.0.0.0:0").ok().filter(|u| u.set_nonblocking(true).is_ok()), None)
+        });
         LoggerBase { pipes: Pipes::default(), coming: Vec::new(), udp }
     }
 
@@ -702,8 +723,20 @@ impl LoggerBase {
     }
 
     fn wsjtx(&self, body: &[u8], host: &str) {
-        if let Some(u) = &self.udp {
-            let _ = u.send_to(body, (host, WSJTX_PORT));
+        let Some((&which, packet)) = body.split_first() else { return };
+        if let (Some((Some(u), _)), Some(&port)) = (self.udp.get(which as usize), WSJTX_PORTS.get(which as usize)) {
+            let _ = u.send_to(packet, (host, port));
+        }
+    }
+
+    /// Nobody took what WSJT-X sent lately to its main port ("" = someone did, or it is not
+    /// known: only Windows tells)
+    fn problem(&self) -> String {
+        match self.udp[0].1 {
+            Some(t) if t.elapsed() < Duration::from_secs(20) => {
+                format!("nothing listens on UDP {} at the base: N3FJP, Settings > Application Program Interface > Listen for WSJT-X", WSJTX_PORTS[0])
+            }
+            _ => String::new(),
         }
     }
 
@@ -728,8 +761,11 @@ impl LoggerBase {
         });
         out.extend(self.pipes.poll().into_iter().map(|b| (PIPE, b)));
         let mut buf = [0u8; 16 * 1024];
-        while let Some(Ok((n, _))) = self.udp.as_ref().map(|u| u.recv_from(&mut buf)) {
-            out.push((WSJTX, buf[..n].to_vec()));
+        for (which, (u, refused)) in self.udp.iter_mut().enumerate() {
+            let Some(u) = u else { continue };
+            while let Some((n, _)) = next_packet(u, &mut buf, refused) {
+                out.push((WSJTX, [&[which as u8], &buf[..n]].concat()));
+            }
         }
         out
     }
@@ -741,22 +777,24 @@ struct LoggerRemote {
     listener: Option<TcpListener>,
     pipes: Pipes,
     next: u32,
-    udp: Option<UdpSocket>,
-    /// WSJT-X, to answer it
-    wsjtx: Option<SocketAddr>,
+    /// For each of WSJT-X's ports, and where it is, to answer it
+    udp: [(Option<UdpSocket>, Option<SocketAddr>); 2],
+    /// WSJT-X's packets passed on, and answers
+    counts: (u32, u32),
     problem: String,
 }
 
 impl LoggerRemote {
-    fn new(port: u16, wsjtx_port: u16) -> Self {
+    fn new(port: u16, wsjtx_ports: [u16; 2]) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", port)).ok().filter(|l| l.set_nonblocking(true).is_ok());
-        let udp = UdpSocket::bind(("127.0.0.1", wsjtx_port)).ok().filter(|u| u.set_nonblocking(true).is_ok());
-        let problem = match (&listener, &udp) {
+        let udp = wsjtx_ports
+            .map(|p| (UdpSocket::bind(("127.0.0.1", p)).ok().filter(|u| u.set_nonblocking(true).is_ok()), None));
+        let problem = match (&listener, &udp[0].0) {
             (None, _) => format!("port {} is in use on this PC (is N3FJP running here too?)", port),
-            (_, None) => format!("UDP port {} is in use on this PC (JTAlert, GridTracker?)", wsjtx_port),
+            (_, None) => format!("UDP port {} is in use on this PC (JTAlert, GridTracker?)", wsjtx_ports[0]),
             _ => String::new(),
         };
-        LoggerRemote { port, listener, pipes: Pipes::default(), next: 0, udp, wsjtx: None, problem }
+        LoggerRemote { port, listener, pipes: Pipes::default(), next: 0, udp, counts: (0, 0), problem }
     }
 
     fn pipe(&mut self, body: &[u8]) {
@@ -767,9 +805,11 @@ impl LoggerRemote {
         }
     }
 
-    fn answer(&self, body: &[u8]) {
-        if let (Some(u), Some(to)) = (&self.udp, self.wsjtx) {
-            let _ = u.send_to(body, to);
+    fn answer(&mut self, body: &[u8]) {
+        let Some((&which, packet)) = body.split_first() else { return };
+        if let Some((Some(u), Some(to))) = self.udp.get(which as usize) {
+            let _ = u.send_to(packet, to);
+            self.counts.1 += 1;
         }
     }
 
@@ -783,9 +823,13 @@ impl LoggerRemote {
         }
         out.extend(self.pipes.poll().into_iter().map(|b| (PIPE, b)));
         let mut buf = [0u8; 16 * 1024];
-        while let Some(Ok((n, from))) = self.udp.as_ref().map(|u| u.recv_from(&mut buf)) {
-            self.wsjtx = Some(from);
-            out.push((WSJTX, buf[..n].to_vec()));
+        for (which, (u, wsjtx)) in self.udp.iter_mut().enumerate() {
+            let Some(u) = u else { continue };
+            while let Some((n, from)) = next_packet(u, &mut buf, &mut None) {
+                *wsjtx = Some(from);
+                self.counts.0 += 1;
+                out.push((WSJTX, [&[which as u8], &buf[..n]].concat()));
+            }
         }
         out
     }
@@ -1328,7 +1372,12 @@ fn session(mut conn: Conn, listener: &TcpListener, p: &BaseParts) -> Result<(), 
             sound.as_ref().map(|s| s.problem.lock().unwrap().clone()).unwrap_or_default()
         };
 
-        let info = BaseInfo { pan_rate: if info.pan == Pan::None { 0 } else { rate }, sound_problem, ..info };
+        let info = BaseInfo {
+            pan_rate: if info.pan == Pan::None { 0 } else { rate },
+            sound_problem,
+            wsjtx_problem: logger.problem(),
+            ..info
+        };
         if sent_info.as_ref() != Some(&info) {
             conn.send(&ToRemote::Info(info.clone()))?;
             sent_info = Some(info);
@@ -1379,6 +1428,7 @@ struct LinkShared {
     out: SoundOut,
     logger: LoggerPort,
     logger_problem: String,
+    logger_counts: (u32, u32),
     /// What is wrong with the microphone or the sound from programs here ("" = nothing)
     out_problem: String,
     /// When sound last arrived
@@ -1521,6 +1571,11 @@ impl Link {
     /// Why the base's N3FJP cannot stand in for one here ("" = it does, or is not wanted)
     pub fn logger_problem(&self) -> String {
         self.shared.lock().unwrap().logger_problem.clone()
+    }
+
+    /// WSJT-X's reports passed on to the base, and answers to them
+    pub fn logger_counts(&self) -> (u32, u32) {
+        self.shared.lock().unwrap().logger_counts
     }
 
     pub fn out_problem(&self) -> String {
@@ -1751,13 +1806,14 @@ impl Link {
             let port = self.shared.lock().unwrap().logger;
             if port != logger.as_ref().map(|l| l.port) {
                 drop(logger.take()); // (frees the port first)
-                logger = port.map(|p| LoggerRemote::new(p, WSJTX_PORT));
+                logger = port.map(|p| LoggerRemote::new(p, WSJTX_PORTS));
                 self.shared.lock().unwrap().logger_problem =
                     logger.as_ref().map_or(String::new(), |l| l.problem.clone());
             }
             for (kind, body) in logger.iter_mut().flat_map(|l| l.poll()) {
                 conn.send_raw(kind, &body)?;
             }
+            self.shared.lock().unwrap().logger_counts = logger.as_ref().map_or((0, 0), |l| l.counts);
             // (commands first, then the key: CW text must not go ahead of the word that CW is keyed)
             queue.extend(rx.try_iter());
             // Keyed only while the window keeps saying so: if it hangs, nobody could stop it
@@ -2172,9 +2228,9 @@ mod tests {
     #[test]
     fn wsjtx_reports_go_through_and_back() {
         // N3FJP's side: on WSJT-X's port, another address of this PC
-        let n3fjp = UdpSocket::bind(("127.0.0.2", WSJTX_PORT)).unwrap();
+        let n3fjp = UdpSocket::bind(("127.0.0.2", WSJTX_PORTS[0])).unwrap();
         n3fjp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let (mut base, mut remote) = (LoggerBase::new(), LoggerRemote::new(45_421, 45_422));
+        let (mut base, mut remote) = (LoggerBase::new(), LoggerRemote::new(45_421, [45_422, 45_424]));
         assert!(remote.problem.is_empty(), "{}", remote.problem);
         let wsjtx = UdpSocket::bind("127.0.0.1:0").unwrap();
         wsjtx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
@@ -2195,8 +2251,19 @@ mod tests {
         }
         let n = wsjtx.recv(&mut b).unwrap();
         assert_eq!(&b[..n], b"colour W1AW");
+        assert_eq!(remote.counts, (1, 1));
+        // The secondary server's port goes to the same one there
+        let second = UdpSocket::bind(("127.0.0.2", WSJTX_PORTS[1])).unwrap();
+        second.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        wsjtx.send_to(b"<call:4>W1AW", "127.0.0.1:45424").unwrap();
+        thread::sleep(Duration::from_millis(50));
+        for (_, body) in remote.poll() {
+            base.wsjtx(&body, "127.0.0.2");
+        }
+        let n = second.recv(&mut b).unwrap();
+        assert_eq!(&b[..n], b"<call:4>W1AW");
         // Nobody else can have the port meanwhile
-        assert!(!LoggerRemote::new(45_421, 45_423).problem.is_empty());
+        assert!(!LoggerRemote::new(45_421, [45_423, 45_425]).problem.is_empty());
     }
 
     #[test]
