@@ -725,7 +725,10 @@ impl LoggerBase {
     fn wsjtx(&self, body: &[u8], host: &str) {
         let Some((&which, packet)) = body.split_first() else { return };
         if let (Some((Some(u), _)), Some(&port)) = (self.udp.get(which as usize), WSJTX_PORTS.get(which as usize)) {
-            let _ = u.send_to(packet, (host, port));
+            // ("localhost" may come as an IPv6 address first, which this socket cannot send to)
+            if let Some(to) = (host, port).to_socket_addrs().ok().and_then(|mut a| a.find(|a| a.is_ipv4())) {
+                let _ = u.send_to(packet, to);
+            }
         }
     }
 
@@ -2262,6 +2265,12 @@ mod tests {
         }
         let n = second.recv(&mut b).unwrap();
         assert_eq!(&b[..n], b"<call:4>W1AW");
+        // The host given by name
+        let local = UdpSocket::bind(("127.0.0.1", WSJTX_PORTS[1])).unwrap();
+        local.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        base.wsjtx(b"\x01by name", "localhost");
+        let n = local.recv(&mut b).unwrap();
+        assert_eq!(&b[..n], b"by name");
         // Nobody else can have the port meanwhile
         assert!(!LoggerRemote::new(45_421, [45_423, 45_425]).problem.is_empty());
     }
