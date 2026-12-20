@@ -34,6 +34,7 @@ use crate::audio::{self, Player};
 use crate::comms::{CatTarget, RigState, SerialCmd};
 use crate::config::Radio;
 use crate::iq::{self, Spectrum};
+use crate::wsjtx::{self, Report};
 use eframe::egui;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -784,6 +785,8 @@ struct LoggerRemote {
     udp: [(Option<UdpSocket>, Option<SocketAddr>); 2],
     /// WSJT-X's packets passed on, and answers
     counts: (u32, u32),
+    /// What it said that matters here, not yet taken by the window
+    said: Vec<Report>,
     problem: String,
 }
 
@@ -797,7 +800,7 @@ impl LoggerRemote {
             (_, None) => format!("UDP port {} is in use on this PC (JTAlert, GridTracker?)", wsjtx_ports[0]),
             _ => String::new(),
         };
-        LoggerRemote { port, listener, pipes: Pipes::default(), next: 0, udp, counts: (0, 0), problem }
+        LoggerRemote { port, listener, pipes: Pipes::default(), next: 0, udp, counts: (0, 0), said: Vec::new(), problem }
     }
 
     fn pipe(&mut self, body: &[u8]) {
@@ -826,11 +829,14 @@ impl LoggerRemote {
         }
         out.extend(self.pipes.poll().into_iter().map(|b| (PIPE, b)));
         let mut buf = [0u8; 16 * 1024];
-        for (which, (u, wsjtx)) in self.udp.iter_mut().enumerate() {
+        for (which, (u, at)) in self.udp.iter_mut().enumerate() {
             let Some(u) = u else { continue };
             while let Some((n, from)) = next_packet(u, &mut buf, &mut None) {
-                *wsjtx = Some(from);
+                *at = Some(from);
                 self.counts.0 += 1;
+                if which == 0 {
+                    self.said.extend(wsjtx::parse(&buf[..n]).filter(|r| *r != Report::Other));
+                }
                 out.push((WSJTX, [&[which as u8], &buf[..n]].concat()));
             }
         }
@@ -1432,6 +1438,7 @@ struct LinkShared {
     logger: LoggerPort,
     logger_problem: String,
     logger_counts: (u32, u32),
+    wsjtx_said: Vec<Report>,
     /// What is wrong with the microphone or the sound from programs here ("" = nothing)
     out_problem: String,
     /// When sound last arrived
@@ -1579,6 +1586,11 @@ impl Link {
     /// WSJT-X's reports passed on to the base, and answers to them
     pub fn logger_counts(&self) -> (u32, u32) {
         self.shared.lock().unwrap().logger_counts
+    }
+
+    /// What WSJT-X on this PC has reported since last asked
+    pub fn wsjtx_said(&self) -> Vec<Report> {
+        std::mem::take(&mut self.shared.lock().unwrap().wsjtx_said)
     }
 
     pub fn out_problem(&self) -> String {
@@ -1816,7 +1828,14 @@ impl Link {
             for (kind, body) in logger.iter_mut().flat_map(|l| l.poll()) {
                 conn.send_raw(kind, &body)?;
             }
-            self.shared.lock().unwrap().logger_counts = logger.as_ref().map_or((0, 0), |l| l.counts);
+            {
+                let mut sh = self.shared.lock().unwrap();
+                sh.logger_counts = logger.as_ref().map_or((0, 0), |l| l.counts);
+                if let Some(l) = logger.as_mut().filter(|l| !l.said.is_empty()) {
+                    sh.wsjtx_said.append(&mut l.said);
+                    self.ctx.request_repaint();
+                }
+            }
             // (commands first, then the key: CW text must not go ahead of the word that CW is keyed)
             queue.extend(rx.try_iter());
             // Keyed only while the window keeps saying so: if it hangs, nobody could stop it
@@ -2235,30 +2254,31 @@ mod tests {
         n3fjp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let (mut base, mut remote) = (LoggerBase::new(), LoggerRemote::new(45_421, [45_422, 45_424]));
         assert!(remote.problem.is_empty(), "{}", remote.problem);
-        let wsjtx = UdpSocket::bind("127.0.0.1:0").unwrap();
-        wsjtx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        wsjtx.send_to(b"logged W1AW", "127.0.0.1:45422").unwrap();
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        sock.send_to(&wsjtx::tests::status("FT8", "w1aw"), "127.0.0.1:45422").unwrap();
         thread::sleep(Duration::from_millis(50));
         for (kind, body) in remote.poll() {
             assert_eq!(kind, WSJTX);
             base.wsjtx(&body, "127.0.0.2");
         }
-        let mut b = [0u8; 64];
+        assert_eq!(remote.said, [Report::Status { mode: "FT8".into(), dx_call: "W1AW".into() }]);
+        let mut b = [0u8; 256];
         let (n, from) = n3fjp.recv_from(&mut b).unwrap();
-        assert_eq!(&b[..n], b"logged W1AW");
+        assert_eq!(&b[..n], wsjtx::tests::status("FT8", "w1aw"));
         // The colours N3FJP sends back
         n3fjp.send_to(b"colour W1AW", from).unwrap();
         thread::sleep(Duration::from_millis(50));
         for (_, body) in base.poll() {
             remote.answer(&body);
         }
-        let n = wsjtx.recv(&mut b).unwrap();
+        let n = sock.recv(&mut b).unwrap();
         assert_eq!(&b[..n], b"colour W1AW");
         assert_eq!(remote.counts, (1, 1));
         // The secondary server's port goes to the same one there
         let second = UdpSocket::bind(("127.0.0.2", WSJTX_PORTS[1])).unwrap();
         second.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        wsjtx.send_to(b"<call:4>W1AW", "127.0.0.1:45424").unwrap();
+        sock.send_to(b"<call:4>W1AW", "127.0.0.1:45424").unwrap();
         thread::sleep(Duration::from_millis(50));
         for (_, body) in remote.poll() {
             base.wsjtx(&body, "127.0.0.2");

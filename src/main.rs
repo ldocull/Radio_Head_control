@@ -32,6 +32,7 @@ mod spots;
 mod station;
 mod video;
 mod widgets;
+mod wsjtx;
 mod yaesu;
 
 use comms::{cat_worker, RigState, SerialCmd};
@@ -346,6 +347,9 @@ struct ElecraftP3App {
     // At the remote: how often the base had unkeyed us when last looked, and when the radio
     // was last seen sending our CW
     base_trips: u32,
+    // ...what WSJT-X here is set to, (mode, call), and what became of its last contact
+    wsjtx_now: (String, String),
+    wsjtx_logged: Option<String>,
     cw_seen_tx: Option<Instant>,
     // ...and was last seen transmitting at all (for the sidetone)
     side_at: Option<Instant>,
@@ -606,6 +610,8 @@ impl ElecraftP3App {
             base: Default::default(),
             base_wants: Default::default(),
             base_trips: 0,
+            wsjtx_now: Default::default(),
+            wsjtx_logged: None,
             cw_seen_tx: None,
             side_at: None,
             iq_view: iq::IqView::new(),
@@ -768,6 +774,40 @@ impl ElecraftP3App {
         ui.add(egui::ProgressBar::new(part).desired_width(width).desired_height(10.0).rounding(2.0).fill(color));
     }
 
+    /// At the remote: a call picked in WSJT-X goes in the log line, as if typed there, so that
+    /// N3FJP looks it up and the earlier contacts show. A contact logged in WSJT-X is logged by
+    /// N3FJP itself when it listens to WSJT-X; when nobody does, by way of its API.
+    fn wsjtx_frame(&mut self) {
+        for r in self.link.wsjtx_said() {
+            match r {
+                wsjtx::Report::Status { mode, dx_call } => {
+                    let new = !dx_call.is_empty() && dx_call != self.wsjtx_now.1;
+                    if new && self.n3fjp.is_connected() {
+                        let radio_mode = self.rig_state.lock().unwrap().mode_a;
+                        self.n3fjp.send_call(&dx_call, &mode, radio_mode);
+                        self.cw_last_call = dx_call.clone();
+                    }
+                    // (kept for later while N3FJP is not there yet)
+                    if !new || self.n3fjp.is_connected() {
+                        self.wsjtx_now = (mode, dx_call);
+                    }
+                }
+                wsjtx::Report::Logged { adif } => {
+                    let unheard = self.link.info().is_some_and(|i| !i.wsjtx_problem.is_empty());
+                    self.wsjtx_logged = Some(if !unheard {
+                        "last contact left to N3FJP's own WSJT-X listener".into()
+                    } else if self.n3fjp.is_connected() {
+                        self.n3fjp.add_adif(&adif);
+                        "last contact logged through Radio Head".into()
+                    } else {
+                        "\u{26a0} last contact NOT logged: the N3FJP link is off".into()
+                    });
+                }
+                wsjtx::Report::Other => {}
+            }
+        }
+    }
+
     /// At the remote: how WSJT-X, VARA and the like are connected here, piece by piece.
     fn programs_row(&mut self, ui: &mut egui::Ui) {
         let clients = self.rigctl.client_count();
@@ -847,18 +887,34 @@ impl ElecraftP3App {
             }
         });
         if self.config.remote_logger {
-            // 4. WSJT-X's reports to the base's N3FJP
-            let problem = [self.link.logger_problem(), self.link.info().map_or(String::new(), |i| i.wsjtx_problem)]
-                .into_iter()
-                .find(|p| !p.is_empty());
+            // 4. WSJT-X's reports, and the log
+            let problem = self.link.logger_problem();
             ui.horizontal(|ui| {
-                ui.label(small("Logging to N3FJP:".into()).strong());
-                if let Some(p) = problem {
-                    ui.label(small(format!("\u{26a0} {}", p)).color(amber));
+                ui.label(small("WSJT-X to N3FJP:".into()).strong());
+                if !problem.is_empty() {
+                    ui.label(small(format!("\u{26a0} {}", problem)).color(amber));
                 } else if reports.0 == 0 {
-                    ui.label(small("nothing from WSJT-X yet (its Settings > Reporting: UDP server 127.0.0.1, port 2237)".into()).weak());
+                    ui.label(
+                        small("nothing heard from WSJT-X yet (its Settings > Reporting: UDP Server 127.0.0.1, port 2237)".into())
+                            .color(amber),
+                    );
                 } else {
-                    ui.label(small(format!("{} reports passed on to the shack PC, {} answers back", reports.0, reports.1)).color(green));
+                    let (mode, call) = &self.wsjtx_now;
+                    let call = if call.is_empty() { "no call picked" } else { call.as_str() };
+                    ui.label(small(format!("heard: {} {}", mode, call)).color(green)).on_hover_text(format!(
+                        "{} reports passed on to the shack PC, {} answers from N3FJP",
+                        reports.0, reports.1
+                    ));
+                    ui.separator();
+                    if !self.n3fjp.is_connected() {
+                        ui.label(small("turn on the N3FJP link in Setup to see earlier contacts".into()).color(amber));
+                    } else {
+                        ui.label(small("picked calls go in the log line".into()).weak());
+                    }
+                    if let Some(l) = &self.wsjtx_logged {
+                        ui.separator();
+                        ui.label(small(l.clone()));
+                    }
                 }
             });
         }
@@ -991,6 +1047,7 @@ impl ElecraftP3App {
         self.radio_out.set(out);
         if self.config.remote_on {
             self.remote_key();
+            self.wsjtx_frame();
             self.link.set_logger(self.config.remote_logger.then_some(self.config.n3fjp_port));
             self.link.set_sound_out(remote::SoundOut {
                 mic: self.config.remote_mic.clone(),

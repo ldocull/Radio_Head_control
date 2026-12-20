@@ -237,6 +237,17 @@ impl N3fjpLink {
         }
     }
 
+    /// Add a contact to the log from one ADIF record (N3FJP's API 2.0 and later), and have
+    /// N3FJP show it.
+    pub fn add_adif(&self, record: &str) {
+        if record.is_empty() || !self.is_connected() {
+            return;
+        }
+        let mut q = self.outbox.lock().unwrap();
+        q.push_back(format!("<CMD><ADDADIFRECORD><VALUE>{}</VALUE></CMD>\r\n", record));
+        q.push_back("<CMD><CHECKLOG></CMD>\r\n".to_string());
+    }
+
     /// Have N3FJP report F-key presses made in its window (see `take_keys`).
     pub fn set_fkeys(&self, on: bool) {
         self.n3.fkeys.store(on, Ordering::SeqCst);

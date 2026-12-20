@@ -488,7 +488,9 @@ VARA and the like running on the laptop.**
   one at the shack PC** in Setup; turn it off to use one on the laptop). Radio Head's N3FJP link
   there keeps host `127.0.0.1`, port 1100. WSJT-X on the laptop keeps its usual reporting setting,
   UDP server `127.0.0.1`, port 2237 (the secondary server's 2333 is carried too): N3FJP at the base needs **Listen for WSJT-X** (Settings >
-  Application Program Interface). If N3FJP, JTAlert or GridTracker on the laptop has one of these
+  Application Program Interface) to log its contacts and colour its calls; when nobody listens
+  there, Radio Head logs them through N3FJP's API instead. A call picked in WSJT-X on the laptop
+  goes in the log line either way, so that the earlier contacts with it show. If N3FJP, JTAlert or GridTracker on the laptop has one of these
   ports, Setup says so. F-keys pressed in N3FJP's own window send CW from the base only.
 - **Voice:** at the base, under **Remote** in Setup, pick **Sound to the radio** (the output WSJT-X
   uses there; on an FT-710 *USB Audio CODEC*). In LSB, USB, AM and FM the laptop then has a **PTT**
