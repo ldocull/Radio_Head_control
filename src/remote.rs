@@ -50,7 +50,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 /// Both ends must agree on this: raise it when the messages change.
-const PROTO: u32 = 10;
+const PROTO: u32 = 11;
 pub const DEFAULT_PORT: u16 = 4540;
 
 const MSG: u8 = 0;
@@ -81,8 +81,9 @@ const IN_FLIGHT: u64 = 3;
 /// Knocks for the sound go this often, and it is sent for this long after one
 const KNOCK: Duration = Duration::from_millis(500);
 const KNOCK_LASTS: Duration = Duration::from_secs(3);
-/// Samples in a sound packet (5 ms; with the copy it must fit in one Wi-Fi frame), and how
-/// many packets later its copy goes: Wi-Fi loses a few in a row
+/// Most samples in a sound packet (5 ms at 48 kHz; with the copy it must fit in one Wi-Fi
+/// frame; at lower rates a packet is still 5 ms), and how many packets later its copy goes:
+/// Wi-Fi loses a few in a row
 const PACKET: usize = 240;
 const COPY_AFTER: usize = 4;
 /// A remote that keys says so this often
@@ -106,6 +107,11 @@ const MAX_KAT_TUNE: Duration = Duration::from_secs(20);
 const SWITCHING: Duration = Duration::from_millis(400);
 const TOKEN: usize = 16;
 const SOUND_PACKET: usize = TOKEN + 8 + 4 * PACKET;
+
+/// Samples in 5 ms
+fn per_packet(rate: u32) -> usize {
+    (rate as usize / 200).clamp(8, PACKET)
+}
 /// Points in a spectrum as sent (a screen is hardly wider)
 const MAX_POINTS: usize = 2048;
 
@@ -181,6 +187,8 @@ pub struct Wants {
     /// No spectrum, or at most one picture in this many ms (0 = all), to spare a slow network
     pub no_spectrum: bool,
     pub spectrum_ms: u32,
+    /// The sound in both directions at about this many samples a second (0: as the sound card)
+    pub sound_rate: u32,
 }
 
 /// What a remote can have keyed
@@ -472,7 +480,7 @@ impl Guard {
         let Some(k) = self.keyed.as_mut().filter(|k| k.key.has_sound()) else { return };
         if let Some((seq, rate, part, copy)) = read_sound(v) {
             k.sound = Some(now);
-            let part = self.sorter.add(seq, part, copy);
+            let (part, rate) = self.sorter.take(seq, rate, part, copy);
             self.radio.lock().unwrap().push(part.into_iter(), rate);
         }
     }
@@ -532,17 +540,19 @@ impl Guard {
 
 /// A sound packet: its number, sample rate, samples, and the copy of an earlier one's
 fn read_sound(v: &[u8]) -> Option<(u32, u32, Vec<f32>, Vec<f32>)> {
-    if v.len() != SOUND_PACKET {
+    if v.len() < TOKEN + 8 || v.len() > SOUND_PACKET {
         return None;
     }
     let word = |at: usize| u32::from_be_bytes([v[at], v[at + 1], v[at + 2], v[at + 3]]);
     let (seq, rate) = (word(TOKEN), word(TOKEN + 4));
+    let n = (v.len() - TOKEN - 8) / 4;
+    if !(7_000..=384_000).contains(&rate) || v.len() != TOKEN + 8 + 4 * n || n != per_packet(rate) {
+        return None;
+    }
     let samples = |at: usize| -> Vec<f32> {
-        v[at..at + 2 * PACKET].chunks_exact(2).map(|b| i16::from_be_bytes([b[0], b[1]]) as f32 / 32767.0).collect()
+        v[at..at + 2 * n].chunks_exact(2).map(|b| i16::from_be_bytes([b[0], b[1]]) as f32 / 32767.0).collect()
     };
-    (8_000..=384_000)
-        .contains(&rate)
-        .then(|| (seq, rate, samples(TOKEN + 8), samples(TOKEN + 8 + 2 * PACKET)))
+    Some((seq, rate, samples(TOKEN + 8), samples(TOKEN + 8 + 2 * n)))
 }
 
 /// Where the sound goes, and when that was last asked for
@@ -1310,17 +1320,49 @@ struct SoundSender {
     waiting: Vec<i16>,
     /// The last few packets' samples, oldest first
     sent: VecDeque<Vec<i16>>,
+    rate: u32,
+    /// Takes the sound down when asked (`low`: samples a second wanted, 0 = all)
+    down: crate::audio::Decimator,
+    low: Arc<AtomicU32>,
+    fewer: Vec<f32>,
 }
 
 impl SoundSender {
     fn new(udp: UdpSocket, token: &str, to: Dest) -> Self {
-        SoundSender { udp, token: token.to_string(), to, seq: 0, waiting: Vec::new(), sent: VecDeque::new() }
+        SoundSender {
+            udp,
+            token: token.to_string(),
+            to,
+            seq: 0,
+            waiting: Vec::new(),
+            sent: VecDeque::new(),
+            rate: 0,
+            down: Default::default(),
+            low: Default::default(),
+            fewer: Vec::new(),
+        }
+    }
+
+    fn fewer(mut self, low: &Arc<AtomicU32>) -> Self {
+        self.low = Arc::clone(low);
+        self
     }
 
     fn send(&mut self, block: &[f32], rate: u32) {
-        self.waiting.extend(block.iter().map(|s| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16));
-        while self.waiting.len() >= PACKET {
-            let part: Vec<i16> = self.waiting.drain(..PACKET).collect();
+        let mut fewer = std::mem::take(&mut self.fewer);
+        fewer.clear();
+        let rate = self.down.run(block, rate, self.low.load(Ordering::Relaxed), &mut fewer);
+        if rate != self.rate {
+            // (packets of another size from here on)
+            self.rate = rate;
+            self.waiting.clear();
+            self.sent.clear();
+        }
+        self.waiting.extend(fewer.iter().map(|s| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16));
+        self.fewer = fewer;
+        let n = per_packet(rate);
+        while self.waiting.len() >= n {
+            let part: Vec<i16> = self.waiting.drain(..n).collect();
             if self.sent.len() == COPY_AFTER {
                 self.sent.pop_front();
             }
@@ -1352,11 +1394,28 @@ struct Sorter {
     early: BTreeMap<u32, Vec<f32>>,
     last: f32,
     fade_in: bool,
+    /// Samples in a packet
+    len: usize,
+    /// Brings a low rate up before it is played
+    up: crate::audio::Interpolator,
 }
 
 impl Sorter {
     /// Add what came; returns what can be played now.
+    /// Add what came, at `rate`; returns what can be played now, and its rate.
+    fn take(&mut self, seq: u32, rate: u32, now: Vec<f32>, copy: Vec<f32>) -> (Vec<f32>, u32) {
+        let part = self.add(seq, now, copy);
+        let mut out = Vec::with_capacity(part.len() * 4);
+        let rate = self.up.run(&part, rate, &mut out);
+        (out, rate)
+    }
+
     fn add(&mut self, seq: u32, now: Vec<f32>, copy: Vec<f32>) -> Vec<f32> {
+        if now.len() != self.len {
+            // Another rate: start afresh
+            self.len = now.len();
+            self.next = None;
+        }
         let ahead = |next: u32, s: u32| s.wrapping_sub(next) as i32;
         // The first, or the numbers start afresh
         let next = match self.next {
@@ -1385,7 +1444,7 @@ impl Sorter {
             } else if ahead(next, seq) >= COPY_AFTER as i32 {
                 // Its copy would have come by now: fade to silence of the same length, so that
                 // programs reading the time from the sound (WSJT-X) do not see it jump
-                out.extend((0..PACKET).map(|i| self.last * 0.96f32.powi(i as i32)));
+                out.extend((0..self.len).map(|i| self.last * 0.96f32.powi(i as i32)));
                 self.last = 0.0;
                 self.fade_in = true;
             } else {
@@ -1462,6 +1521,7 @@ fn session(mut conn: Conn, listener: &TcpListener, p: &BaseParts) -> Result<(), 
     let mut sound: Option<SoundJob> = None;
     let mut logger = LoggerBase::new();
     let (quiet, mut own_tx) = (Arc::new(AtomicBool::new(false)), None::<Instant>);
+    let low = Arc::new(AtomicU32::new(0));
     let guard = Arc::new(Mutex::new(Guard::new(p.tx.clone(), Arc::clone(&p.radio_out), p.tuner.clone(), p.amp.clone())));
     let listener_at: Listener = Arc::default();
     let udp = p.udp.try_clone().map_err(|e| e.to_string())?;
@@ -1617,11 +1677,12 @@ fn session(mut conn: Conn, listener: &TcpListener, p: &BaseParts) -> Result<(), 
         }
 
         // The sound
+        low.store(wants.sound_rate, Ordering::Relaxed);
         let want = Some(info.sound_in.as_str()).filter(|d| wants.sound && !d.is_empty());
         if want != sound.as_ref().map(|s| s.device.as_str()) {
             sound = match (want, p.udp.try_clone()) {
                 (Some(d), Ok(udp)) => {
-                    let mut out = SoundSender::new(udp, &conn.token, Dest::Knocked(Arc::clone(&listener_at)));
+                    let mut out = SoundSender::new(udp, &conn.token, Dest::Knocked(Arc::clone(&listener_at))).fewer(&low);
                     let quiet = Arc::clone(&quiet);
                     let mut silence = Vec::new();
                     Some(SoundJob::start(d, move |block, rate| {
@@ -1743,6 +1804,8 @@ pub struct Link {
     level: Arc<AtomicU32>,
     /// The same for the sound programs send, also while they are not keyed
     program_level: Arc<AtomicU32>,
+    /// Samples a second for the sound sent from here (0: as the sound card)
+    low: Arc<AtomicU32>,
     ctx: egui::Context,
 }
 
@@ -1790,7 +1853,7 @@ fn hear(udp: &UdpSocket, base: SocketAddr, token: &str, players: &[Arc<Mutex<Pla
             continue;
         }
         let Some((seq, rate, part, copy)) = read_sound(v) else { continue };
-        let sound = sorter.add(seq, part, copy);
+        let (sound, rate) = sorter.take(seq, rate, part, copy);
         for p in players {
             p.lock().unwrap().push(sound.iter().copied(), rate);
         }
@@ -1809,7 +1872,7 @@ impl Drop for StopOnDrop {
 
 impl Link {
     pub fn new(pan: iq::Tap, players: [Arc<Mutex<Player>>; 2], monitor: Arc<Mutex<Player>>, ctx: egui::Context) -> Self {
-        Link { shared: Arc::default(), pan, players, monitor, level: Arc::default(), program_level: Arc::default(), ctx }
+        Link { shared: Arc::default(), pan, players, monitor, level: Arc::default(), program_level: Arc::default(), low: Arc::default(), ctx }
     }
 
     /// Sound has arrived from the base within the last second or so
@@ -1827,6 +1890,7 @@ impl Link {
     }
 
     pub fn set_wants(&self, wants: Wants) {
+        self.low.store(wants.sound_rate, Ordering::Relaxed);
         self.shared.lock().unwrap().wants = wants;
     }
 
@@ -2023,6 +2087,7 @@ impl Link {
         *rig.lock().unwrap() = RigState::default();
         self.shared.lock().unwrap().connected = true;
         let token = sound_token(password.trim(), &theirs, &mine);
+        let low = Arc::clone(&self.low);
         let sound_at = Arc::clone(&self.shared.lock().unwrap().sound_at);
         let ear = StopOnDrop(Arc::default());
         let udp = UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
@@ -2034,7 +2099,7 @@ impl Link {
         }
         // Reads a sound input and sends it while `gate` is open
         let sender = |device: &str, gate: &Arc<AtomicBool>, gain: &Arc<AtomicU32>, level: &Arc<AtomicU32>, monitor: Option<Arc<Mutex<Player>>>| -> Option<SoundJob> {
-            let mut out = SoundSender::new(udp.try_clone().ok()?, &token, Dest::Base(addr));
+            let mut out = SoundSender::new(udp.try_clone().ok()?, &token, Dest::Base(addr)).fewer(&low);
             let (gate, gain, level) = (Arc::clone(gate), Arc::clone(gain), Arc::clone(level));
             let mut was_open = false;
             Some(SoundJob::start(device, move |block, rate| {
@@ -2884,6 +2949,38 @@ mod tests {
         wait("standby", || s.amp.sent() == "^OS0;");
         assert!(s.link.amp().is_none());
         s.running.store(false, Ordering::SeqCst);
+    }
+
+    /// The sound at 48 kHz, 16 kHz and 8 kHz: packets of 5 ms, a third and a sixth of the bytes,
+    /// and all of it arrives
+    #[test]
+    fn the_sound_can_be_made_smaller() {
+        for (low, bytes, rate) in [(0, SOUND_PACKET, 48_000), (16_000, TOKEN + 8 + 4 * 80, 32_000), (8_000, TOKEN + 8 + 4 * 40, 32_000)] {
+            let here = UdpSocket::bind("127.0.0.1:0").unwrap();
+            here.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            let setting = Arc::new(AtomicU32::new(low));
+            let mut out = SoundSender::new(here.try_clone().unwrap(), &"t".repeat(TOKEN), Dest::Base(here.local_addr().unwrap())).fewer(&setting);
+            let tone: Vec<f32> = (0..48_000).map(|i| (i as f32 * 0.2).sin() * 0.3).collect();
+            let (mut sorter, mut got, mut sizes) = (Sorter::default(), 0usize, std::collections::HashSet::new());
+            let mut buf = [0u8; 2048];
+            for block in tone.chunks(480) {
+                out.send(block, 48_000);
+                while let Ok(n) = here.recv(&mut buf) {
+                    sizes.insert(n);
+                    let (seq, r, part, copy) = read_sound(&buf[..n]).expect("a sound packet");
+                    let (s, played) = sorter.take(seq, r, part, copy);
+                    assert_eq!(played, rate);
+                    got += s.len();
+                    here.set_read_timeout(Some(Duration::from_millis(2))).unwrap();
+                }
+            }
+            assert_eq!(sizes.into_iter().collect::<Vec<_>>(), [bytes], "at {}", low);
+            assert!(got as i64 - rate as i64 > -(rate as i64 / 50), "{} of {} at {}", got, rate, low);
+        }
+        // Not a sound packet: wrong size for its rate
+        let mut v = vec![0u8; TOKEN + 8 + 4 * 80];
+        v[TOKEN + 4..TOKEN + 8].copy_from_slice(&48_000u32.to_be_bytes());
+        assert!(read_sound(&v).is_none());
     }
 
     /// Fewer pictures, or none, for a slow network

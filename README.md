@@ -493,6 +493,10 @@ VARA and the like running on the laptop.**
   there, Radio Head logs them through N3FJP's API instead. A call picked in WSJT-X on the laptop
   goes in the log line either way, so that the earlier contacts with it show. If N3FJP, JTAlert or GridTracker on the laptop has one of these
   ports, Setup says so. F-keys pressed in N3FJP's own window send CW from the base only.
+- **Sound** (laptop's Setup): full, 16 kHz (about a third: everything up to 7 kHz) or 8 kHz
+  (about a sixth: up to 3.6 kHz, enough for SSB and digital modes), both ways. Filtered before
+  it is sent and after it arrives, so nothing folds back into the band. At full rate the sound
+  takes about 1.6 Mbit/s each way, its copy against Wi-Fi losses included.
 - **Spectrum** (laptop's Setup): all the pictures the base makes, 8 or 2 a second, or Off, to
   spare a slow network (each picture is up to 4 kB). With Off the deck shows instead; the sound
   is the same in every case.

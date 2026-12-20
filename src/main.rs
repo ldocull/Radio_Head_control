@@ -1319,6 +1319,7 @@ impl ElecraftP3App {
                 on_b: self.tune_target == TuneTarget::B,
                 no_spectrum: self.config.remote_spectrum == 0,
                 spectrum_ms: 1000 / self.config.remote_spectrum.max(1),
+                sound_rate: self.config.remote_sound_rate,
             });
             return;
         }
@@ -2278,6 +2279,31 @@ impl ElecraftP3App {
                  the deck shows in place of the panadapter. The sound is the same in every case.",
             );
         if was_spectrum != self.config.remote_spectrum {
+            self.config.save();
+        }
+        ui.end_row();
+        ui.label("Sound:");
+        let was_rate = self.config.remote_sound_rate;
+        let rate_name = |n: u32| match n {
+            0 => "Full: as the sound cards run",
+            16_000 => "16 kHz: about a third",
+            _ => "8 kHz: about a sixth, up to 3.6 kHz",
+        };
+        egui::ComboBox::from_id_salt("remote_sound_rate_combo")
+            .width(220.0)
+            .selected_text(rate_name(was_rate))
+            .show_ui(ui, |ui| {
+                for n in [0, 16_000, 8_000] {
+                    ui.selectable_value(&mut self.config.remote_sound_rate, n, rate_name(n));
+                }
+            })
+            .response
+            .on_hover_text(
+                "Both ways. 16 kHz keeps everything up to 7 kHz: voice, CW and the digital modes sound \
+                 the same. 8 kHz keeps up to 3.6 kHz: SSB and digital modes fit, but music and AM sound \
+                 thin. Try your digital program before relying on 8 kHz.",
+            );
+        if was_rate != self.config.remote_sound_rate {
             self.config.save();
         }
         ui.end_row();

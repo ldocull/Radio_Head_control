@@ -284,6 +284,104 @@ pub fn output_devices() -> Vec<String> {
         .unwrap_or_default()
 }
 
+// ---------------------------------------------------------------------
+// Fewer samples for a slow network
+// ---------------------------------------------------------------------
+
+/// A windowed-sinc low-pass filter: `cut` in cycles per sample, `n` taps (odd), summing to `gain`
+fn low_pass(n: usize, cut: f64, gain: f64) -> Vec<f32> {
+    let mid = (n / 2) as f64;
+    let raw: Vec<f64> = (0..n)
+        .map(|i| {
+            let x = i as f64 - mid;
+            let sinc = if x == 0.0 { 2.0 * cut } else { (2.0 * std::f64::consts::PI * cut * x).sin() / (std::f64::consts::PI * x) };
+            // Blackman
+            let w = 0.42 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / (n - 1) as f64).cos()
+                + 0.08 * (4.0 * std::f64::consts::PI * i as f64 / (n - 1) as f64).cos();
+            sinc * w
+        })
+        .collect();
+    let sum: f64 = raw.iter().sum();
+    raw.iter().map(|v| (v * gain / sum) as f32).collect()
+}
+
+/// Takes the sound down to about `target` samples a second (0: as it is) before it is sent.
+/// Only what is below 45% of the new rate is kept, so nothing folds back into the band.
+#[derive(Default)]
+pub struct Decimator {
+    key: (u32, usize),
+    taps: Vec<f32>,
+    hist: VecDeque<f32>,
+    count: usize,
+}
+
+impl Decimator {
+    /// Appends to `out`; returns its rate
+    pub fn run(&mut self, block: &[f32], rate: u32, target: u32, out: &mut Vec<f32>) -> u32 {
+        let m = if target == 0 { 1 } else { ((rate as f64 / target as f64).round() as usize).max(1) };
+        if m == 1 {
+            out.extend_from_slice(block);
+            return rate;
+        }
+        if self.key != (rate, m) {
+            self.key = (rate, m);
+            self.taps = low_pass(40 * m + 1, 0.45 / m as f64, 1.0);
+            self.hist = std::iter::repeat_n(0.0, self.taps.len()).collect();
+            self.count = 0;
+        }
+        for &x in block {
+            self.hist.pop_front();
+            self.hist.push_back(x);
+            self.count += 1;
+            if self.count == m {
+                self.count = 0;
+                out.push(self.taps.iter().zip(self.hist.iter()).map(|(t, h)| t * h).sum());
+            }
+        }
+        rate / m as u32
+    }
+}
+
+/// Brings a low rate up to 32000 or more where it arrives, cleanly, before it is played: the
+/// player's own stepping between samples would leave images of the sound a few kHz up.
+#[derive(Default)]
+pub struct Interpolator {
+    key: (u32, usize),
+    taps: Vec<f32>,
+    hist: VecDeque<f32>,
+}
+
+impl Interpolator {
+    pub fn run(&mut self, block: &[f32], rate: u32, out: &mut Vec<f32>) -> u32 {
+        let l = if rate >= 32_000 { 1 } else { (32_000_u32.div_ceil(rate.max(1))) as usize };
+        if l == 1 {
+            out.extend_from_slice(block);
+            return rate;
+        }
+        if self.key != (rate, l) {
+            self.key = (rate, l);
+            self.taps = low_pass(40 * l + 1, 0.45 / l as f64, l as f64);
+            self.hist = std::iter::repeat_n(0.0, self.taps.len().div_ceil(l)).collect();
+        }
+        let k = self.hist.len();
+        for &x in block {
+            self.hist.pop_front();
+            self.hist.push_back(x);
+            for p in 0..l {
+                // (taps p, p + l, ... against the newest samples back)
+                let mut y = 0.0;
+                for j in 0..k {
+                    if let Some(t) = self.taps.get(p + l * j) {
+                        y += t * self.hist[k - 1 - j];
+                    }
+                }
+                out.push(y);
+            }
+        }
+        rate * l as u32
+    }
+}
+
 /// What "" stands for as a sound output: what Windows plays on now
 pub fn default_output() -> String {
     cpal::default_host().default_output_device().and_then(|d| d.name().ok()).unwrap_or_default()
@@ -405,6 +503,37 @@ fn play(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Down to 16 or 8 kHz and back: what is in the band stays, what is above it is gone
+    #[test]
+    fn fewer_samples_keep_the_band() {
+        let level = |v: &[f32]| (v[v.len() / 2..].iter().map(|x| x * x).sum::<f32>() / (v.len() / 2) as f32).sqrt();
+        for (target, keep, gone) in [(16_000, [300.0, 2700.0, 6000.0], [9000.0, 12_000.0]), (8_000, [300.0, 1500.0, 3000.0], [5000.0, 7000.0])] {
+            for (freq, kept) in keep.iter().map(|f| (*f, true)).chain(gone.iter().map(|f| (*f, false))) {
+                let tone: Vec<f32> = (0..48_000).map(|i| (2.0 * std::f32::consts::PI * freq * i as f32 / 48_000.0).sin() * 0.5).collect();
+                let (mut d, mut u) = (Decimator::default(), Interpolator::default());
+                let (mut low, mut back) = (Vec::new(), Vec::new());
+                let mut low_rate = 0;
+                let mut back_rate = 0;
+                for block in tone.chunks(480) {
+                    let n = low.len();
+                    low_rate = d.run(block, 48_000, target, &mut low);
+                    back_rate = u.run(&low[n..].to_vec(), low_rate, &mut back);
+                }
+                assert_eq!((low_rate, back_rate), (target, 32_000));
+                let ratio = level(&back) / level(&tone);
+                if kept {
+                    assert!((0.97..1.03).contains(&ratio), "{} Hz at {}: {}", freq, target, ratio);
+                } else {
+                    assert!(ratio < 0.01, "{} Hz at {}: {}", freq, target, ratio);
+                }
+            }
+        }
+        // Full: nothing is done
+        let (mut d, mut out) = (Decimator::default(), Vec::new());
+        assert_eq!(d.run(&[0.25; 10], 48_000, 0, &mut out), 48_000);
+        assert_eq!(out, [0.25; 10]);
+    }
 
     #[test]
     fn the_speaker_is_not_the_cable() {
