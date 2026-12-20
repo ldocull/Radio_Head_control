@@ -2978,7 +2978,7 @@ mod tests {
             g.check(ms(at));
         }
         assert_eq!(sent(), ["ptt false"]);
-        assert!((50..200).contains(&(at - off)), "let go after {} ms", at - off);
+        assert!((35..70).contains(&(at - off)), "let go after {} ms", at - off);
         assert!(heard > 598 * PACKET, "{} of {} heard", heard, 600 * PACKET);
         // Keyed again before it was off: goes on
         g.key(Some(Key::Data), 7, false, ms(at));

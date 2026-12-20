@@ -74,8 +74,8 @@ fn read_once(
 // ---------------------------------------------------------------------
 
 /// Sound kept waiting, so that late packets do not leave holes: to begin with, and at most
-/// after running dry on a poor Wi-Fi. Seconds.
-const WAIT_MIN: f64 = 0.08;
+/// after running dry on a poor Wi-Fi. Seconds. (VARA's connections count on quick answers.)
+const WAIT_MIN: f64 = 0.045;
 const WAIT_MAX: f64 = 0.4;
 
 /// A tone made here for what the radio sends, when its own sidetone does not come over: the
@@ -153,6 +153,11 @@ pub struct Player {
     /// Where the next sample is, past the second in `buf`
     pos: f64,
     wait: f64,
+    /// What this network has shown to need
+    needs: f64,
+    /// It ran dry: a fault only if more of the same sound comes. The end of a transmission is
+    /// none, or each one would be played later than the one before.
+    ran_dry: bool,
     /// Seconds waiting, averaged
     fill: f64,
     filling: bool,
@@ -173,6 +178,8 @@ impl Default for Player {
             rate: 48_000,
             pos: 0.0,
             wait: WAIT_MIN,
+            needs: WAIT_MIN,
+            ran_dry: false,
             fill: WAIT_MIN,
             filling: true,
             steady: 0.0,
@@ -200,6 +207,7 @@ impl Player {
         self.buf.clear();
         self.pos = 0.0;
         self.filling = true;
+        self.ran_dry = false;
         self.gain = 0.0;
     }
 
@@ -210,6 +218,12 @@ impl Player {
             self.filling = true;
         }
         self.buf.extend(samples);
+        if std::mem::take(&mut self.ran_dry) {
+            // Keep more waiting from now on
+            self.needs = self.needs.max(self.wait * 1.25).min(WAIT_MAX);
+            self.wait = (self.wait * 1.5).min(WAIT_MAX);
+            self.steady = 0.0;
+        }
         // Nobody is playing, or a stall's worth came at once: keep the newest
         if self.waiting() > self.wait + 0.3 {
             let keep = (self.wait * self.rate as f64) as usize;
@@ -244,10 +258,8 @@ impl Player {
                 self.gain = (self.gain + ramp).min(1.0);
             } else {
                 if !self.filling {
-                    // Ran dry: keep more waiting from now on
                     self.filling = true;
-                    self.wait = (self.wait * 1.5).min(WAIT_MAX);
-                    self.steady = 0.0;
+                    self.ran_dry = true;
                 }
                 self.gain = (self.gain - ramp).max(0.0);
             }
@@ -259,7 +271,7 @@ impl Player {
         self.steady += secs;
         if self.steady > 60.0 {
             self.steady = 0.0;
-            self.wait = (self.wait * 0.9).max(WAIT_MIN);
+            self.wait = (self.wait * 0.9).max(self.needs);
         }
     }
 }
@@ -505,6 +517,31 @@ mod tests {
         p.side.clear();
         p.pull(&mut out, 48_000);
         assert!(out[1_000..].iter().all(|v| *v == 0.0));
+    }
+
+    /// One transmission of a program after another: each is played as soon as the first one
+    #[test]
+    fn many_transmissions_do_not_add_delay() {
+        let mut p = Player::default();
+        let mut out = [0.0f32; 480];
+        let mut delays = Vec::new();
+        for _ in 0..12 {
+            p.clear(); // (as at keying)
+            let mut first = None;
+            for i in 0..100 {
+                p.push(std::iter::repeat_n(0.5, 480), 48_000);
+                p.pull(&mut out, 48_000);
+                if first.is_none() && out.iter().any(|v| *v > 0.1) {
+                    first = Some(i * 10);
+                }
+            }
+            delays.push(first.unwrap());
+            for _ in 0..60 {
+                p.pull(&mut out, 48_000); // (it ends)
+            }
+        }
+        println!("delays in ms: {:?}", delays);
+        assert!(delays.iter().all(|d| *d <= delays[0] && *d < 70), "{:?}", delays);
     }
 
     #[test]

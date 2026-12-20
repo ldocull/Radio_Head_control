@@ -788,6 +788,8 @@ fn serial_worker(
     let mut ptt_hold_until = Instant::now();
     let mut ptt_confirm = false;
     let mut last_status_log = Instant::now();
+    // A command that came while the loop rested
+    let mut early: Option<SerialCmd> = None;
     // VFO A's band as last read back from the radio (FA;). When it changes, VFO B is moved
     // onto the same band: the KX3 cannot work cross-band, and A / B on different bands
     // confuses band follow and A>B. Kept here (not in RigState) so a change a client has
@@ -797,7 +799,7 @@ fn serial_worker(
     while running.load(Ordering::SeqCst) {
         // PTT goes straight out, ahead of anything queued (even while settling after a band
         // change); everything else joins the queue
-        while let Ok(cmd) = rx.try_recv() {
+        while let Some(cmd) = early.take().or_else(|| rx.try_recv().ok()) {
             if let SerialCmd::Ptt(on) = cmd {
                 if let Some(p) = port.as_mut() {
                     cat_log("->", if on { "TX;" } else { "RX;" });
@@ -1393,7 +1395,12 @@ fn serial_worker(
             port_was_open = false;
         }
 
-        thread::sleep(Duration::from_millis(8));
+        // (a command ends the wait: PTT must not lose time here)
+        let since = Instant::now();
+        early = rx.recv_timeout(Duration::from_millis(8)).ok();
+        if early.is_none() {
+            thread::sleep(Duration::from_millis(8).saturating_sub(since.elapsed()));
+        }
     }
     None
 }
