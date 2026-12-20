@@ -500,6 +500,9 @@ VARA and the like running on the laptop.**
   A request held back for 30 seconds, or still waiting when the band changes, is dropped.
   The KAT500's **TUNE** needs **The remote may transmit**, and the watchdog stops it, and the
   radio, when the base hears nothing from the laptop.
+- **KPA500:** the laptop's **AMP** button opens the base's amplifier: OPER and STBY, power, SWR,
+  temperature and faults. The base puts it in standby when the watchdog had to unkey the radio, and
+  when the laptop goes while it is using the amplifier (it put it in OPER, or transmitted with it).
 - **Voice:** at the base, under **Remote** in Setup, pick **Sound to the radio** (the output WSJT-X
   uses there; on an FT-710 *USB Audio CODEC*). In LSB, USB, AM and FM the laptop then has a **PTT**
   button: click to talk, click again to stop. With **SPACE talks** ticked, hold the space bar
@@ -742,6 +745,11 @@ near 20.6 MHz from folding onto the display.
   twice a second while tuning. **PTT over Bluetooth** also sends TX on and off; it
   arrives a little after the radio keys, so for digital modes and anything timing
   critical wire the amp's **KEY** jack to the radio's PTT output and leave it off.
+  With an **Elecraft KPA500** the same button opens its window instead. Connect a USB serial cable
+  from this PC to the amplifier's **RS232 PC** jack (straight through, not the XCVR jack), and pick
+  its COM port in **Setup**, under **Amplifier: Elecraft KPA500** (each saved rig has its own). The
+  radio keys the amplifier and sets its band as before. **OPER** is carried out only while the radio
+  is receiving and the amplifier has no fault; **STBY** at once.
 - **Stay on Top**, and a **Light / Dark** theme.
 - The status bar shows TX/RX, the CAT connection, and the P3 video or I/Q input
   connection.

@@ -34,6 +34,7 @@ use crate::audio::{self, Player};
 use crate::comms::{CatTarget, RigState, SerialCmd};
 use crate::config::Radio;
 use crate::iq::{self, Spectrum};
+use crate::kpa500::{self, AmpView, Kpa};
 use crate::station::{Ask, StationView, Tuner};
 use crate::wsjtx::{self, Report};
 use eframe::egui;
@@ -49,7 +50,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 /// Both ends must agree on this: raise it when the messages change.
-const PROTO: u32 = 8;
+const PROTO: u32 = 9;
 pub const DEFAULT_PORT: u16 = 4540;
 
 const MSG: u8 = 0;
@@ -215,6 +216,8 @@ enum ToBase {
     Wants(Wants),
     /// Antenna switch or KAT500: the base does it when it may
     Ask(Ask),
+    /// The KPA500: operate, standby, clear its fault
+    Amp(kpa500::Ask),
     /// The KAT500's TUNE: start, stop, and (ten times a second) "still here"
     KatTune(bool),
     KatStill,
@@ -231,6 +234,8 @@ enum ToRemote {
     Refused(String),
     Info(BaseInfo),
     Station(Box<StationView>),
+    /// The base's KPA500 (None: it has none)
+    Amp(Option<AmpView>),
     State(Box<RigState>),
     Alive,
     /// The connection is being closed, and why
@@ -311,6 +316,8 @@ struct Keyed {
 struct Guard {
     tx: Sender<SerialCmd>,
     tuner: Tuner,
+    /// The amplifier goes to standby when the remote is gone or had to be unkeyed
+    amp: Kpa,
     /// The KAT500 tunes for the remote: since when, and when the remote was last heard. It may
     /// key the radio itself, when wired to it.
     kat: Option<(Instant, Instant)>,
@@ -335,10 +342,11 @@ struct Guard {
 }
 
 impl Guard {
-    fn new(tx: Sender<SerialCmd>, radio: Arc<Mutex<Player>>, tuner: Tuner) -> Self {
+    fn new(tx: Sender<SerialCmd>, radio: Arc<Mutex<Player>>, tuner: Tuner, amp: Kpa) -> Self {
         Guard {
             tx,
             tuner,
+            amp,
             kat: None,
             busy: false,
             radio,
@@ -382,6 +390,7 @@ impl Guard {
             None if busy => self.trip("the radio was transmitting already"),
             None if key.has_sound() && !self.tx_problem.is_empty() => self.trip(&self.tx_problem.clone()),
             None => {
+                self.amp.remote_keys();
                 match key {
                     Key::Tune => drop(self.tx.send(SerialCmd::Write("SWH16;".into()))),
                     Key::Cw => {}
@@ -492,10 +501,15 @@ impl Guard {
         self.trips += 1;
         self.why = why.to_string();
         let was_keyed = self.keyed.take().is_some();
+        let unkeyed = was_keyed || self.kat.is_some();
+        // (the radio first, then the amplifier)
         if self.kat.is_some() {
             self.end_kat();
         } else if was_keyed {
             self.receive();
+        }
+        if unkeyed {
+            self.amp.standby(why);
         }
     }
 
@@ -1069,6 +1083,7 @@ struct BaseParts {
     pan: iq::Tap,
     radio_out: Arc<Mutex<Player>>,
     tuner: Tuner,
+    amp: Kpa,
     ctx: egui::Context,
     password: String,
     shared: Arc<Mutex<BaseShared>>,
@@ -1086,6 +1101,7 @@ impl Base {
         pan: iq::Tap,
         radio_out: Arc<Mutex<Player>>,
         tuner: Tuner,
+        amp: Kpa,
         ctx: egui::Context,
     ) {
         self.stop();
@@ -1119,6 +1135,7 @@ impl Base {
             pan,
             radio_out,
             tuner,
+            amp,
             ctx,
             password: password.trim().to_string(),
             shared: Arc::clone(&self.shared),
@@ -1420,6 +1437,7 @@ impl Drop for EndOfSession {
         if g.keyed.is_some() || g.kat.is_some() {
             g.trip("the connection ended");
         }
+        g.amp.remote_gone();
         g.may_tx = false;
     }
 }
@@ -1429,13 +1447,14 @@ fn session(mut conn: Conn, listener: &TcpListener, p: &BaseParts) -> Result<(), 
     let (mut state_at, mut looked_at) = (Instant::now() - STATE_MAX, Instant::now() - STATE_STEP);
     let mut sent_info: Option<BaseInfo> = None;
     let mut sent_station: Option<StationView> = None;
+    let mut sent_amp: Option<Option<AmpView>> = None;
     p.shared.lock().unwrap().asks.clear();
     let (mut last_seq, mut sent, mut got) = (None, 0u64, 0u64);
     let mut rate = 0;
     let peer = conn.sock.peer_addr().map_err(|e| e.to_string())?.ip();
     let mut sound: Option<SoundJob> = None;
     let mut logger = LoggerBase::new();
-    let guard = Arc::new(Mutex::new(Guard::new(p.tx.clone(), Arc::clone(&p.radio_out), p.tuner.clone())));
+    let guard = Arc::new(Mutex::new(Guard::new(p.tx.clone(), Arc::clone(&p.radio_out), p.tuner.clone(), p.amp.clone())));
     let listener_at: Listener = Arc::default();
     let udp = p.udp.try_clone().map_err(|e| e.to_string())?;
     let stop = Arc::new(AtomicBool::new(false));
@@ -1497,6 +1516,14 @@ fn session(mut conn: Conn, listener: &TcpListener, p: &BaseParts) -> Result<(), 
                     }
                     p.ctx.request_repaint();
                 }
+                ToBase::Amp(a) => {
+                    // (to transmit with it, the remote must be allowed to transmit)
+                    let may = p.shared.lock().unwrap().info.may_tx;
+                    if may || a != kpa500::Ask::Operate {
+                        p.amp.ask(a, true);
+                        p.ctx.request_repaint();
+                    }
+                }
                 ToBase::KatTune(on) => {
                     let busy = p.rig.lock().unwrap().is_tx;
                     let mut g = guard.lock().unwrap();
@@ -1527,6 +1554,11 @@ fn session(mut conn: Conn, listener: &TcpListener, p: &BaseParts) -> Result<(), 
                 conn.send(&ToRemote::Station(Box::new(v.clone())))?;
             }
             sent_station = station;
+        }
+        let amp = p.amp.is_set_up().then(|| p.amp.view());
+        if sent_amp.as_ref() != Some(&amp) {
+            conn.send(&ToRemote::Amp(amp.clone()))?;
+            sent_amp = Some(amp);
         }
         let busy = p.rig.lock().unwrap().is_tx;
         let info = {
@@ -1635,6 +1667,8 @@ struct LinkShared {
     clear_cw: bool,
     station: Option<StationView>,
     asks: Vec<Ask>,
+    amp: Option<AmpView>,
+    amp_asks: Vec<kpa500::Ask>,
     /// The KAT500's TUNE was clicked: start or stop; and when the window last wanted it going
     kat_tune: Option<bool>,
     kat_wanted: Option<Instant>,
@@ -1795,6 +1829,18 @@ impl Link {
         }
     }
 
+    /// The base's KPA500, if it has one
+    pub fn amp(&self) -> Option<AmpView> {
+        self.shared.lock().unwrap().amp.clone()
+    }
+
+    pub fn ask_amp(&self, ask: kpa500::Ask) {
+        let mut sh = self.shared.lock().unwrap();
+        if sh.connected {
+            sh.amp_asks.push(ask);
+        }
+    }
+
     /// The KAT500's tune goes on: call every frame, it counts for a second.
     pub fn kat_going(&self) {
         self.shared.lock().unwrap().kat_wanted = Some(Instant::now());
@@ -1896,6 +1942,8 @@ impl Link {
             sh.key = None;
             sh.station = None;
             sh.asks.clear();
+            sh.amp = None;
+            sh.amp_asks.clear();
             (sh.kat_tune, sh.kat_wanted) = (None, None);
         }
         self.pan.put(None, why, false);
@@ -2046,6 +2094,7 @@ impl Link {
                         }
                         self.shared.lock().unwrap().info = Some(i);
                     }
+                    ToRemote::Amp(v) => self.shared.lock().unwrap().amp = v,
                     ToRemote::Station(v) => self.shared.lock().unwrap().station = Some(*v),
                     ToRemote::Bye(why) => return Err(why),
                     _ => {}
@@ -2097,6 +2146,10 @@ impl Link {
             };
             for a in asks {
                 conn.send(&ToBase::Ask(a))?;
+            }
+            let amp_asks = std::mem::take(&mut self.shared.lock().unwrap().amp_asks);
+            for a in amp_asks {
+                conn.send(&ToBase::Amp(a))?;
             }
             if let Some(on) = kat_tune {
                 conn.send(&ToBase::KatTune(on))?;
@@ -2276,6 +2329,7 @@ mod tests {
 
     struct Setup {
         base: Base,
+        amp: Kpa,
         base_rx: Receiver<SerialCmd>,
         base_rig: Arc<Mutex<RigState>>,
         base_pan: iq::Tap,
@@ -2292,8 +2346,9 @@ mod tests {
         let base_rig = Arc::new(Mutex::new(RigState::default()));
         let base_pan = iq::Tap::default();
         let mut base = Base::default();
+        let amp = Kpa::default();
         base.set_info(BaseInfo { radio: Radio::FT710, pan: Pan::Scope, ..Default::default() });
-        base.start(port, "secret", Arc::clone(&base_rig), btx, base_pan.clone(), Default::default(), Default::default(), ctx.clone());
+        base.start(port, "secret", Arc::clone(&base_rig), btx, base_pan.clone(), Default::default(), Default::default(), amp.clone(), ctx.clone());
         assert!(base.is_running(), "{}", base.status().0);
         let (tx, rx) = mpsc::channel();
         let rig = Arc::new(Mutex::new(RigState::default()));
@@ -2303,7 +2358,7 @@ mod tests {
             let (link, rig, running, password) = (link.clone(), Arc::clone(&rig), Arc::clone(&running), password.to_string());
             Some(thread::spawn(move || link.run("127.0.0.1", port, &password, &rx, &rig, &running)))
         };
-        Setup { base, base_rx, base_rig, base_pan, tx, rig, link, running, worker }
+        Setup { base, amp, base_rx, base_rig, base_pan, tx, rig, link, running, worker }
     }
 
     fn wait(what: &str, f: impl Fn() -> bool) {
@@ -2455,7 +2510,7 @@ mod tests {
         assert_eq!(token.len(), TOKEN);
         udp.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
         let (tx, _rx) = mpsc::channel();
-        let (guard, to, off) = (Arc::new(Mutex::new(Guard::new(tx, Default::default(), Tuner::default()))), Listener::default(), Arc::new(AtomicBool::new(false)));
+        let (guard, to, off) = (Arc::new(Mutex::new(Guard::new(tx, Default::default(), Tuner::default(), Kpa::default()))), Listener::default(), Arc::new(AtomicBool::new(false)));
         {
             let (udp, token, guard, to, off) =
                 (udp.try_clone().unwrap(), token.clone(), Arc::clone(&guard), Arc::clone(&to), Arc::clone(&off));
@@ -2640,7 +2695,7 @@ mod tests {
                 .collect()
         };
         let off = || vec!["ptt false".to_string(), CW_STOP.to_string()];
-        let (mut g, t) = (Guard::new(tx, Default::default(), Tuner::default()), Instant::now());
+        let (mut g, t) = (Guard::new(tx, Default::default(), Tuner::default(), Kpa::default()), Instant::now());
         let ms = |n: u64| t + Duration::from_millis(n);
         g.may_tx = true;
         g.key(Some(Key::Tune), 1, false, ms(0));
@@ -2693,7 +2748,7 @@ mod tests {
     fn the_kat500s_tune_is_watched() {
         let (tx, rx) = mpsc::channel();
         let tuner = Tuner::default();
-        let (mut g, t) = (Guard::new(tx, Default::default(), tuner.clone()), Instant::now());
+        let (mut g, t) = (Guard::new(tx, Default::default(), tuner.clone(), Kpa::default()), Instant::now());
         let at = |ms: u64| t + Duration::from_millis(ms);
         let sent = || rx.try_iter().filter(|c| matches!(c, SerialCmd::Ptt(false))).count();
         const ON: &str = "tuner::button::Tune::1";
@@ -2752,6 +2807,62 @@ mod tests {
     }
 
     #[test]
+    fn the_amplifier_from_the_remote() {
+        let s = connect(45_451, "secret");
+        wait("radio", || s.link.info().is_some());
+        assert!(s.link.amp().is_none());
+        s.amp.pretend(&["^OS0", "^FL00", "^TM030"]);
+        wait("the amplifier", || s.link.amp().is_some_and(|a| a.on && a.temp_c == Some(30)));
+        // Not for a remote that may not transmit; standby it always may
+        s.link.ask_amp(kpa500::Ask::Operate);
+        s.link.ask_amp(kpa500::Ask::Standby);
+        wait("standby", || s.amp.sent() == "^OS0;");
+        assert!(!s.amp.is_holding());
+        s.base.set_info(BaseInfo { radio: Radio::FT710, may_tx: true, watchdog_ms: 500, ..Default::default() });
+        wait("allowed", || s.link.info().is_some_and(|i| i.may_tx));
+        let rig = crate::station::RigNow { connected: true, ..Default::default() };
+        s.link.ask_amp(kpa500::Ask::Operate);
+        wait("the wish", || s.amp.is_holding());
+        wait("operate", || {
+            s.amp.serve(rig, || s.base.may_switch());
+            s.amp.sent() == "^OS1;"
+        });
+        s.amp.pretend(&["^OS1"]);
+        wait("shown", || s.link.amp().is_some_and(|a| a.operate));
+        // The base has to unkey it: the radio receives, then the amplifier is off
+        wait("keyed", || {
+            s.link.set_key(Some(Key::Tune));
+            s.base.keyed().is_some()
+        });
+        s.base.set_info(BaseInfo { radio: Radio::FT710, watchdog_ms: 500, ..Default::default() });
+        wait("trip", || s.link.info().is_some_and(|i| i.trips >= 1));
+        wait("standby", || s.amp.sent() == "^OS0;");
+        s.link.set_key(None);
+        s.base.set_info(BaseInfo { radio: Radio::FT710, may_tx: true, watchdog_ms: 500, ..Default::default() });
+        wait("allowed again", || s.link.info().is_some_and(|i| i.may_tx));
+        let cmds: Vec<String> = s.base_rx.try_iter().filter_map(|c| match c {
+            SerialCmd::Write(c) => Some(c),
+            SerialCmd::Ptt(on) => Some(format!("ptt {}", on)),
+            _ => None,
+        }).collect();
+        assert_eq!(cmds[..2], ["SWH16;", "ptt false"]);
+        // The remote is sent away with the amplifier in operate
+        s.amp.pretend(&["^OS0"]);
+        s.link.ask_amp(kpa500::Ask::Operate);
+        wait("the wish", || s.amp.is_holding());
+        wait("operate", || {
+            s.amp.serve(rig, || s.base.may_switch());
+            s.amp.sent() == "^OS1;"
+        });
+        s.amp.pretend(&["^OS1"]);
+        s.base.hold(true);
+        wait("gone", || !s.link.is_connected());
+        wait("standby", || s.amp.sent() == "^OS0;");
+        assert!(s.link.amp().is_none());
+        s.running.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
     fn station_requests_reach_the_base() {
         let s = connect(45_441, "secret");
         wait("radio", || s.link.info().is_some());
@@ -2792,7 +2903,7 @@ mod tests {
                 .collect()
         };
         let radio: Arc<Mutex<Player>> = Arc::default();
-        let (mut g, t) = (Guard::new(tx, Arc::clone(&radio), Tuner::default()), Instant::now());
+        let (mut g, t) = (Guard::new(tx, Arc::clone(&radio), Tuner::default(), Kpa::default()), Instant::now());
         let ms = |n: u64| t + Duration::from_millis(n);
         // One sound packet, as a sender makes it
         let here = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -2877,7 +2988,7 @@ mod tests {
         s.base.stop();
         // No password, no sharing
         let (tx, _rx) = mpsc::channel();
-        s.base.start(45_402, " ", Arc::clone(&s.base_rig), tx, iq::Tap::default(), Default::default(), Default::default(), egui::Context::default());
+        s.base.start(45_402, " ", Arc::clone(&s.base_rig), tx, iq::Tap::default(), Default::default(), Default::default(), Default::default(), egui::Context::default());
         assert!(!s.base.is_running());
     }
 

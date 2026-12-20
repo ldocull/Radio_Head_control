@@ -122,6 +122,11 @@ pub struct AppConfig {
     pub rigctld_host: String,
     #[serde(default = "default_hamlib_port")]
     pub rigctld_port: u16,
+    /// Elecraft KPA500 amplifier: its COM port ("" = none). Kept per rig.
+    #[serde(default)]
+    pub kpa_port: String,
+    #[serde(default = "default_kpa_rate")]
+    pub kpa_rate: u32,
     // Xiegu GPA100 amplifier over Bluetooth: follows VFO A's band while amp_enabled (the
     // AMP button), and keys with the radio over Bluetooth if amp_ptt_ble
     #[serde(default)]
@@ -413,6 +418,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_kpa_rate() -> u32 {
+    38400
+}
+
 fn default_rigctld_host() -> String {
     "127.0.0.1".to_string()
 }
@@ -527,6 +536,8 @@ impl Default for AppConfig {
             cat_link: CatLink::default(),
             rigctld_host: default_rigctld_host(),
             rigctld_port: default_hamlib_port(),
+            kpa_port: String::new(),
+            kpa_rate: 38400,
             amp_enabled: false,
             amp_address: None,
             amp_ptt_ble: false,
@@ -688,10 +699,10 @@ pub struct Rig {
 
 /// The settings a rig keeps, with everything that starts "iq_", "rtl_" or "remote_". The rest (window,
 /// logger, spots, CW messages, rotator, amplifier, ...) is the same for every rig.
-const RIG_SETTINGS: [&str; 18] = [
+const RIG_SETTINGS: [&str; 20] = [
     "radio", "comm_port", "comm_rate", "cat_link", "rigctld_host", "rigctld_port", "video_source",
     "p3_present", "p3_deck", "bare_deck", "show_meters", "mic_line_in", "two_speakers", "has_2m",
-    "scope_avg", "classic_meter", "cw_audio_in", "radio_sound_out",
+    "scope_avg", "classic_meter", "cw_audio_in", "radio_sound_out", "kpa_port", "kpa_rate",
 ];
 
 /// What goes with a make of radio: its COM port and the way its spectrum is shown.
@@ -841,6 +852,8 @@ impl AppConfig {
         let Ok(serde_json::Value::Object(mut all)) = serde_json::to_value(&*self) else {
             return false;
         };
+        // (a rig saved before there was this setting has no KPA500)
+        all.insert("kpa_port".into(), "".into());
         all.extend(self.rigs[i].settings.clone());
         match serde_json::from_value::<AppConfig>(all.into()) {
             Ok(cfg) => {
@@ -1109,12 +1122,26 @@ impl AppConfig {
         let path = crate::platform::config_read_path(CONFIG_FILE);
         if path.exists() {
             if let Ok(data) = fs::read_to_string(&path) {
-                if let Ok(cfg) = serde_json::from_str(&data) {
+                if let Some(cfg) = Self::read(&data) {
                     return cfg;
                 }
+                // (the next save would write over it)
+                let _ = fs::copy(&path, path.with_extension("json.bad"));
             }
         }
         Self::default()
+    }
+
+    /// Settings from a file's text. One that is missing there, as from an older version, gets
+    /// its default: it must never cost the user all the others.
+    fn read(data: &str) -> Option<Self> {
+        if let Ok(cfg) = serde_json::from_str(data) {
+            return Some(cfg);
+        }
+        let serde_json::Value::Object(theirs) = serde_json::from_str(data).ok()? else { return None };
+        let serde_json::Value::Object(mut all) = serde_json::to_value(Self::default()).ok()? else { return None };
+        all.extend(theirs);
+        serde_json::from_value(all.into()).ok()
     }
 
     pub fn save(&self) {
@@ -1127,6 +1154,33 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whatever setting an older file lacks, the rest of it counts
+    #[test]
+    fn an_older_file_keeps_its_settings() {
+        let c = AppConfig { comm_port: "COM17".into(), share_password: "73".into(), ..AppConfig::default() };
+        let serde_json::Value::Object(all) = serde_json::to_value(&c).unwrap() else { panic!() };
+        for key in all.keys() {
+            let mut older = all.clone();
+            older.remove(key);
+            let got = AppConfig::read(&serde_json::Value::from(older).to_string()).unwrap_or_else(|| panic!("without {}", key));
+            assert!(got.comm_port == "COM17" || key == "comm_port", "without {}", key);
+            assert!(got.share_password == "73" || key == "share_password", "without {}", key);
+        }
+        // This is what loads it directly, with no help
+        for key in ["kpa_port", "kpa_rate"] {
+            let mut older = all.clone();
+            older.remove(key);
+            assert!(serde_json::from_value::<AppConfig>(older.into()).is_ok(), "{}", key);
+        }
+        assert!(AppConfig::read("nonsense").is_none());
+        // A rig saved before the KPA500 was known has none, whatever the rig before it had
+        let mut c = AppConfig { kpa_port: "COM9".into(), ..AppConfig::default() };
+        let mut settings = c.rig_settings();
+        settings.remove("kpa_port");
+        c.rigs = vec![Rig { name: "old".into(), settings }];
+        assert!(c.use_rig(0) && c.kpa_port.is_empty());
+    }
 
     /// Trying the FT-710 must leave the K3's port and panadapter as they were
     #[test]
