@@ -484,6 +484,12 @@ VARA and the like running on the laptop.**
   after 60 seconds of TUNE and after 5 minutes of anything else. The base itself must be running for this: as a last resort, also set the radio's own
   time-out timer (TOT) if it has one. An FT-891 cannot be stopped in the middle of a CW memory
   (see above), so up to 49 characters may still go out.
+- **N3FJP** stays at the base, and answers on the laptop's localhost as if it ran there (**N3FJP: The
+  one at the shack PC** in Setup; turn it off to use one on the laptop). Radio Head's N3FJP link
+  there keeps host `127.0.0.1`, port 1100. WSJT-X on the laptop keeps its usual reporting setting,
+  UDP server `127.0.0.1`, port 2237: N3FJP at the base needs **Listen for WSJT-X** (Settings >
+  Application Program Interface). If N3FJP, JTAlert or GridTracker on the laptop has one of these
+  ports, Setup says so. F-keys pressed in N3FJP's own window send CW from the base only.
 - **Voice:** at the base, under **Remote** in Setup, pick **Sound to the radio** (the output WSJT-X
   uses there; on an FT-710 *USB Audio CODEC*). In LSB, USB, AM and FM the laptop then has a **PTT**
   button: click to talk, click again to stop. With **SPACE talks** ticked, hold the space bar

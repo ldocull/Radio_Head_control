@@ -974,6 +974,7 @@ impl ElecraftP3App {
         self.radio_out.set(out);
         if self.config.remote_on {
             self.remote_key();
+            self.link.set_logger(self.config.remote_logger.then_some(self.config.n3fjp_port));
             self.link.set_sound_out(remote::SoundOut {
                 mic: self.config.remote_mic.clone(),
                 mic_gain: self.config.remote_mic_gain,
@@ -1034,6 +1035,7 @@ impl ElecraftP3App {
                 self.radio_out.problem()
             },
             watchdog_ms: self.config.share_watchdog_ms,
+            logger: (self.config.n3fjp_host.trim().to_string(), self.config.n3fjp_port),
             keyed: None,
             trips: 0,
             trip_why: String::new(), // (these too)
@@ -1148,9 +1150,15 @@ impl ElecraftP3App {
         self.rigctl.stop();
     }
 
+    /// At the remote, N3FJP is the base's. F-keys pressed in it are for the base then: both
+    /// would send the message.
+    fn logger_is_base(&self) -> bool {
+        self.config.remote_on && self.config.remote_logger
+    }
+
     /// (Re)connect the N3FJP API link with the current settings.
     fn start_n3fjp(&mut self) {
-        self.n3fjp.set_fkeys(self.config.cw_n3fjp_fkeys);
+        self.n3fjp.set_fkeys(self.config.cw_n3fjp_fkeys && !self.logger_is_base());
         let host = self.config.n3fjp_host.clone();
         self.n3fjp.start(
             &host,
@@ -1878,6 +1886,24 @@ impl ElecraftP3App {
             });
             ui.end_row();
         }
+        ui.label("N3FJP:");
+        ui.vertical(|ui| {
+            if ui
+                .checkbox(&mut self.config.remote_logger, "The one at the shack PC")
+                .on_hover_text(
+                    "It then answers at 127.0.0.1 on this PC, for this program's N3FJP link and for \
+                     WSJT-X (UDP 2237), as if it ran here. Turn it off to use an N3FJP on this PC.",
+                )
+                .changed()
+            {
+                self.config.save();
+            }
+            let p = self.link.logger_problem();
+            if !p.is_empty() && self.config.remote_logger {
+                ui.label(egui::RichText::new(p).small().color(egui::Color32::from_rgb(230, 170, 40)));
+            }
+        });
+        ui.end_row();
         ui.label("Sidetone:");
         if ui
             .checkbox(&mut self.config.remote_sidetone, "Made here, for CW and TUNE")
@@ -1933,7 +1959,8 @@ impl ElecraftP3App {
                 self.config.save();
             }
         });
-        if let Some(p) = self.sound_problem() {
+        // (one thing at a time: the row is full)
+        if let Some(p) = self.sound_problem().filter(|_| self.link.note().is_none()) {
             ui.label(egui::RichText::new(format!("⚠ {}", p)).small().color(egui::Color32::from_rgb(230, 170, 40)));
         }
     }
@@ -5099,7 +5126,9 @@ impl ElecraftP3App {
         }
 
         // F-keys pressed in N3FJP
-        for key in self.n3fjp.take_keys() {
+        let keys = self.n3fjp.take_keys();
+        let shared = self.logger_is_base();
+        for key in keys.into_iter().filter(|_| !shared) {
             match key.trim_start_matches('F').parse::<usize>() {
                 Ok(12) => self.cw_type_open = !self.cw_type_open,
                 Ok(n) if (1..=10).contains(&n) => self.fire_cw_macro(n),
@@ -5398,7 +5427,7 @@ impl ElecraftP3App {
                     .changed()
                 {
                     changed = true;
-                    self.n3fjp.set_fkeys(self.config.cw_n3fjp_fkeys);
+                    self.n3fjp.set_fkeys(self.config.cw_n3fjp_fkeys && !self.logger_is_base());
                 }
                 ui.horizontal(|ui| {
                     ui.label("Serial number {NR}:");

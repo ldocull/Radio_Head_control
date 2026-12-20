@@ -80,6 +80,9 @@ pub struct AppConfig {
     // How loud the speaker here plays what a program (WSJT-X) is sending, 0 = not at all
     #[serde(default = "default_monitor")]
     pub remote_monitor: f32,
+    // The base's N3FJP stands on this PC's localhost, for this program and WSJT-X
+    #[serde(default = "default_true")]
+    pub remote_logger: bool,
     #[serde(default)]
     pub remote_was: Option<RemoteWas>,
     // This PC's radio is shared with one remote on the home network
@@ -502,6 +505,7 @@ impl Default for AppConfig {
             remote_programs: String::new(),
             remote_space_ptt: false,
             remote_monitor: default_monitor(),
+            remote_logger: true,
             remote_was: None,
             share_enabled: false,
             share_port: default_remote_port(),

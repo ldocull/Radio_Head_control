@@ -23,8 +23,12 @@
 //! numbers. What follows is not encrypted, and the base answers private (home network)
 //! addresses only.
 //!
+//! The logger at the base is at hand at the remote as if it ran there: the remote listens on
+//! N3FJP's port, and on the one WSJT-X reports to, on its own localhost only, and what comes
+//! goes through this same connection to the N3FJP the base uses, and back (`Pipes`).
+//!
 //! On the wire: length (u32, big endian) of what follows, a kind byte, then JSON (`MSG`) or a
-//! packed spectrum (`SPECTRUM`).
+//! packed spectrum (`SPECTRUM`), or the logger's bytes (`PIPE`, `WSJTX`).
 
 use crate::audio::{self, Player};
 use crate::comms::{CatTarget, RigState, SerialCmd};
@@ -43,11 +47,22 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 /// Both ends must agree on this: raise it when the messages change.
-const PROTO: u32 = 5;
+const PROTO: u32 = 6;
 pub const DEFAULT_PORT: u16 = 4540;
 
 const MSG: u8 = 0;
 const SPECTRUM: u8 = 1;
+/// A connection to N3FJP: its number (u32), what happens (`OPEN`, `DATA`, `SHUT`), the bytes
+const PIPE: u8 = 2;
+const OPEN: u8 = 0;
+const DATA: u8 = 1;
+const SHUT: u8 = 2;
+/// One UDP packet of WSJT-X's, or an answer to it
+const WSJTX: u8 = 3;
+/// Where WSJT-X reports to, and N3FJP listens, unless told otherwise
+const WSJTX_PORT: u16 = 2237;
+/// Programs at the remote connected to the logger at once, at most
+const MAX_PIPES: usize = 8;
 /// Nothing on the wire is longer (a spectrum is about 4 kB)
 const MAX_LEN: usize = 256 * 1024;
 /// "Still here" goes out this often, and the other end is gone after this long without any.
@@ -122,6 +137,9 @@ pub struct BaseInfo {
     /// How often the base has had to unkey it, and why last
     pub trips: u32,
     pub trip_why: String,
+    /// Where the base's N3FJP is
+    #[serde(skip)]
+    pub logger: (String, u16),
     /// The base unkeys after hearing nothing for this long, ms
     #[serde(skip)]
     pub watchdog_ms: u32,
@@ -566,6 +584,214 @@ impl Conn {
 }
 
 // ---------------------------------------------------------------------
+// The logger
+// ---------------------------------------------------------------------
+
+/// The local ends of the connections to N3FJP: the programs at the remote, or N3FJP at the base
+#[derive(Default)]
+struct Pipes {
+    socks: BTreeMap<u32, (TcpStream, Vec<u8>)>,
+    /// Closed at the other PC: here too, once everything is written
+    ending: Vec<u32>,
+}
+
+impl Pipes {
+    fn end(&mut self, id: u32) {
+        if self.socks.contains_key(&id) {
+            self.ending.push(id);
+        }
+    }
+
+    fn add(&mut self, id: u32, sock: TcpStream) -> bool {
+        let ok = sock.set_nonblocking(true).is_ok();
+        let _ = sock.set_nodelay(true);
+        if ok {
+            self.socks.insert(id, (sock, Vec::new()));
+        }
+        ok
+    }
+
+    /// Bytes from the other PC, written as the program takes them
+    fn give(&mut self, id: u32, data: &[u8]) {
+        if let Some((_, out)) = self.socks.get_mut(&id) {
+            out.extend(data);
+        }
+    }
+
+    /// What the programs sent, as bodies for `PIPE`
+    fn poll(&mut self) -> Vec<Vec<u8>> {
+        let mut to_send = Vec::new();
+        let mut buf = [0u8; 16 * 1024];
+        let ending = &mut self.ending;
+        self.socks.retain(|&id, (sock, out)| {
+            let mut open = out.len() < 16 * 1024 * 1024; // (else it has stopped reading)
+            while open && !out.is_empty() {
+                match sock.write(out) {
+                    Ok(0) => open = false,
+                    Ok(n) => drop(out.drain(..n)),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(_) => open = false,
+                }
+            }
+            if ending.contains(&id) {
+                if open && !out.is_empty() {
+                    return true;
+                }
+                ending.retain(|e| *e != id);
+                return false;
+            }
+            match sock.read(&mut buf) {
+                Ok(0) => open = false,
+                Ok(n) => to_send.push(pipe(id, DATA, &buf[..n])),
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                Err(_) => open = false,
+            }
+            if !open {
+                to_send.push(pipe(id, SHUT, &[]));
+            }
+            open
+        });
+        to_send
+    }
+}
+
+fn pipe(id: u32, what: u8, data: &[u8]) -> Vec<u8> {
+    [&id.to_be_bytes()[..], &[what], data].concat()
+}
+
+fn read_pipe(v: &[u8]) -> Option<(u32, u8, &[u8])> {
+    Some((u32::from_be_bytes(v.get(..4)?.try_into().ok()?), *v.get(4)?, &v[5..]))
+}
+
+/// The base's end: connections to the N3FJP it uses, and WSJT-X's packets for it
+struct LoggerBase {
+    pipes: Pipes,
+    /// Connections being made, each in its own thread (it can take Windows two seconds to say
+    /// that nobody is there), with what the program has already sent
+    coming: Vec<(u32, Receiver<Option<TcpStream>>, Vec<u8>)>,
+    udp: Option<UdpSocket>,
+}
+
+impl LoggerBase {
+    fn new() -> Self {
+        let udp = UdpSocket::bind("0.0.0.0:0").ok().filter(|u| u.set_nonblocking(true).is_ok());
+        LoggerBase { pipes: Pipes::default(), coming: Vec::new(), udp }
+    }
+
+    fn pipe(&mut self, body: &[u8], host: &str, port: u16) {
+        match read_pipe(body) {
+            Some((id, OPEN, _)) if self.pipes.socks.len() + self.coming.len() < MAX_PIPES => {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let host = host.to_string();
+                thread::spawn(move || {
+                    let addr = (host.as_str(), port).to_socket_addrs().ok().and_then(|mut a| a.find(|a| a.is_ipv4()));
+                    let _ = tx.send(addr.and_then(|a| TcpStream::connect_timeout(&a, Duration::from_secs(3)).ok()));
+                });
+                self.coming.push((id, rx, Vec::new()));
+            }
+            Some((id, DATA, data)) => match self.coming.iter_mut().find(|c| c.0 == id) {
+                Some(c) => c.2.extend(data),
+                None => self.pipes.give(id, data),
+            },
+            Some((id, SHUT, _)) => {
+                self.pipes.end(id);
+                self.coming.retain(|c| c.0 != id);
+            }
+            _ => {}
+        }
+    }
+
+    fn wsjtx(&self, body: &[u8], host: &str) {
+        if let Some(u) = &self.udp {
+            let _ = u.send_to(body, (host, WSJTX_PORT));
+        }
+    }
+
+    /// What to send the remote: (kind, body)
+    fn poll(&mut self) -> Vec<(u8, Vec<u8>)> {
+        let mut out: Vec<(u8, Vec<u8>)> = Vec::new();
+        let pipes = &mut self.pipes;
+        self.coming.retain(|(id, rx, early)| {
+            let ok = match rx.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => return true,
+                Ok(Some(sock)) => {
+                    let ok = pipes.add(*id, sock);
+                    pipes.give(*id, early);
+                    ok
+                }
+                _ => false,
+            };
+            if !ok {
+                out.push((PIPE, pipe(*id, SHUT, &[])));
+            }
+            false
+        });
+        out.extend(self.pipes.poll().into_iter().map(|b| (PIPE, b)));
+        let mut buf = [0u8; 16 * 1024];
+        while let Some(Ok((n, _))) = self.udp.as_ref().map(|u| u.recv_from(&mut buf)) {
+            out.push((WSJTX, buf[..n].to_vec()));
+        }
+        out
+    }
+}
+
+/// The remote's end: stands in for N3FJP on this PC's localhost
+struct LoggerRemote {
+    port: u16,
+    listener: Option<TcpListener>,
+    pipes: Pipes,
+    next: u32,
+    udp: Option<UdpSocket>,
+    /// WSJT-X, to answer it
+    wsjtx: Option<SocketAddr>,
+    problem: String,
+}
+
+impl LoggerRemote {
+    fn new(port: u16, wsjtx_port: u16) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", port)).ok().filter(|l| l.set_nonblocking(true).is_ok());
+        let udp = UdpSocket::bind(("127.0.0.1", wsjtx_port)).ok().filter(|u| u.set_nonblocking(true).is_ok());
+        let problem = match (&listener, &udp) {
+            (None, _) => format!("port {} is in use on this PC (is N3FJP running here too?)", port),
+            (_, None) => format!("UDP port {} is in use on this PC (JTAlert, GridTracker?)", wsjtx_port),
+            _ => String::new(),
+        };
+        LoggerRemote { port, listener, pipes: Pipes::default(), next: 0, udp, wsjtx: None, problem }
+    }
+
+    fn pipe(&mut self, body: &[u8]) {
+        match read_pipe(body) {
+            Some((id, DATA, data)) => self.pipes.give(id, data),
+            Some((id, SHUT, _)) => self.pipes.end(id),
+            _ => {}
+        }
+    }
+
+    fn answer(&self, body: &[u8]) {
+        if let (Some(u), Some(to)) = (&self.udp, self.wsjtx) {
+            let _ = u.send_to(body, to);
+        }
+    }
+
+    fn poll(&mut self) -> Vec<(u8, Vec<u8>)> {
+        let mut out = Vec::new();
+        while let Some(Ok((sock, _))) = self.listener.as_ref().map(|l| l.accept()) {
+            self.next += 1;
+            if self.pipes.socks.len() < MAX_PIPES && self.pipes.add(self.next, sock) {
+                out.push((PIPE, pipe(self.next, OPEN, &[])));
+            }
+        }
+        out.extend(self.pipes.poll().into_iter().map(|b| (PIPE, b)));
+        let mut buf = [0u8; 16 * 1024];
+        while let Some(Ok((n, from))) = self.udp.as_ref().map(|u| u.recv_from(&mut buf)) {
+            self.wsjtx = Some(from);
+            out.push((WSJTX, buf[..n].to_vec()));
+        }
+        out
+    }
+}
+
+// ---------------------------------------------------------------------
 // Spectra
 // ---------------------------------------------------------------------
 
@@ -987,6 +1213,7 @@ fn session(mut conn: Conn, listener: &TcpListener, p: &BaseParts) -> Result<(), 
     let mut rate = 0;
     let peer = conn.sock.peer_addr().map_err(|e| e.to_string())?.ip();
     let mut sound: Option<SoundJob> = None;
+    let mut logger = LoggerBase::new();
     let guard = Arc::new(Mutex::new(Guard::new(p.tx.clone(), Arc::clone(&p.radio_out))));
     let listener_at: Listener = Arc::default();
     let udp = p.udp.try_clone().map_err(|e| e.to_string())?;
@@ -1000,6 +1227,12 @@ fn session(mut conn: Conn, listener: &TcpListener, p: &BaseParts) -> Result<(), 
     while p.running.load(Ordering::SeqCst) {
         for (kind, body) in conn.receive()? {
             if kind != MSG {
+                let (host, port) = p.shared.lock().unwrap().info.logger.clone();
+                match kind {
+                    PIPE => logger.pipe(&body, &host, port),
+                    WSJTX => logger.wsjtx(&body, &host),
+                    _ => {}
+                }
                 continue;
             }
             let msg: ToBase = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
@@ -1029,6 +1262,10 @@ fn session(mut conn: Conn, listener: &TcpListener, p: &BaseParts) -> Result<(), 
                 ToBase::Got(n) => got = n,
                 ToBase::Alive | ToBase::Login { .. } => {}
             }
+        }
+
+        for (kind, body) in logger.poll() {
+            conn.send_raw(kind, &body)?;
         }
 
         let (info, wants, held) = {
@@ -1140,6 +1377,8 @@ struct LinkShared {
     /// How often something was keyed here
     presses: u32,
     out: SoundOut,
+    logger: LoggerPort,
+    logger_problem: String,
     /// What is wrong with the microphone or the sound from programs here ("" = nothing)
     out_problem: String,
     /// When sound last arrived
@@ -1157,6 +1396,9 @@ pub struct SoundOut {
     /// The input that carries the sound of WSJT-X and the like ("" = none)
     pub programs: String,
 }
+
+/// The logger: the base's N3FJP stands at this port here (None: it does not)
+type LoggerPort = Option<u16>;
 
 /// The remote's side, shared by the window and the CAT worker (which runs it in place of a
 /// COM port: see `comms::cat_worker`).
@@ -1270,6 +1512,15 @@ impl Link {
 
     pub fn set_sound_out(&self, out: SoundOut) {
         self.shared.lock().unwrap().out = out;
+    }
+
+    pub fn set_logger(&self, port: LoggerPort) {
+        self.shared.lock().unwrap().logger = port;
+    }
+
+    /// Why the base's N3FJP cannot stand in for one here ("" = it does, or is not wanted)
+    pub fn logger_problem(&self) -> String {
+        self.shared.lock().unwrap().logger_problem.clone()
     }
 
     pub fn out_problem(&self) -> String {
@@ -1436,6 +1687,7 @@ impl Link {
         // PTT from the Hamlib server here, and since when
         let mut ptt: (bool, Option<Instant>) = (false, None);
         let mut trips = 0;
+        let mut logger: Option<LoggerRemote> = None;
         let mut keyed: Option<Key> = None;
         let mut key_at = Instant::now();
         let mut radio = None;
@@ -1446,6 +1698,14 @@ impl Link {
             let mut fresh = false;
             for (kind, body) in conn.receive()? {
                 fresh = true;
+                if kind == PIPE || kind == WSJTX {
+                    match &mut logger {
+                        Some(l) if kind == PIPE => l.pipe(&body),
+                        Some(l) => l.answer(&body),
+                        None => {}
+                    }
+                    continue;
+                }
                 if kind == SPECTRUM {
                     spectra += 1;
                     if let Some(s) = unpack(&body) {
@@ -1488,6 +1748,16 @@ impl Link {
                 self.ctx.request_repaint();
             }
 
+            let port = self.shared.lock().unwrap().logger;
+            if port != logger.as_ref().map(|l| l.port) {
+                drop(logger.take()); // (frees the port first)
+                logger = port.map(|p| LoggerRemote::new(p, WSJTX_PORT));
+                self.shared.lock().unwrap().logger_problem =
+                    logger.as_ref().map_or(String::new(), |l| l.problem.clone());
+            }
+            for (kind, body) in logger.iter_mut().flat_map(|l| l.poll()) {
+                conn.send_raw(kind, &body)?;
+            }
             // (commands first, then the key: CW text must not go ahead of the word that CW is keyed)
             queue.extend(rx.try_iter());
             // Keyed only while the window keeps saying so: if it hangs, nobody could stop it
@@ -1792,6 +2062,40 @@ mod tests {
         s.base.hold(false);
         wait("back again", || s.link.is_connected());
         assert!(s.link.note().is_some());
+        // The base's N3FJP, on the remote's localhost
+        let n3fjp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let info = BaseInfo {
+            radio: Radio::FT710,
+            pan: Pan::Scope,
+            may_tx: true,
+            watchdog_ms: 500,
+            logger: ("127.0.0.1".into(), n3fjp.local_addr().unwrap().port()),
+            ..Default::default()
+        };
+        s.base.set_info(info);
+        s.link.set_logger(Some(45_411));
+        wait("logger port", || TcpStream::connect("127.0.0.1:45411").is_ok());
+        let (probe, _) = n3fjp.accept().unwrap();
+        drop(probe);
+        let mut program = TcpStream::connect("127.0.0.1:45411").unwrap();
+        program.write_all(b"<CMD><PROGRAM></CMD>\r\n").unwrap();
+        let (mut at_base, _) = n3fjp.accept().unwrap();
+        at_base.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut b = [0u8; 64];
+        let n = at_base.read(&mut b).unwrap();
+        assert_eq!(&b[..n], b"<CMD><PROGRAM></CMD>\r\n");
+        // A long answer, whole and in order; then N3FJP closes
+        let answer: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        {
+            let answer = answer.clone();
+            thread::spawn(move || at_base.write_all(&answer));
+        }
+        program.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut got = Vec::new();
+        program.read_to_end(&mut got).unwrap();
+        assert!(got == answer, "{} of {} bytes", got.len(), answer.len());
+        s.link.set_logger(None);
+        wait("port given back", || TcpStream::connect("127.0.0.1:45411").is_err());
         // What is on the remote's screen
         s.link.set_wants(Wants { meters: true, ..Default::default() });
         wait("wants", || s.base.wants().meters);
@@ -1863,6 +2167,36 @@ mod tests {
         for g in got {
             assert!(g.iter().filter(|v| (**v - 0.5).abs() < 0.01).count() > 44_100 / 4, "sound missing");
         }
+    }
+
+    #[test]
+    fn wsjtx_reports_go_through_and_back() {
+        // N3FJP's side: on WSJT-X's port, another address of this PC
+        let n3fjp = UdpSocket::bind(("127.0.0.2", WSJTX_PORT)).unwrap();
+        n3fjp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (mut base, mut remote) = (LoggerBase::new(), LoggerRemote::new(45_421, 45_422));
+        assert!(remote.problem.is_empty(), "{}", remote.problem);
+        let wsjtx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        wsjtx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        wsjtx.send_to(b"logged W1AW", "127.0.0.1:45422").unwrap();
+        thread::sleep(Duration::from_millis(50));
+        for (kind, body) in remote.poll() {
+            assert_eq!(kind, WSJTX);
+            base.wsjtx(&body, "127.0.0.2");
+        }
+        let mut b = [0u8; 64];
+        let (n, from) = n3fjp.recv_from(&mut b).unwrap();
+        assert_eq!(&b[..n], b"logged W1AW");
+        // The colours N3FJP sends back
+        n3fjp.send_to(b"colour W1AW", from).unwrap();
+        thread::sleep(Duration::from_millis(50));
+        for (_, body) in base.poll() {
+            remote.answer(&body);
+        }
+        let n = wsjtx.recv(&mut b).unwrap();
+        assert_eq!(&b[..n], b"colour W1AW");
+        // Nobody else can have the port meanwhile
+        assert!(!LoggerRemote::new(45_421, 45_423).problem.is_empty());
     }
 
     #[test]
