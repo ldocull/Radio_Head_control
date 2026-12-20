@@ -917,6 +917,22 @@ impl ElecraftP3App {
                     }
                 }
             });
+            // 5. Programs that talk to N3FJP themselves
+            ui.horizontal(|ui| {
+                ui.label(small("VarAC, JS8Call to N3FJP:".into()).strong());
+                match self.link.logger_talk() {
+                    None => {
+                        ui.label(small("nothing sent yet (N3FJP, TCP, 127.0.0.1, port 1100)".into()).weak());
+                    }
+                    Some(t) => {
+                        let start: String = t.sent.chars().filter(|c| !c.is_control()).take(50).collect();
+                        let answered = if t.answer.is_empty() { "no answer" } else { "N3FJP answered" };
+                        ui.label(small(format!("sent {}\u{2026}, {}", start, answered)).color(green)).on_hover_text(
+                            format!("Sent:\n{}\n\nN3FJP's answer:\n{}", t.sent.trim(), if t.answer.is_empty() { "(none)" } else { t.answer.trim() }),
+                        );
+                    }
+                }
+            });
         }
         ui.add_space(2.0);
     }

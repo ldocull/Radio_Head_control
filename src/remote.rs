@@ -594,14 +594,21 @@ impl Conn {
 #[derive(Default)]
 struct Pipes {
     socks: BTreeMap<u32, (TcpStream, Vec<u8>)>,
-    /// Closed at the other PC: here too, once everything is written
-    ending: Vec<u32>,
+    /// Closed at the other PC: here too, once everything is written. With when this end was
+    /// told so: the program then closes, and what it still says is read, as Windows may throw
+    /// away what was just written when a connection is dropped with something unread.
+    ending: Vec<(u32, Option<Instant>)>,
 }
 
 impl Pipes {
+    /// The port of the program at the other end of connection `id`
+    fn peer(&self, id: u32) -> Option<u16> {
+        self.socks.get(&id)?.0.peer_addr().ok().map(|a| a.port())
+    }
+
     fn end(&mut self, id: u32) {
         if self.socks.contains_key(&id) {
-            self.ending.push(id);
+            self.ending.push((id, None));
         }
     }
 
@@ -628,6 +635,23 @@ impl Pipes {
         let ending = &mut self.ending;
         self.socks.retain(|&id, (sock, out)| {
             let mut open = out.len() < 16 * 1024 * 1024; // (else it has stopped reading)
+            let end = ending.iter().position(|e| e.0 == id);
+            // Read first: a program may have sent its contact and gone
+            let mut gone = false;
+            for _ in 0..64 {
+                match sock.read(&mut buf) {
+                    Ok(0) => gone = true,
+                    Ok(n) => {
+                        // (also when nobody waits for it any more: it is shown)
+                        to_send.push(pipe(id, DATA, &buf[..n]));
+                        continue;
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                    Err(_) => gone = true,
+                }
+                break;
+            }
             while open && !out.is_empty() {
                 match sock.write(out) {
                     Ok(0) => open = false,
@@ -636,18 +660,19 @@ impl Pipes {
                     Err(_) => open = false,
                 }
             }
-            if ending.contains(&id) {
-                if open && !out.is_empty() {
-                    return true;
+            open &= !gone;
+            if let Some(i) = end {
+                if open && out.is_empty() {
+                    let told = *ending[i].1.get_or_insert_with(|| {
+                        let _ = sock.shutdown(std::net::Shutdown::Write);
+                        Instant::now()
+                    });
+                    open = told.elapsed() < Duration::from_secs(2);
                 }
-                ending.retain(|e| *e != id);
-                return false;
-            }
-            match sock.read(&mut buf) {
-                Ok(0) => open = false,
-                Ok(n) => to_send.push(pipe(id, DATA, &buf[..n])),
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
-                Err(_) => open = false,
+                if !open {
+                    ending.remove(i);
+                }
+                return open;
             }
             if !open {
                 to_send.push(pipe(id, SHUT, &[]));
@@ -666,12 +691,30 @@ fn read_pipe(v: &[u8]) -> Option<(u32, u8, &[u8])> {
     Some((u32::from_be_bytes(v.get(..4)?.try_into().ok()?), *v.get(4)?, &v[5..]))
 }
 
+/// The last talk another program on this PC (VarAC, JS8Call) had with N3FJP, to show
+#[derive(Clone, Default)]
+pub struct Talk {
+    id: u32,
+    /// The start of what it sent, and of N3FJP's answer
+    pub sent: String,
+    pub answer: String,
+}
+
+/// Enough to see what it was about
+const TALK: usize = 600;
+
+fn add_text(to: &mut String, data: &[u8]) {
+    let room = TALK.saturating_sub(to.len()).min(data.len());
+    to.push_str(&String::from_utf8_lossy(&data[..room]));
+}
+
 /// The base's end: connections to the N3FJP it uses, and WSJT-X's packets for it
 struct LoggerBase {
     pipes: Pipes,
     /// Connections being made, each in its own thread (it can take Windows two seconds to say
-    /// that nobody is there), with what the program has already sent
-    coming: Vec<(u32, Receiver<Option<TcpStream>>, Vec<u8>)>,
+    /// that nobody is there), with what the program has already sent, and whether it has
+    /// hung up since
+    coming: Vec<(u32, Receiver<Option<TcpStream>>, Vec<u8>, bool)>,
     /// One for each of WSJT-X's ports, with when Windows last said that nobody listens there,
     /// and when something was last sent or heard
     udp: [(Option<UdpSocket>, Option<Instant>); 2],
@@ -709,16 +752,17 @@ impl LoggerBase {
                     let addr = (host.as_str(), port).to_socket_addrs().ok().and_then(|mut a| a.find(|a| a.is_ipv4()));
                     let _ = tx.send(addr.and_then(|a| TcpStream::connect_timeout(&a, Duration::from_secs(3)).ok()));
                 });
-                self.coming.push((id, rx, Vec::new()));
+                self.coming.push((id, rx, Vec::new(), false));
             }
             Some((id, DATA, data)) => match self.coming.iter_mut().find(|c| c.0 == id) {
                 Some(c) => c.2.extend(data),
                 None => self.pipes.give(id, data),
             },
-            Some((id, SHUT, _)) => {
-                self.pipes.end(id);
-                self.coming.retain(|c| c.0 != id);
-            }
+            Some((id, SHUT, _)) => match self.coming.iter_mut().find(|c| c.0 == id) {
+                // What it sent must still get there
+                Some(c) => c.3 = true,
+                None => self.pipes.end(id),
+            },
             _ => {}
         }
     }
@@ -748,12 +792,15 @@ impl LoggerBase {
     fn poll(&mut self) -> Vec<(u8, Vec<u8>)> {
         let mut out: Vec<(u8, Vec<u8>)> = Vec::new();
         let pipes = &mut self.pipes;
-        self.coming.retain(|(id, rx, early)| {
+        self.coming.retain(|(id, rx, early, hung_up)| {
             let ok = match rx.try_recv() {
                 Err(std::sync::mpsc::TryRecvError::Empty) => return true,
                 Ok(Some(sock)) => {
                     let ok = pipes.add(*id, sock);
                     pipes.give(*id, early);
+                    if *hung_up {
+                        pipes.end(*id);
+                    }
                     ok
                 }
                 _ => false,
@@ -787,6 +834,7 @@ struct LoggerRemote {
     counts: (u32, u32),
     /// What it said that matters here, not yet taken by the window
     said: Vec<Report>,
+    talk: Option<Talk>,
     problem: String,
 }
 
@@ -800,12 +848,17 @@ impl LoggerRemote {
             (_, None) => format!("UDP port {} is in use on this PC (JTAlert, GridTracker?)", wsjtx_ports[0]),
             _ => String::new(),
         };
-        LoggerRemote { port, listener, pipes: Pipes::default(), next: 0, udp, counts: (0, 0), said: Vec::new(), problem }
+        LoggerRemote { port, listener, pipes: Pipes::default(), next: 0, udp, counts: (0, 0), said: Vec::new(), talk: None, problem }
     }
 
     fn pipe(&mut self, body: &[u8]) {
         match read_pipe(body) {
-            Some((id, DATA, data)) => self.pipes.give(id, data),
+            Some((id, DATA, data)) => {
+                if let Some(t) = self.talk.as_mut().filter(|t| t.id == id) {
+                    add_text(&mut t.answer, data);
+                }
+                self.pipes.give(id, data)
+            }
             Some((id, SHUT, _)) => self.pipes.end(id),
             _ => {}
         }
@@ -827,7 +880,19 @@ impl LoggerRemote {
                 out.push((PIPE, pipe(self.next, OPEN, &[])));
             }
         }
-        out.extend(self.pipes.poll().into_iter().map(|b| (PIPE, b)));
+        for body in self.pipes.poll() {
+            let Some((id, what, data)) = read_pipe(&body) else { continue };
+            let ours = self.pipes.peer(id) == Some(crate::n3fjp::OWN_PORT.load(Ordering::SeqCst));
+            if what == DATA && !ours {
+                if self.talk.as_ref().is_none_or(|t| t.id != id) {
+                    self.talk = Some(Talk { id, ..Default::default() });
+                }
+                if let Some(t) = &mut self.talk {
+                    add_text(&mut t.sent, data);
+                }
+            }
+            out.push((PIPE, body));
+        }
         let mut buf = [0u8; 16 * 1024];
         for (which, (u, at)) in self.udp.iter_mut().enumerate() {
             let Some(u) = u else { continue };
@@ -1438,6 +1503,7 @@ struct LinkShared {
     logger: LoggerPort,
     logger_problem: String,
     logger_counts: (u32, u32),
+    talk: Option<Talk>,
     wsjtx_said: Vec<Report>,
     /// What is wrong with the microphone or the sound from programs here ("" = nothing)
     out_problem: String,
@@ -1584,6 +1650,11 @@ impl Link {
     }
 
     /// WSJT-X's reports passed on to the base, and answers to them
+    /// What another program here last said to N3FJP
+    pub fn logger_talk(&self) -> Option<Talk> {
+        self.shared.lock().unwrap().talk.clone()
+    }
+
     pub fn logger_counts(&self) -> (u32, u32) {
         self.shared.lock().unwrap().logger_counts
     }
@@ -1831,6 +1902,7 @@ impl Link {
             {
                 let mut sh = self.shared.lock().unwrap();
                 sh.logger_counts = logger.as_ref().map_or((0, 0), |l| l.counts);
+                sh.talk = logger.as_ref().and_then(|l| l.talk.clone());
                 if let Some(l) = logger.as_mut().filter(|l| !l.said.is_empty()) {
                     sh.wsjtx_said.append(&mut l.said);
                     self.ctx.request_repaint();
@@ -2245,6 +2317,59 @@ mod tests {
         for g in got {
             assert!(g.iter().filter(|v| (**v - 0.5).abs() < 0.01).count() > 44_100 / 4, "sound missing");
         }
+    }
+
+    /// VarAC and others connect, send the contact and hang up at once
+    #[test]
+    fn a_contact_sent_in_one_breath_arrives() {
+        use std::io::{Read, Write};
+        let n3fjp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = n3fjp.local_addr().unwrap().port();
+        let log = thread::spawn(move || {
+            (0..3)
+                .map(|_| {
+                    let mut s = n3fjp.accept().unwrap().0;
+                    s.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+                    // (it says something first, that nobody reads)
+                    let _ = s.write_all(b"<CMD><HELLO></CMD>");
+                    let mut v = Vec::new();
+                    let _ = s.read_to_end(&mut v);
+                    String::from_utf8(v).unwrap()
+                })
+                .collect::<Vec<_>>()
+        });
+        let (mut base, mut remote) = (LoggerBase::new(), LoggerRemote::new(45_431, [45_432, 45_434]));
+        let contact = |n: usize| format!("<CMD><ADDADIFRECORD><VALUE>{}<EOR></VALUE></CMD>", "x".repeat(n * 40_000 + 10));
+        for n in 0..3 {
+            let mut s = TcpStream::connect("127.0.0.1:45431").unwrap();
+            let text = contact(n);
+            let w = thread::spawn(move || s.write_all(text.as_bytes()).unwrap());
+            // As when Wi-Fi holds it up and then brings all of it in one go
+            let mut held = Vec::new();
+            for i in 0..40 {
+                held.extend(remote.poll());
+                if i == 20 || i > 30 {
+                    for (_, body) in held.drain(..) {
+                        base.pipe(&body, "127.0.0.1", port);
+                    }
+                }
+                for (_, body) in base.poll() {
+                    remote.pipe(&body);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            w.join().unwrap();
+            let talk = remote.talk.clone().unwrap();
+            assert!(talk.sent.starts_with("<CMD><ADDADIF") && talk.sent.len() <= TALK);
+            assert_eq!(talk.answer, "<CMD><HELLO></CMD>");
+        }
+        for _ in 0..500 {
+            base.poll();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(base.pipes.socks.is_empty() && base.coming.is_empty());
+        assert!(log.is_finished(), "a contact never came");
+        assert_eq!(log.join().unwrap(), [contact(0), contact(1), contact(2)]);
     }
 
     #[test]

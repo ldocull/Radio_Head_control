@@ -475,6 +475,9 @@ fn sleep_while_running(sh: &Shared, d: Duration) {
     }
 }
 
+/// The port at this end of our own connection, to tell it from other programs' at the remote
+pub static OWN_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
 fn connect(target: &str) -> io::Result<TcpStream> {
     let mut last = io::Error::new(io::ErrorKind::NotFound, "host not found");
     for addr in target.to_socket_addrs()? {
@@ -493,6 +496,7 @@ fn worker(target: String, sh: Shared) {
         match connect(&target) {
             Ok(stream) => {
                 last_err.clear();
+                OWN_PORT.store(stream.local_addr().map_or(0, |a| a.port()), Ordering::SeqCst);
                 sh.connected.store(true, Ordering::SeqCst);
                 set_status(&sh, format!("Connected to N3FJP at {}", target));
                 push_log(&sh.log, format!("connected to {}", target));
