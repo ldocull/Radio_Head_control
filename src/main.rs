@@ -2376,7 +2376,7 @@ impl ElecraftP3App {
         }
         ui.horizontal(|ui| {
             ui.label("Sound from the radio:");
-            self.radio_sound_pick(ui, "share_sound_combo");
+            self.radio_sound_pick(ui);
         });
         ui.horizontal(|ui| {
             ui.label("Sound to the radio:");
@@ -5157,9 +5157,8 @@ impl ElecraftP3App {
         matches!(mode, Some(3) | Some(7)) || (!self.config.radio.is_yaesu() && matches!(mode, Some(6) | Some(9)))
     }
 
-    /// The input with the radio's received sound, for the CW decoder and for a remote: the same
-    /// setting in both places in Setup.
-    fn radio_sound_pick(&mut self, ui: &mut egui::Ui, id: &str) {
+    /// The input with the radio's received sound, for the CW decoder and for a remote.
+    fn radio_sound_pick(&mut self, ui: &mut egui::Ui) {
         let was = self.config.cw_audio_in.clone();
         if self.iq_devices.is_empty() {
             self.iq_devices = iq::input_devices();
@@ -5171,7 +5170,7 @@ impl ElecraftP3App {
                 "None (radio's own decoder)"
             };
             let shown = if self.config.cw_audio_in.is_empty() { none } else { &self.config.cw_audio_in }.to_string();
-            egui::ComboBox::from_id_salt(id)
+            egui::ComboBox::from_id_salt("radio_sound_combo")
                 .width(190.0)
                 .selected_text(shown)
                 .show_ui(ui, |ui| {
@@ -5200,8 +5199,19 @@ impl ElecraftP3App {
 
     /// Setup's rows for the CW decoder: the sound it listens to, and how loud that is.
     fn cw_decode_setup(&mut self, ui: &mut egui::Ui) {
-        ui.label("Radio's sound:");
-        self.radio_sound_pick(ui, "cw_audio_combo");
+        ui.label("CW decode:");
+        // (picked in one place only, with the sound to the radio)
+        ui.scope(|ui| {
+            ui.set_max_width(280.0);
+            let from = match (self.config.cw_audio_in.as_str(), self.config.radio.is_yaesu(), self.config.remote_on) {
+                (_, _, true) => "from the shack PC".to_string(),
+                ("", true, _) => "off: pick Sound from the radio, at right".to_string(),
+                ("", false, _) => "the radio's own decoder".to_string(),
+                (d, ..) => format!("by ear, from {}", d),
+            };
+            ui.label(egui::RichText::new(from).weak())
+                .on_hover_text("It listens to \"Sound from the radio\", in the Remote section at right");
+        });
         ui.end_row();
 
         ui.label("");

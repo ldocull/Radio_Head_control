@@ -467,7 +467,7 @@ VARA and the like running on the laptop.**
 - Span, deck, levels and markers are the laptop's own, except an FT-710's span, which is the
   radio's. Both PCs can tune at any time.
 - CW is decoded at the base, and shown at both.
-- **Sound:** pick **Sound from the radio** under **Remote** in Setup at the base (the same setting as **Radio's sound** for CW decode; each saved rig has its own). The
+- **Sound:** pick **Sound from the radio** under **Remote** in Setup at the base (CW decode listens to it too; each saved rig has its own). The
   laptop plays it on its default output or another **Speaker**; **Mute** and the volume are at the
   bottom of its window. **Sound to WSJT-X** sends a second copy, at full level and also while
   muted, into a virtual audio cable for a program on the laptop. It is about a tenth of a
@@ -695,7 +695,7 @@ near 20.6 MHz from folding onto the display.
   turned off (no `TB;` polling) and the text is cleared; back in CW the line returns, and
   the decoder comes back on if it was on before.
   - The app decodes CW itself, from the radio's received audio, on any radio. In **Setup**,
-    under **Radio's sound**, pick the sound
+    under **Remote**, **Sound from the radio**, pick the sound
     input that carries the radio's audio: on an FT-710 the one its USB cable brings (usually
     *USB Audio CODEC*), on an FT-891, K3 or KX3 the one its interface or cable is on. The
     level shows below it while CW Decode is on in CW. With no input picked, a K3 or KX3 shows
