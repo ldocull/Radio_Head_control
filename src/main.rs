@@ -332,6 +332,8 @@ struct ElecraftP3App {
     // The base's sound at the remote: on the speaker, and to programs such as WSJT-X
     speaker: audio::Output,
     feed: audio::Output,
+    // ...and on the speaker, what such a program sends
+    monitor: audio::Output,
     // At the base: the remote's sound, into the radio
     radio_out: audio::Output,
     // The PTT button at the remote is on; the space bar must be let go first (the base ended
@@ -519,8 +521,9 @@ impl ElecraftP3App {
         let init_target = config.cat_target();
         let iq = iq::IqMonitor::new();
         let (speaker, feed) = (audio::Output::default(), audio::Output::default());
+        let monitor = audio::Output::default();
         let players = [Arc::clone(&speaker.player), Arc::clone(&feed.player)];
-        let link = remote::Link::new(iq.tap(), players, cc.egui_ctx.clone());
+        let link = remote::Link::new(iq.tap(), players, Arc::clone(&monitor.player), cc.egui_ctx.clone());
         let link_serial = link.clone();
 
         thread::spawn(move || {
@@ -595,6 +598,7 @@ impl ElecraftP3App {
             link,
             speaker,
             feed,
+            monitor,
             radio_out: Default::default(),
             ptt_click: false,
             space_dead: Default::default(),
@@ -757,6 +761,93 @@ impl ElecraftP3App {
             && self.link.info().is_some_and(|i| i.tx_problem.is_empty())
     }
 
+    /// A level bar: -50 dB to full scale
+    fn level_bar(ui: &mut egui::Ui, level: f32, width: f32) {
+        let part = (1.0 + 20.0 * level.max(1e-5).log10() / 50.0).clamp(0.0, 1.0);
+        let color = if level >= 0.98 { widgets::TX_COLOR } else { egui::Color32::from_rgb(60, 190, 110) };
+        ui.add(egui::ProgressBar::new(part).desired_width(width).desired_height(10.0).rounding(2.0).fill(color));
+    }
+
+    /// At the remote: how WSJT-X, VARA and the like are connected here, piece by piece.
+    fn programs_row(&mut self, ui: &mut egui::Ui) {
+        let clients = self.rigctl.client_count();
+        let (to, from) = (self.config.remote_feed.clone(), self.config.remote_programs.clone());
+        if clients == 0 && to.is_empty() && from.is_empty() {
+            return;
+        }
+        let amber = egui::Color32::from_rgb(230, 170, 40);
+        let green = egui::Color32::from_rgb(60, 190, 110);
+        let short = |d: &str| d.split('(').next().unwrap_or(d).trim().chars().take(18).collect::<String>();
+        let small = |t: String| egui::RichText::new(t).small();
+        ui.horizontal(|ui| {
+            ui.label(small("WSJT-X / VARA:".into()).strong());
+            // 1. Rig control
+            if !self.rigctl.is_running() {
+                ui.label(small("Hamlib server is off (Setup)".into()).color(amber));
+            } else if clients == 0 {
+                ui.label(small(format!("no program on Hamlib :{}", self.config.hamlib_port)).color(amber));
+            } else {
+                ui.label(small(format!("{} on Hamlib", clients)).color(green));
+            }
+            ui.separator();
+            // 2. Received sound to it
+            if to.is_empty() {
+                ui.label(small("receive: choose \"Sound to WSJT-X\" in Setup".into()).color(amber));
+            } else {
+                let problem = self.feed.problem();
+                let peak = self.feed.player.lock().unwrap().peak;
+                ui.label(small(format!("receive to {}", short(&to)))).on_hover_text(
+                    "The radio's sound going into the cable. In the program choose the cable's other end \
+                     (CABLE Output) as its sound input.",
+                );
+                Self::level_bar(ui, peak, 70.0);
+                if !problem.is_empty() {
+                    ui.label(small(format!("\u{26a0} {}", problem)).color(amber));
+                }
+            }
+            ui.separator();
+            // 3. Its sound back, and PTT
+            if from.is_empty() {
+                ui.label(small("send: choose \"Sound from WSJT-X\" in Setup".into()).color(amber));
+            } else if !self.remote_may_tx(false) {
+                ui.label(small("send: not allowed by the base (its Setup)".into()).color(amber));
+            } else {
+                ui.label(small(format!("send from {}", short(&from)))).on_hover_text(
+                    "What this program hears at the cable's end. In receive that is the radio's sound \
+                     coming round: it shows that the cable works. While the program has PTT on it is \
+                     the program's own sound, going to the radio.",
+                );
+                Self::level_bar(ui, self.link.program_level(), 70.0);
+                let keyed = self.link.info().is_some_and(|i| i.keyed == Some(remote::Key::Data));
+                if keyed {
+                    ui.label(small("PTT on, sending".into()).color(widgets::TX_COLOR));
+                } else {
+                    ui.label(small("PTT off".into()).weak());
+                }
+                ui.separator();
+                ui.label(small("monitor".into()));
+                ui.scope(|ui| {
+                    ui.spacing_mut().slider_width = 80.0;
+                    let r = ui
+                        .add(egui::Slider::new(&mut self.config.remote_monitor, 0.0..=1.0).show_value(false))
+                        .on_hover_text(
+                            "Hear on this PC's speaker what the program is sending. All the way left is \
+                             off. Volume and Mute do not change it, and it does not change what is sent.",
+                        );
+                    if r.drag_stopped() || r.lost_focus() {
+                        self.config.save();
+                    }
+                });
+                let problem = self.link.out_problem();
+                let base = self.link.info().map_or(String::new(), |i| i.tx_problem);
+                if let Some(p) = [problem, base].into_iter().find(|p| !p.is_empty()) {
+                    ui.label(small(format!("\u{26a0} {}", p)).color(amber));
+                }
+            }
+        });
+        ui.add_space(2.0);
+    }
+
     /// At the remote, in a voice mode: PTT, the space bar for it, and the microphone.
     fn ptt_row(&mut self, ui: &mut egui::Ui) {
         let amber = egui::Color32::from_rgb(230, 170, 40);
@@ -801,10 +892,7 @@ impl ElecraftP3App {
                 }
             });
             // The level sent, in dB: -50 to 0
-            let level = self.link.level();
-            let part = (1.0 + 20.0 * level.max(1e-5).log10() / 50.0).clamp(0.0, 1.0);
-            let color = if level >= 0.98 { widgets::TX_COLOR } else { egui::Color32::from_rgb(60, 190, 110) };
-            ui.add(egui::ProgressBar::new(part).desired_width(160.0).desired_height(12.0).fill(color));
+            Self::level_bar(ui, self.link.level(), 160.0);
             let problem = self.link.out_problem();
             if !problem.is_empty() {
                 ui.label(egui::RichText::new(format!("⚠ {}", problem)).color(amber));
@@ -877,6 +965,10 @@ impl ElecraftP3App {
         let c = &self.config;
         self.speaker.player.lock().unwrap().volume =
             if c.remote_on && talking { 0.0 } else { c.remote_volume * c.remote_volume };
+        // (its own level: neither the volume nor Mute touches it)
+        let monitors = c.remote_on && c.remote_monitor > 0.0 && !c.remote_programs.is_empty();
+        self.monitor.set(monitors.then_some(c.remote_speaker.as_str()));
+        self.monitor.player.lock().unwrap().volume = c.remote_monitor * c.remote_monitor;
         let out = Some(c.radio_sound_out.as_str())
             .filter(|d| !c.remote_on && c.share_tx && !d.is_empty() && self.base.peer().is_some());
         self.radio_out.set(out);
@@ -6647,6 +6739,9 @@ impl eframe::App for ElecraftP3App {
             }
             if self.config.remote_on && self.voice_mode() && self.remote_may_tx(false) {
                 self.ptt_row(ui);
+            }
+            if self.config.remote_on && self.link.is_connected() {
+                self.programs_row(ui);
             }
             if self.cw_mode_ok() || self.cw_type_open || self.cw.active_within(Duration::ZERO) {
                 self.cw_bar(ui);

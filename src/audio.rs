@@ -160,6 +160,8 @@ pub struct Player {
     last: f32,
     gain: f32,
     pub volume: f32,
+    /// The loudest just played, falling slowly (for a level bar)
+    pub peak: f32,
     /// Mixed in at the same volume (the speaker only)
     pub side: Sidetone,
 }
@@ -177,6 +179,7 @@ impl Default for Player {
             last: 0.0,
             gain: 0.0,
             volume: 1.0,
+            peak: 0.0,
             side: Sidetone { pitch: 600.0, wpm: 20.0, ..Default::default() },
         }
     }
@@ -250,6 +253,8 @@ impl Player {
             }
             *o = (self.last * self.gain + self.side.next(rate as f32)) * self.volume;
         }
+        let loudest = out.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        self.peak = loudest.max(self.peak * (-secs as f32 / 0.3).exp());
         // A minute without trouble: a little less waiting will do
         self.steady += secs;
         if self.steady > 60.0 {

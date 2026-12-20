@@ -1166,8 +1166,12 @@ pub struct Link {
     pan: iq::Tap,
     /// What plays the radio's sound here: the speaker, and the feed to other programs
     players: [Arc<Mutex<Player>>; 2],
+    /// Plays here what a program is sending
+    monitor: Arc<Mutex<Player>>,
     /// The loudest of the sound being sent, thousandths of full scale
     level: Arc<AtomicU32>,
+    /// The same for the sound programs send, also while they are not keyed
+    program_level: Arc<AtomicU32>,
     ctx: egui::Context,
 }
 
@@ -1233,8 +1237,8 @@ impl Drop for StopOnDrop {
 }
 
 impl Link {
-    pub fn new(pan: iq::Tap, players: [Arc<Mutex<Player>>; 2], ctx: egui::Context) -> Self {
-        Link { shared: Arc::default(), pan, players, level: Arc::default(), ctx }
+    pub fn new(pan: iq::Tap, players: [Arc<Mutex<Player>>; 2], monitor: Arc<Mutex<Player>>, ctx: egui::Context) -> Self {
+        Link { shared: Arc::default(), pan, players, monitor, level: Arc::default(), program_level: Arc::default(), ctx }
     }
 
     /// Sound has arrived from the base within the last second or so
@@ -1275,6 +1279,10 @@ impl Link {
     /// The loudest of the sound just sent: 1 is full scale
     pub fn level(&self) -> f32 {
         self.level.load(Ordering::Relaxed) as f32 / 1000.0
+    }
+
+    pub fn program_level(&self) -> f32 {
+        self.program_level.load(Ordering::Relaxed) as f32 / 1000.0
     }
 
     pub fn clear_cw(&self) {
@@ -1394,16 +1402,23 @@ impl Link {
             thread::spawn(move || hear(&udp, addr, &token, &players, &sound_at, &flags));
         }
         // Reads a sound input and sends it while `gate` is open
-        let sender = |device: &str, gate: &Arc<AtomicBool>, gain: &Arc<AtomicU32>, show: bool| -> Option<SoundJob> {
+        let sender = |device: &str, gate: &Arc<AtomicBool>, gain: &Arc<AtomicU32>, level: &Arc<AtomicU32>, monitor: Option<Arc<Mutex<Player>>>| -> Option<SoundJob> {
             let mut out = SoundSender::new(udp.try_clone().ok()?, &token, Dest::Base(addr));
-            let (gate, gain, level) = (Arc::clone(gate), Arc::clone(gain), Arc::clone(&self.level));
+            let (gate, gain, level) = (Arc::clone(gate), Arc::clone(gain), Arc::clone(level));
+            let mut was_open = false;
             Some(SoundJob::start(device, move |block, rate| {
                 let open = gate.load(Ordering::SeqCst);
+                if let Some(m) = monitor.as_ref().filter(|_| open || was_open) {
+                    let mut m = m.lock().unwrap();
+                    if open {
+                        m.push(block.iter().copied(), rate);
+                    } else {
+                        m.clear();
+                    }
+                }
+                was_open = open;
                 if !open {
                     out.waiting.clear();
-                    if !show {
-                        return;
-                    }
                 }
                 let gain = gain.load(Ordering::Relaxed) as f32 / 1000.0;
                 let block: Vec<f32> = block.iter().map(|v| v * gain).collect();
@@ -1507,15 +1522,18 @@ impl Link {
             mic_gate.store(had_sound.0 == Some(Key::Voice), Ordering::SeqCst);
             let want_mic = (out.mic_ready || had_sound.0 == Some(Key::Voice)).then_some(out.mic.as_str());
             if want_mic != mic.as_ref().map(|j| j.device.as_str()) {
-                mic = want_mic.and_then(|d| sender(d, &mic_gate, &mic_gain, true));
+                mic = want_mic.and_then(|d| sender(d, &mic_gate, &mic_gain, &self.level, None));
             }
             let may_tx = self.shared.lock().unwrap().info.as_ref().is_some_and(|i| i.may_tx);
             let want_programs = Some(out.programs.as_str()).filter(|d| may_tx && !d.is_empty());
             if want_programs != programs.as_ref().map(|j| j.device.as_str()) {
-                programs = want_programs.and_then(|d| sender(d, &data_gate, &unity, false));
+                programs = want_programs.and_then(|d| sender(d, &data_gate, &unity, &self.program_level, Some(Arc::clone(&self.monitor))));
             }
             if had_sound.0.is_none() && mic.is_none() {
                 self.level.store(0, Ordering::Relaxed);
+            }
+            if programs.is_none() {
+                self.program_level.store(0, Ordering::Relaxed);
             }
             {
                 let problem = [&mic, &programs].into_iter().flatten().map(|j| j.problem.lock().unwrap().clone());
@@ -1675,7 +1693,7 @@ mod tests {
         assert!(base.is_running(), "{}", base.status().0);
         let (tx, rx) = mpsc::channel();
         let rig = Arc::new(Mutex::new(RigState::default()));
-        let link = Link::new(iq::Tap::default(), Default::default(), ctx);
+        let link = Link::new(iq::Tap::default(), Default::default(), Default::default(), ctx);
         let running = Arc::new(AtomicBool::new(true));
         let worker = {
             let (link, rig, running, password) = (link.clone(), Arc::clone(&rig), Arc::clone(&running), password.to_string());

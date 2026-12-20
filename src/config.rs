@@ -77,6 +77,9 @@ pub struct AppConfig {
     pub remote_programs: String,
     #[serde(default)]
     pub remote_space_ptt: bool,
+    // How loud the speaker here plays what a program (WSJT-X) is sending, 0 = not at all
+    #[serde(default = "default_monitor")]
+    pub remote_monitor: f32,
     #[serde(default)]
     pub remote_was: Option<RemoteWas>,
     // This PC's radio is shared with one remote on the home network
@@ -346,6 +349,10 @@ fn default_watchdog_ms() -> u32 {
     500
 }
 
+fn default_monitor() -> f32 {
+    0.3
+}
+
 fn default_remote_volume() -> f32 {
     0.7
 }
@@ -494,6 +501,7 @@ impl Default for AppConfig {
             remote_mic_gain: 1.0,
             remote_programs: String::new(),
             remote_space_ptt: false,
+            remote_monitor: default_monitor(),
             remote_was: None,
             share_enabled: false,
             share_port: default_remote_port(),

@@ -503,6 +503,11 @@ VARA and the like running on the laptop.**
   | Transmit | **Sound from WSJT-X** = *CABLE Output* | sound output = *CABLE Input* |
   | Rig and PTT | **Enable Hamlib server** | rig *Hamlib NET rigctl*, `127.0.0.1:4532`, PTT by CAT |
 
+  A line near the bottom of the laptop's window shows each part live: programs on Hamlib, the
+  received sound going into the cable, what is heard at its other end (in receive the same sound
+  coming round: the cable works), and PTT. **monitor** plays what the program sends on the
+  laptop's speaker, with its own level; all the way left is off.
+
   Sound is about a tenth of a second late each way. FT8 and JS8 do not mind; VARA's quick turns
   may.
 - **Disconnect remote** at the bottom of the base's window sends the remote away and keeps it out
