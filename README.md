@@ -492,6 +492,14 @@ VARA and the like running on the laptop.**
   there, Radio Head logs them through N3FJP's API instead. A call picked in WSJT-X on the laptop
   goes in the log line either way, so that the earlier contacts with it show. If N3FJP, JTAlert or GridTracker on the laptop has one of these
   ports, Setup says so. F-keys pressed in N3FJP's own window send CW from the base only.
+- **Antennas:** the window on the laptop shows the base's antenna switch and KAT500, and needs no
+  addresses. A click there is a request: the base carries it out while the radio is receiving,
+  after a band change has settled (2 seconds), and the button lights when the switch or KAT500
+  reports it. It holds until the next band change; then the K3 (direct connect) or the base's
+  band table has its say again. The KAT500 itself remembers its port and mode for each band.
+  A request held back for 30 seconds, or still waiting when the band changes, is dropped.
+  The KAT500's **TUNE** needs **The remote may transmit**, and the watchdog stops it, and the
+  radio, when the base hears nothing from the laptop.
 - **Voice:** at the base, under **Remote** in Setup, pick **Sound to the radio** (the output WSJT-X
   uses there; on an FT-710 *USB Audio CODEC*). In LSB, USB, AM and FM the laptop then has a **PTT**
   button: click to talk, click again to stop. With **SPACE talks** ticked, hold the space bar

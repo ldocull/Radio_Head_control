@@ -344,6 +344,8 @@ struct ElecraftP3App {
     out_devices: Vec<String>,
     base: remote::Base,
     base_wants: remote::Wants,
+    /// At the remote: when the KAT500's TUNE was clicked
+    kat_asked: Option<Instant>,
     // At the remote: how often the base had unkeyed us when last looked, and when the radio
     // was last seen sending our CW
     base_trips: u32,
@@ -609,6 +611,7 @@ impl ElecraftP3App {
             out_devices: Vec::new(),
             base: Default::default(),
             base_wants: Default::default(),
+            kat_asked: None,
             base_trips: 0,
             wsjtx_now: Default::default(),
             wsjtx_logged: None,
@@ -728,6 +731,7 @@ impl ElecraftP3App {
             self.serial_tx.clone(),
             self.iq.tap(),
             Arc::clone(&self.radio_out.player),
+            self.station.tuner(),
             self.egui_ctx.clone(),
         );
     }
@@ -1043,6 +1047,26 @@ impl ElecraftP3App {
         });
     }
 
+    /// At the remote: the station window shows the base's antenna switch and KAT500, and what
+    /// is clicked there goes to the base as a request.
+    fn station_at_remote(&mut self) {
+        let connected = self.link.is_connected();
+        let may_tx = self.remote_may_tx(false);
+        let (asks, tune) = self.station.at_remote(self.link.station(), connected, may_tx);
+        match tune {
+            Some(true) if may_tx => self.kat_asked = Some(Instant::now()),
+            Some(_) => self.kat_asked = None,
+            None => {}
+        }
+        self.link.ask(asks, tune.filter(|on| !on || may_tx));
+        // The base stops the KAT500 unless it keeps hearing that we are here
+        let asked = self.kat_asked.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+        if connected && (asked || self.link.info().is_some_and(|i| i.kat_tune)) {
+            self.link.kat_going();
+            self.egui_ctx.request_repaint_after(Duration::from_millis(200));
+        }
+    }
+
     fn remote_frame(&mut self) {
         // The feed goes on while the speaker is muted
         let c = &self.config;
@@ -1063,6 +1087,7 @@ impl ElecraftP3App {
         self.radio_out.set(out);
         if self.config.remote_on {
             self.remote_key();
+            self.station_at_remote();
             self.wsjtx_frame();
             self.link.set_logger(self.config.remote_logger.then_some(self.config.n3fjp_port));
             self.link.set_sound_out(remote::SoundOut {
@@ -1080,15 +1105,39 @@ impl ElecraftP3App {
                 passband: self.config.iq_active(),
                 cw_decode: self.config.cw_decode_enabled,
                 sound: !self.config.remote_mute || !self.config.remote_feed.is_empty(),
+                station: self.station.is_open(),
                 half_span: self.span_hz,
                 on_b: self.tune_target == TuneTarget::B,
             });
             return;
         }
+        self.station.at_home();
         if !self.base.is_running() {
             return;
         }
         let wants = self.base.wants();
+        // The antenna switch and KAT500, for the remote
+        {
+            let st = self.rig_state.lock().unwrap();
+            let rig = station::RigNow {
+                connected: st.connected,
+                tx: st.is_tx,
+                band: rigctl::band_of_hz(st.frequency).or(st.band_a),
+            };
+            drop(st);
+            let asks = self.base.take_asks();
+            if !asks.is_empty() {
+                self.send_cat("TQ;");
+            }
+            let view = self.station.serve(wants.station, asks, rig, || self.base.may_switch());
+            if self.station.is_holding() {
+                let _ = self.serial_tx.send(SerialCmd::Wake);
+            }
+            self.base.set_station(view);
+            if wants.station || self.station.is_serving() {
+                self.egui_ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        }
         if wants != self.base_wants {
             self.base_wants = wants;
             self.sync_display_flags();
@@ -1130,6 +1179,7 @@ impl ElecraftP3App {
             trips: 0,
             trip_why: String::new(), // (these too)
             wsjtx_problem: String::new(),
+            kat_tune: false,
             offsets: comms::mode_list().iter().map(|&(name, id)| (id, self.config.iq_offset_in(name))).collect(),
         });
     }
