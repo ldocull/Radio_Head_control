@@ -1317,6 +1317,8 @@ impl ElecraftP3App {
                 station: self.station.is_open(),
                 half_span: self.span_hz,
                 on_b: self.tune_target == TuneTarget::B,
+                no_spectrum: self.config.remote_spectrum == 0,
+                spectrum_ms: 1000 / self.config.remote_spectrum.max(1),
             });
             return;
         }
@@ -2253,6 +2255,31 @@ impl ElecraftP3App {
                 ui.label(egui::RichText::new(p).small().color(egui::Color32::from_rgb(230, 170, 40)));
             }
         });
+        ui.end_row();
+        ui.label("Spectrum:");
+        let was_spectrum = self.config.remote_spectrum;
+        let name = |n: u32| match n {
+            0 => "Off: sound and control only",
+            1..=3 => "Slow: 2 a second",
+            4..=99 => "Less: 8 a second",
+            _ => "All the shack PC makes",
+        };
+        egui::ComboBox::from_id_salt("remote_spectrum_combo")
+            .width(220.0)
+            .selected_text(name(was_spectrum))
+            .show_ui(ui, |ui| {
+                for n in [100, 8, 2, 0] {
+                    ui.selectable_value(&mut self.config.remote_spectrum, n, name(n));
+                }
+            })
+            .response
+            .on_hover_text(
+                "On a slow or crowded network, fewer pictures leave more room for the sound. With Off, \
+                 the deck shows in place of the panadapter. The sound is the same in every case.",
+            );
+        if was_spectrum != self.config.remote_spectrum {
+            self.config.save();
+        }
         ui.end_row();
         ui.label("Sidetone:");
         if ui

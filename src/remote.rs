@@ -50,7 +50,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 /// Both ends must agree on this: raise it when the messages change.
-const PROTO: u32 = 9;
+const PROTO: u32 = 10;
 pub const DEFAULT_PORT: u16 = 4540;
 
 const MSG: u8 = 0;
@@ -178,6 +178,9 @@ pub struct Wants {
     /// Half the span shown, Hz, and whether it is centred on VFO B
     pub half_span: i64,
     pub on_b: bool,
+    /// No spectrum, or at most one picture in this many ms (0 = all), to spare a slow network
+    pub no_spectrum: bool,
+    pub spectrum_ms: u32,
 }
 
 /// What a remote can have keyed
@@ -1453,6 +1456,7 @@ fn session(mut conn: Conn, listener: &TcpListener, p: &BaseParts) -> Result<(), 
     let mut sent_amp: Option<Option<AmpView>> = None;
     p.shared.lock().unwrap().asks.clear();
     let (mut last_seq, mut sent, mut got) = (None, 0u64, 0u64);
+    let mut last_pic = Instant::now() - Duration::from_secs(1);
     let mut rate = 0;
     let peer = conn.sock.peer_addr().map_err(|e| e.to_string())?.ip();
     let mut sound: Option<SoundJob> = None;
@@ -1590,10 +1594,12 @@ fn session(mut conn: Conn, listener: &TcpListener, p: &BaseParts) -> Result<(), 
         }
 
         // The spectrum
-        if let Some(s) = p.pan.spectrum().filter(|_| info.pan != Pan::None) {
+        if let Some(s) = p.pan.spectrum().filter(|_| info.pan != Pan::None && !wants.no_spectrum) {
             rate = s.rate;
-            if last_seq != Some(s.seq) && sent.saturating_sub(got) < IN_FLIGHT {
+            let due = last_pic.elapsed() >= Duration::from_millis(wants.spectrum_ms as u64);
+            if last_seq != Some(s.seq) && sent.saturating_sub(got) < IN_FLIGHT && due {
                 last_seq = Some(s.seq);
+                last_pic = Instant::now();
                 let (a, b, mode) = {
                     let st = p.rig.lock().unwrap();
                     (st.frequency, st.frequency_b, st.mode_a)
@@ -2877,6 +2883,36 @@ mod tests {
         wait("gone", || !s.link.is_connected());
         wait("standby", || s.amp.sent() == "^OS0;");
         assert!(s.link.amp().is_none());
+        s.running.store(false, Ordering::SeqCst);
+    }
+
+    /// Fewer pictures, or none, for a slow network
+    #[test]
+    fn the_spectrum_can_be_spared() {
+        let s = connect(45_461, "secret");
+        wait("radio", || s.link.info().is_some());
+        let pic = |seq: u64| Spectrum { db: vec![-100.0; 850], rate: 53_475, seq, center_hz: Some(7_030_000) };
+        // Count what arrives while the base makes 40 a second for one second
+        let run = |wants: Wants, from: u64| {
+            s.link.set_wants(wants);
+            thread::sleep(Duration::from_millis(300));
+            let mut seen = std::collections::HashSet::new();
+            for i in 0..40 {
+                s.base_pan.put(Some(pic(from + i)), "", true);
+                for _ in 0..5 {
+                    thread::sleep(Duration::from_millis(5));
+                    if let Some(p) = s.link.pan.spectrum().filter(|p| p.seq >= from) {
+                        seen.insert(p.seq);
+                    }
+                }
+            }
+            seen.len()
+        };
+        let all = run(Wants::default(), 1000);
+        let slow = run(Wants { spectrum_ms: 500, ..Default::default() }, 2000);
+        let none = run(Wants { no_spectrum: true, ..Default::default() }, 3000);
+        println!("pictures in a second: all {}, 2 a second {}, off {}", all, slow, none);
+        assert!(all >= 25 && (1..=3).contains(&slow) && none == 0, "{} {} {}", all, slow, none);
         s.running.store(false, Ordering::SeqCst);
     }
 

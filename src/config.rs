@@ -67,6 +67,9 @@ pub struct AppConfig {
     // Make a sidetone for CW and TUNE sent from here (the radio's own does not come over)
     #[serde(default = "default_true")]
     pub remote_sidetone: bool,
+    /// The spectrum from the base, pictures a second at most: 0 = none, 100 = all it makes
+    #[serde(default = "default_remote_spectrum")]
+    pub remote_spectrum: u32,
     // Sending from the remote: the microphone ("" = the PC's default input) and its gain, the
     // input that carries WSJT-X's sound ("" = none), and the space bar as PTT
     #[serde(default)]
@@ -365,6 +368,10 @@ fn default_remote_volume() -> f32 {
     0.7
 }
 
+fn default_remote_spectrum() -> u32 {
+    100
+}
+
 fn default_remote_port() -> u16 {
     crate::remote::DEFAULT_PORT
 }
@@ -509,6 +516,7 @@ impl Default for AppConfig {
             remote_mute: false,
             remote_feed: String::new(),
             remote_sidetone: true,
+            remote_spectrum: 100,
             remote_mic: String::new(),
             remote_mic_gain: 1.0,
             remote_programs: String::new(),
@@ -854,6 +862,7 @@ impl AppConfig {
         };
         // (a rig saved before there was this setting has no KPA500)
         all.insert("kpa_port".into(), "".into());
+        all.insert("remote_spectrum".into(), default_remote_spectrum().into());
         all.extend(self.rigs[i].settings.clone());
         match serde_json::from_value::<AppConfig>(all.into()) {
             Ok(cfg) => {
@@ -974,7 +983,7 @@ impl AppConfig {
     pub fn follow_base(&mut self, b: &crate::remote::BaseInfo) -> bool {
         use crate::remote::Pan;
         // (the base puts its I/Q right itself, so it is drawn like an RTL-SDR's: no trims)
-        let want = (b.radio, b.has_2m, b.pan != Pan::None, if b.pan == Pan::Scope { IqSource::Scope } else { IqSource::Rtl });
+        let want = (b.radio, b.has_2m, b.pan != Pan::None && self.remote_spectrum > 0, if b.pan == Pan::Scope { IqSource::Scope } else { IqSource::Rtl });
         if want == (self.radio, self.has_2m, self.iq_pan, self.iq_source) && !self.p3_present {
             return false;
         }
