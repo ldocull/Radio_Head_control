@@ -2129,6 +2129,10 @@ impl ElecraftP3App {
             self.out_devices = audio::output_devices();
         }
         ui.horizontal(|ui| {
+            ui.label("Sound from the radio:");
+            self.radio_sound_pick(ui, "share_sound_combo");
+        });
+        ui.horizontal(|ui| {
             ui.label("Sound to the radio:");
             let none = "None (TUNE and CW only)";
             let was = self.config.radio_sound_out.clone();
@@ -2152,6 +2156,18 @@ impl ElecraftP3App {
                 self.config.save();
             }
         });
+        if self.base.is_running() {
+            let c = &self.config;
+            let missing = match (c.cw_audio_in.is_empty(), c.share_tx && c.radio_sound_out.is_empty()) {
+                (true, true) => "No sound is picked: the remote hears nothing, and sends only TUNE and CW",
+                (true, false) => "No sound from the radio is picked: the remote hears nothing",
+                (false, true) => "No sound to the radio is picked: the remote sends only TUNE and CW",
+                (false, false) => "",
+            };
+            if !missing.is_empty() {
+                ui.label(egui::RichText::new(format!("\u{26a0} {}", missing)).small().color(egui::Color32::from_rgb(230, 150, 40)));
+            }
+        }
         let (status, ok) = self.base.status();
         let color = if ok { egui::Color32::from_rgb(60, 190, 110) } else { egui::Color32::from_rgb(230, 70, 70) };
         if self.base.is_running() {
@@ -4893,13 +4909,13 @@ impl ElecraftP3App {
         matches!(mode, Some(3) | Some(7)) || (!self.config.radio.is_yaesu() && matches!(mode, Some(6) | Some(9)))
     }
 
-    /// Setup's rows for the CW decoder: the sound it listens to, and how loud that is.
-    fn cw_decode_setup(&mut self, ui: &mut egui::Ui) {
+    /// The input with the radio's received sound, for the CW decoder and for a remote: the same
+    /// setting in both places in Setup.
+    fn radio_sound_pick(&mut self, ui: &mut egui::Ui, id: &str) {
         let was = self.config.cw_audio_in.clone();
         if self.iq_devices.is_empty() {
             self.iq_devices = iq::input_devices();
         }
-        ui.label("Radio's sound:");
         ui.horizontal(|ui| {
             let none = if self.config.radio.is_yaesu() {
                 "None (no CW decode)"
@@ -4907,7 +4923,7 @@ impl ElecraftP3App {
                 "None (radio's own decoder)"
             };
             let shown = if self.config.cw_audio_in.is_empty() { none } else { &self.config.cw_audio_in }.to_string();
-            egui::ComboBox::from_id_salt("cw_audio_combo")
+            egui::ComboBox::from_id_salt(id)
                 .width(190.0)
                 .selected_text(shown)
                 .show_ui(ui, |ui| {
@@ -4929,6 +4945,15 @@ impl ElecraftP3App {
                 self.iq_devices = iq::input_devices();
             }
         });
+        if was != self.config.cw_audio_in {
+            self.config.save();
+        }
+    }
+
+    /// Setup's rows for the CW decoder: the sound it listens to, and how loud that is.
+    fn cw_decode_setup(&mut self, ui: &mut egui::Ui) {
+        ui.label("Radio's sound:");
+        self.radio_sound_pick(ui, "cw_audio_combo");
         ui.end_row();
 
         ui.label("");
@@ -4959,9 +4984,6 @@ impl ElecraftP3App {
             }
         });
         ui.end_row();
-        if was != self.config.cw_audio_in {
-            self.config.save();
-        }
     }
 
     /// VFO A is in CW or CW-REV: where the CW decode line and the decoder belong.

@@ -467,7 +467,7 @@ VARA and the like running on the laptop.**
 - Span, deck, levels and markers are the laptop's own, except an FT-710's span, which is the
   radio's. Both PCs can tune at any time.
 - CW is decoded at the base, and shown at both.
-- **Sound:** pick **Radio's sound** in Setup at the base (the same input as for CW decode). The
+- **Sound:** pick **Sound from the radio** under **Remote** in Setup at the base (the same setting as **Radio's sound** for CW decode; each saved rig has its own). The
   laptop plays it on its default output or another **Speaker**; **Mute** and the volume are at the
   bottom of its window. **Sound to WSJT-X** sends a second copy, at full level and also while
   muted, into a virtual audio cable for a program on the laptop. It is about a tenth of a
