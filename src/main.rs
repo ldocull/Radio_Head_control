@@ -2674,6 +2674,7 @@ impl ElecraftP3App {
     }
 
     /// At the shack: play "Sound from the radio" on this PC's speaker, quiet while it transmits
+    /// (but not in CW, for the radio's sidetone)
     fn pc_speaker_frame(&mut self) {
         let c = &self.config;
         let on = !c.remote_on
@@ -2701,7 +2702,12 @@ impl ElecraftP3App {
             });
             self.pc_in = Some((input, job));
         }
-        self.pc_quiet.store(self.rig_state.lock().unwrap().is_tx, Ordering::Relaxed);
+        // Quiet in transmit, except in CW: the radio's sidetone comes this way
+        let (tx, mode) = {
+            let st = self.rig_state.lock().unwrap();
+            (st.is_tx, st.mode_a)
+        };
+        self.pc_quiet.store(tx && !matches!(mode, Some(3) | Some(7)), Ordering::Relaxed);
         let volume = if self.config.remote_mute { 0.0 } else { self.config.remote_volume };
         self.pc_out.player.lock().unwrap().volume = volume;
     }
@@ -2733,7 +2739,7 @@ impl ElecraftP3App {
             .response
             .on_hover_text(
                 "Plays \"Sound from the radio\" on this PC's speaker or headphones, quiet while the radio \
-                 transmits. Volume and Mute: in the bottom bar. Never the output that feeds the radio.",
+                 transmits voice or data (in CW its sidetone plays). Volume and Mute: in the bottom bar. Never the output that feeds the radio.",
             );
         if was != self.config.pc_speaker {
             self.config.save();
