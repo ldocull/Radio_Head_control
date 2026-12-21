@@ -334,6 +334,8 @@ struct ElecraftP3App {
     // Two PCs (remote.rs): the link to the base when this is the remote; sharing this PC's
     // radio when this is the base, and what its remote last wanted read from the radio
     link: remote::Link,
+    /// The link's sound counts a second apart, for the last 30 s
+    link_history: std::collections::VecDeque<(Instant, remote::SoundStats, Option<remote::SoundStats>)>,
     // The base's sound at the remote: on the speaker, and to programs such as WSJT-X
     speaker: audio::Output,
     feed: audio::Output,
@@ -623,6 +625,7 @@ impl ElecraftP3App {
             active_span_label: "100K".to_string(),
             iq,
             link,
+            link_history: Default::default(),
             speaker,
             feed,
             monitor,
@@ -848,6 +851,51 @@ impl ElecraftP3App {
     }
 
     /// At the remote: how WSJT-X, VARA and the like are connected here, piece by piece.
+    /// The laptop: how the sound fares over the link, both ways, in the last 30 s
+    fn link_row(&mut self, ui: &mut egui::Ui) {
+        let (now_in, now_out) = self.link.sound_stats();
+        let h = &mut self.link_history;
+        if h.back().is_none_or(|b| b.0.elapsed() >= Duration::from_secs(1)) {
+            h.push_back((Instant::now(), now_in, now_out));
+            while h.len() > 31 {
+                h.pop_front();
+            }
+        }
+        let Some((_, then_in, then_out)) = h.front().copied() else { return };
+        let amber = egui::Color32::from_rgb(230, 170, 40);
+        let small = |t: String| egui::RichText::new(t).small();
+        // One way's text, and whether it shows trouble
+        let part = |now: remote::SoundStats, then: remote::SoundStats| -> Option<(String, bool)> {
+            let slots = now.slots.checked_sub(then.slots)?;
+            if slots == 0 {
+                return None;
+            }
+            let pc = |n: u64, t: u64| 100.0 * n.saturating_sub(t) as f64 / slots as f64;
+            let (lost, late, copy) = (pc(now.lost, then.lost), pc(now.late, then.late), pc(now.from_copy, then.from_copy));
+            let dry = now.underruns.saturating_sub(then.underruns);
+            Some((
+                format!("lost {:.1}%  late {:.1}%  saved by copy {:.1}%  ran dry {}  buffer {} ms", lost, late, copy, dry, now.wait_ms),
+                lost > 0.0 || dry > 0,
+            ))
+        };
+        ui.horizontal(|ui| {
+            ui.label(small("Link, last 30 s:".into()).strong()).on_hover_text(
+                "How the sound fares on the network. Lost: 5 ms pieces that never came in time and were \
+                 played as silence. Late: pieces that came after that. Saved by copy: lost pieces whose \
+                 copy, sent a moment later, filled in. Ran dry: the player had nothing to play in the \
+                 middle of a sound. Buffer: what is kept waiting, grown as the network needs.",
+            );
+            for (name, now, then) in [("receive", Some(now_in), Some(then_in)), ("transmit", now_out, then_out)] {
+                let (Some(now), Some(then)) = (now, then) else { continue };
+                if let Some((text, bad)) = part(now, then) {
+                    let t = small(format!("{}: {}", name, text));
+                    ui.label(if bad { t.color(amber) } else { t });
+                    ui.separator();
+                }
+            }
+        });
+    }
+
     fn programs_row(&mut self, ui: &mut egui::Ui) {
         let clients = self.rigctl.client_count();
         let (to, from) = (self.config.remote_feed.clone(), self.config.remote_programs.clone());
@@ -7599,6 +7647,7 @@ impl eframe::App for ElecraftP3App {
             }
             if self.config.remote_on && self.link.is_connected() {
                 self.programs_row(ui);
+                self.link_row(ui);
             }
             if self.cw_mode_ok() || self.cw_type_open || self.cw.active_within(Duration::ZERO) {
                 self.cw_bar(ui);

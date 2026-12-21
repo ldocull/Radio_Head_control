@@ -50,7 +50,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 /// Both ends must agree on this: raise it when the messages change.
-const PROTO: u32 = 12;
+const PROTO: u32 = 13;
 pub const DEFAULT_PORT: u16 = 4540;
 
 const MSG: u8 = 0;
@@ -85,7 +85,7 @@ const KNOCK_LASTS: Duration = Duration::from_secs(3);
 /// frame; at lower rates a packet is still 5 ms), and how many packets later its copy goes:
 /// Wi-Fi loses a few in a row
 const PACKET: usize = 240;
-const COPY_AFTER: usize = 4;
+const COPY_AFTER: usize = 6;
 /// A remote that keys says so this often
 const KEY_STEP: Duration = Duration::from_millis(100);
 /// After keying, the remote's sound has this long to arrive; after letting go, what is still on
@@ -254,6 +254,8 @@ enum ToRemote {
     Alive,
     /// The connection is being closed, and why
     Bye(String),
+    /// Once a second while the remote sends sound: how it fares on its way to the base
+    Link(SoundStats),
 }
 
 // ---------------------------------------------------------------------
@@ -410,7 +412,9 @@ impl Guard {
                     Key::Tune => drop(self.tx.send(SerialCmd::Write("SWH16;".into()))),
                     Key::Cw => {}
                     Key::Voice | Key::Data => {
-                        self.sorter = Sorter::default();
+                        // (afresh, but the counts go on)
+                        let stats = self.sorter.stats;
+                        self.sorter = Sorter { stats, ..Default::default() };
                         self.radio.lock().unwrap().clear();
                         let _ = self.tx.send(SerialCmd::Ptt(true));
                     }
@@ -464,6 +468,12 @@ impl Guard {
     }
 
     /// "Still keyed" came by UDP, with its count
+    /// How the remote's sound fares on its way here
+    fn stats(&self) -> SoundStats {
+        let r = self.radio.lock().unwrap();
+        SoundStats { underruns: r.underruns, wait_ms: r.wait_ms(), ..self.sorter.stats }
+    }
+
     fn still(&mut self, count: u32, now: Instant) {
         if count > self.count {
             self.count = count;
@@ -481,7 +491,8 @@ impl Guard {
         let Some(k) = self.keyed.as_mut().filter(|k| k.key.has_sound()) else { return };
         if let Some((seq, rate, part, copy)) = read_sound(v) {
             k.sound = Some(now);
-            let (part, rate) = self.sorter.take(seq, rate, part, copy);
+            let wait = self.radio.lock().unwrap().wait_ms();
+            let (part, rate) = self.sorter.take(seq, rate, part, copy, wait);
             self.radio.lock().unwrap().push(part.into_iter(), rate);
         }
     }
@@ -1388,11 +1399,30 @@ impl SoundSender {
     }
 }
 
+/// How the sound fared on its way, counted where it arrives (since the connection began)
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct SoundStats {
+    /// 5 ms slots played: with their own packet, with its copy, or with silence (lost)
+    pub slots: u64,
+    pub from_copy: u64,
+    pub lost: u64,
+    /// Packets that came after their slot had been filled with silence
+    pub late: u64,
+    /// The player ran dry in the middle of a sound
+    pub underruns: u64,
+    /// What the player keeps waiting, ms
+    pub wait_ms: u32,
+}
+
 /// Puts the packets in order where they arrive, and covers what is lost for good.
 #[derive(Default)]
 struct Sorter {
     next: Option<u32>,
-    early: BTreeMap<u32, Vec<f32>>,
+    /// Packets waiting for their turn, and whether only the copy came
+    early: BTreeMap<u32, (Vec<f32>, bool)>,
+    /// The last slots filled with silence, to know a late packet when it comes
+    gone: VecDeque<u32>,
+    pub stats: SoundStats,
     last: f32,
     fade_in: bool,
     /// Samples in a packet
@@ -1403,15 +1433,18 @@ struct Sorter {
 
 impl Sorter {
     /// Add what came; returns what can be played now.
-    /// Add what came, at `rate`; returns what can be played now, and its rate.
-    fn take(&mut self, seq: u32, rate: u32, now: Vec<f32>, copy: Vec<f32>) -> (Vec<f32>, u32) {
-        let part = self.add(seq, now, copy);
+    /// Add what came, at `rate`; returns what can be played now, and its rate. A missing packet
+    /// is waited for while the player still has `wait_ms` of sound to cover it.
+    fn take(&mut self, seq: u32, rate: u32, now: Vec<f32>, copy: Vec<f32>, wait_ms: u32) -> (Vec<f32>, u32) {
+        // (5 ms a packet; 10 ms kept in hand)
+        let hold = (wait_ms.saturating_sub(10) / 5).max(COPY_AFTER as u32) as i32;
+        let part = self.add(seq, now, copy, hold);
         let mut out = Vec::with_capacity(part.len() * 4);
         let rate = self.up.run(&part, rate, &mut out);
         (out, rate)
     }
 
-    fn add(&mut self, seq: u32, now: Vec<f32>, copy: Vec<f32>) -> Vec<f32> {
+    fn add(&mut self, seq: u32, now: Vec<f32>, copy: Vec<f32>, hold: i32) -> Vec<f32> {
         if now.len() != self.len {
             // Another rate: start afresh
             self.len = now.len();
@@ -1426,15 +1459,20 @@ impl Sorter {
                 seq
             }
         };
-        for (s, part) in [(seq, now), (seq.wrapping_sub(COPY_AFTER as u32 - 1), copy)] {
+        if ahead(next, seq) < 0 && self.gone.contains(&seq) {
+            self.stats.late += 1;
+        }
+        for (s, part, is_copy) in [(seq, now, false), (seq.wrapping_sub(COPY_AFTER as u32 - 1), copy, true)] {
             if ahead(next, s) >= 0 {
-                self.early.entry(s).or_insert(part);
+                self.early.entry(s).or_insert((part, is_copy));
             }
         }
         let mut next = next;
         let mut out = Vec::new();
         loop {
-            if let Some(mut part) = self.early.remove(&next) {
+            if let Some((mut part, is_copy)) = self.early.remove(&next) {
+                self.stats.slots += 1;
+                self.stats.from_copy += u64::from(is_copy);
                 if std::mem::take(&mut self.fade_in) {
                     for (i, v) in part.iter_mut().take(96).enumerate() {
                         *v *= i as f32 / 96.0;
@@ -1442,9 +1480,16 @@ impl Sorter {
                 }
                 self.last = part.last().copied().unwrap_or(0.0);
                 out.extend(part);
-            } else if ahead(next, seq) >= COPY_AFTER as i32 {
-                // Its copy would have come by now: fade to silence of the same length, so that
-                // programs reading the time from the sound (WSJT-X) do not see it jump
+            } else if ahead(next, seq) >= hold {
+                // Neither it nor its copy came while the player could wait: fade to silence of
+                // the same length, so that programs reading the time from the sound (WSJT-X) do
+                // not see it jump
+                self.stats.slots += 1;
+                self.stats.lost += 1;
+                if self.gone.len() == 64 {
+                    self.gone.pop_front();
+                }
+                self.gone.push_back(next);
                 out.extend((0..self.len).map(|i| self.last * 0.96f32.powi(i as i32)));
                 self.last = 0.0;
                 self.fade_in = true;
@@ -1529,6 +1574,7 @@ fn session(mut conn: Conn, listener: &TcpListener, p: &BaseParts) -> Result<(), 
     let stop = Arc::new(AtomicBool::new(false));
     // However this ends, the radio goes back to receive
     let _end = EndOfSession { guard: Arc::clone(&guard), stop: Arc::clone(&stop) };
+    let (mut link_at, mut sent_link) = (Instant::now(), None::<SoundStats>);
     {
         let (token, guard, to) = (conn.token.clone(), Arc::clone(&guard), Arc::clone(&listener_at));
         thread::spawn(move || watch(&udp, peer, &token, &guard, &to, &stop));
@@ -1628,6 +1674,15 @@ fn session(mut conn: Conn, listener: &TcpListener, p: &BaseParts) -> Result<(), 
         if sent_amp.as_ref() != Some(&amp) {
             conn.send(&ToRemote::Amp(amp.clone()))?;
             sent_amp = Some(amp);
+        }
+        // How the remote's sound fares on its way here, once a second when it changed
+        if link_at.elapsed() >= Duration::from_secs(1) {
+            link_at = Instant::now();
+            let stats = guard.lock().unwrap().stats();
+            if sent_link != Some(stats) {
+                conn.send(&ToRemote::Link(stats))?;
+                sent_link = Some(stats);
+            }
         }
         let busy = p.rig.lock().unwrap().is_tx;
         let info = {
@@ -1774,6 +1829,9 @@ struct LinkShared {
     out_problem: String,
     /// When sound last arrived
     sound_at: Arc<Mutex<Option<Instant>>>,
+    /// How the sound fares: the radio's coming here, and this PC's at the base
+    sound_in: SoundStats,
+    sound_out: Option<SoundStats>,
 }
 
 /// The sound the remote sends
@@ -1818,6 +1876,8 @@ struct Ear {
     sound: AtomicBool,
     /// Something is keyed: keep telling the base
     keyed: AtomicBool,
+    /// How the radio's sound fares on its way here
+    stats: Mutex<SoundStats>,
 }
 
 /// The remote's UDP thread: knock and hand the sound that comes to the players, and tell the
@@ -1854,7 +1914,13 @@ fn hear(udp: &UdpSocket, base: SocketAddr, token: &str, players: &[Arc<Mutex<Pla
             continue;
         }
         let Some((seq, rate, part, copy)) = read_sound(v) else { continue };
-        let (sound, rate) = sorter.take(seq, rate, part, copy);
+        // (the feed to WSJT-X and VARA sets the pace: it matters most there)
+        let wait = players[1].lock().unwrap().wait_ms();
+        let (sound, rate) = sorter.take(seq, rate, part, copy, wait);
+        {
+            let p = players[1].lock().unwrap();
+            *ear.stats.lock().unwrap() = SoundStats { underruns: p.underruns, wait_ms: p.wait_ms(), ..sorter.stats };
+        }
         for p in players {
             p.lock().unwrap().push(sound.iter().copied(), rate);
         }
@@ -1884,6 +1950,12 @@ impl Link {
     /// What the base has, once it has said so
     pub fn info(&self) -> Option<BaseInfo> {
         self.shared.lock().unwrap().info.clone()
+    }
+
+    /// How the sound fares: the radio's arriving here, and this PC's arriving at the base
+    pub fn sound_stats(&self) -> (SoundStats, Option<SoundStats>) {
+        let s = self.shared.lock().unwrap();
+        (s.sound_in, s.sound_out)
     }
 
     pub fn is_connected(&self) -> bool {
@@ -2143,6 +2215,7 @@ impl Link {
         let mut queue: VecDeque<SerialCmd> = VecDeque::new();
         while running.load(Ordering::SeqCst) {
             let mut fresh = false;
+            self.shared.lock().unwrap().sound_in = *ear.0.stats.lock().unwrap();
             for (kind, body) in conn.receive()? {
                 fresh = true;
                 if kind == PIPE || kind == WSJTX {
@@ -2187,6 +2260,7 @@ impl Link {
                     ToRemote::Amp(v) => self.shared.lock().unwrap().amp = v,
                     ToRemote::Station(v) => self.shared.lock().unwrap().station = Some(*v),
                     ToRemote::Bye(why) => return Err(why),
+                    ToRemote::Link(s) => self.shared.lock().unwrap().sound_out = Some(s),
                     _ => {}
                 }
             }
@@ -2755,16 +2829,16 @@ mod tests {
         let back = COPY_AFTER as u32 - 1;
         let run = |drop: &dyn Fn(u32) -> bool| -> Vec<f32> {
             let mut s = Sorter::default();
-            (100..160).filter(|n| !drop(*n)).flat_map(|n| s.add(n, part(n), part(n - back))).collect()
+            (100..160).filter(|n| !drop(*n)).flat_map(|n| s.add(n, part(n), part(n - back), COPY_AFTER as i32)).collect()
         };
         let whole = run(&|_| false);
         assert_eq!(whole.len(), 60 * PACKET);
         assert!(whole.chunks(PACKET).zip(100..).all(|(c, n)| c == part(n)));
-        // Three in a row come back from the copies
-        assert_eq!(run(&|n| (120..123).contains(&n)), whole);
+        // As many in a row as the copy is behind come back from the copies
+        assert_eq!(run(&|n| (120..120 + back).contains(&n)), whole);
         // Out of order and twice is no matter either
         let mut s = Sorter::default();
-        let mixed: Vec<f32> = [100, 102, 101, 101, 103, 105, 104, 106].into_iter().flat_map(|n| s.add(n, part(n), part(n - back))).collect();
+        let mixed: Vec<f32> = [100, 102, 101, 101, 103, 105, 104, 106].into_iter().flat_map(|n| s.add(n, part(n), part(n - back), COPY_AFTER as i32)).collect();
         assert_eq!(mixed, whole[..7 * PACKET]);
         // Ten in a row do not, but the time is right and it fades
         let holed = run(&|n| (120..130).contains(&n));
@@ -2955,6 +3029,40 @@ mod tests {
     /// The sound at 48 kHz, 16 kHz and 8 kHz: packets of 5 ms, a third and a sixth of the bytes,
     /// and all of it arrives
     #[test]
+    fn a_late_packet_is_played_when_the_player_can_wait() {
+        // Packets of 4 samples, each holding its own number; `skip` never come, `late` come
+        // after `after`
+        let run = |wait_ms: u32, skip: &[u32], late: u32, after: u32| -> (Vec<f32>, SoundStats) {
+            let mut s = Sorter::default();
+            let part = |n: u32| vec![n as f32 + 1.0; 4];
+            let copy_of = |n: u32| n.checked_sub(COPY_AFTER as u32 - 1);
+            let mut out = Vec::new();
+            let mut send = |s: &mut Sorter, n: u32| {
+                let copy = copy_of(n).filter(|c| !skip.contains(c) && *c != late).map_or(vec![0.0; 4], part);
+                out.extend(s.take(n, 8000, part(n), copy, wait_ms).0);
+            };
+            for n in 0..40 {
+                if n != late && !skip.contains(&n) {
+                    send(&mut s, n);
+                }
+                if n == after {
+                    send(&mut s, late);
+                }
+            }
+            (out, s.stats)
+        };
+        // Packet 10 comes 40 ms late (8 packets), its copy never: with 80 ms waiting it plays
+        let (_, st) = run(80, &[10 + COPY_AFTER as u32 - 1], 10, 18);
+        assert_eq!((st.lost, st.late), (0, 0), "{:?}", st);
+        // With only 45 ms waiting, the same packet is too late: silence, then counted late
+        let (_, st) = run(45, &[10 + COPY_AFTER as u32 - 1], 10, 18);
+        assert_eq!((st.lost, st.late), (1, 1), "{:?}", st);
+        // One lost for good, but its copy came: played from the copy
+        let (_, st) = run(45, &[12], 99, 99);
+        assert_eq!((st.lost, st.from_copy), (0, 1), "{:?}", st);
+    }
+
+    #[test]
     fn the_sound_can_be_made_smaller() {
         for (low, bytes, rate) in [(0, SOUND_PACKET, 48_000), (16_000, TOKEN + 8 + 4 * 80, 32_000), (8_000, TOKEN + 8 + 4 * 40, 32_000)] {
             let here = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -2969,7 +3077,7 @@ mod tests {
                 while let Ok(n) = here.recv(&mut buf) {
                     sizes.insert(n);
                     let (seq, r, part, copy) = read_sound(&buf[..n]).expect("a sound packet");
-                    let (s, played) = sorter.take(seq, r, part, copy);
+                    let (s, played) = sorter.take(seq, r, part, copy, 45);
                     assert_eq!(played, rate);
                     got += s.len();
                     here.set_read_timeout(Some(Duration::from_millis(2))).unwrap();

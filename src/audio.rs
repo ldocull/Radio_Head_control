@@ -169,6 +169,8 @@ pub struct Player {
     pub peak: f32,
     /// Mixed in at the same volume (the speaker only)
     pub side: Sidetone,
+    /// Times it ran dry in the middle of a sound (for the link's statistics)
+    pub underruns: u64,
 }
 
 impl Default for Player {
@@ -188,6 +190,7 @@ impl Default for Player {
             volume: 1.0,
             peak: 0.0,
             side: Sidetone { pitch: 600.0, wpm: 20.0, ..Default::default() },
+            underruns: 0,
         }
     }
 }
@@ -195,6 +198,11 @@ impl Default for Player {
 impl Player {
     fn waiting(&self) -> f64 {
         self.buf.len() as f64 / self.rate as f64
+    }
+
+    /// What it keeps waiting now, ms
+    pub fn wait_ms(&self) -> u32 {
+        (self.wait * 1000.0) as u32
     }
 
     /// Nothing left to play
@@ -219,6 +227,7 @@ impl Player {
         }
         self.buf.extend(samples);
         if std::mem::take(&mut self.ran_dry) {
+            self.underruns += 1;
             // Keep more waiting from now on
             self.needs = self.needs.max(self.wait * 1.25).min(WAIT_MAX);
             self.wait = (self.wait * 1.5).min(WAIT_MAX);

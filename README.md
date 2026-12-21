@@ -519,6 +519,12 @@ VARA and the like running on the laptop.**
   (about a sixth: up to 3.6 kHz, enough for SSB and digital modes), both ways. Filtered before
   it is sent and after it arrives, so nothing folds back into the band. At full rate the sound
   takes about 1.6 Mbit/s each way, its copy against Wi-Fi losses included.
+- **Late and lost sound**: each 5 ms packet also carries a copy of the one sent 25 ms before.
+  A missing packet is waited for as long as the player's buffer can cover it (Wi-Fi often
+  delivers late rather than never), then filled from its copy, and only then with silence.
+- **Link, last 30 s** (a line on the laptop's window): for the sound received and the sound
+  transmitted, the share of 5 ms pieces lost (played as silence), late (came after that),
+  saved by their copy, how often the player ran dry, and the buffer it keeps.
 - **Spectrum** (laptop's Setup): all the pictures the base makes, 8 or 2 a second, or Off, to
   spare a slow network (each picture is up to 4 kB). With Off the deck shows instead; the sound
   is the same in every case.
