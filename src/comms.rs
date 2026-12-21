@@ -1360,6 +1360,8 @@ fn serial_worker(
                             }
                             if lcd {
                                 c.extend_from_slice(if slow_step == 1 { b"AN;PA;RA;VX;" as &[u8] } else { b"GT;BW;IS;CW;NB;IC;" });
+                            } else if slow_step == 1 && !target.is_yaesu() {
+                                c.extend_from_slice(b"PA;RA;"); // the PRE and ATT buttons
                             }
                             if slow_step == 2 {
                                 if passband {
@@ -1393,6 +1395,9 @@ fn serial_worker(
                         c.extend_from_slice(if idle_step == 0 { b"AN;PA;RA;VX;" as &[u8] } else { b"GT;BW;IS;CW;NB;IC;" });
                     } else if passband && idle_step == 1 {
                         c.extend_from_slice(PASSBAND_QUERY.as_bytes());
+                    }
+                    if !lcd && !target.is_yaesu() && idle_step == 0 {
+                        c.extend_from_slice(b"PA;RA;"); // the PRE and ATT buttons
                     }
                     c
                 };

@@ -229,6 +229,8 @@ Between the cards are the front-panel buttons:
 | SPOT | Spot tone |
 | TUNE | Click on, click off. Transmits a carrier at the PWR setting, and is always turned off when you exit the app |
 | SUB | Sub receiver on / off (needs the KRX3 sub receiver) |
+| PRE | K3 / KX3: preamp on / off, lit from the radio (a Yaesu has its preamp in SUB's place) |
+| ATT | K3 / KX3: attenuator on / off, lit from the radio (a Yaesu has its ATT under VFO B) |
 
 Under the centre buttons:
 
@@ -242,7 +244,7 @@ Under the centre buttons:
 All three light from the radio's own state, so a change made at the radio shows too. They
 are read when the radio connects, on every band or mode change, and after each click.
 
-**RF power** (the small `50.0 W` readout under SPKRS, or in that place on the other radios):
+**RF power** (the small `50.0 W` readout under ATT on the K3 / KX3; on a Yaesu right of its ATT):
 what the radio reports, read every second or two and after a band change. The K3 keeps one
 power per band, so the readout follows the band; the KX3 and the Yaesus have one for all
 bands. Scroll over it to step it like a VFO (1 W; on the KX3 0.1 W below 5 W, then 0.5 W),

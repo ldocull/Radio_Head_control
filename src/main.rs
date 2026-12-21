@@ -1183,7 +1183,8 @@ impl ElecraftP3App {
             6.0,
             egui::Stroke::new(1.0_f32, if held { amber } else if resp.hovered() { ui.visuals().widgets.hovered.fg_stroke.color } else { egui::Color32::from_gray(if dark { 70 } else { 170 }) }),
         );
-        let digits = shown.map_or("--.-".to_string(), |w| format!("{:4.1}", w));
+        // (100 W and over without its tenth: it would not fit)
+        let digits = shown.map_or("--.-".to_string(), |w| if w >= 99.95 { format!("{:.0}", w) } else { format!("{:4.1}", w) });
         let color = if shown.is_none() {
             ui.visuals().weak_text_color()
         } else if held {
@@ -4747,11 +4748,13 @@ impl ElecraftP3App {
 
     /// The width of the top row: the VFO cards and the buttons between and beside them.
     fn top_group_w(&self, gap: f32) -> f32 {
-        // (The KX3 has no SPKRS menu entry, so its last column holds only the power
-        // readout; a Yaesu has no MIC / LINE either.)
+        // MIC, four centre columns (the 4th: PRE, ATT, power) and SPKRS on a K3; the KX3
+        // has no SPKRS menu entry; a Yaesu has three centre columns, no MIC / LINE, and its
+        // ATT and power readout under VFO B.
         let pills = match self.config.radio {
-            Radio::K3 | Radio::KX3 => 5.0,
-            Radio::FT710 | Radio::FT891 => 4.0,
+            Radio::K3 => 6.0,
+            Radio::KX3 => 5.0,
+            Radio::FT710 | Radio::FT891 => 3.0,
         };
         2.0 * widgets::VFO_CARD_W + pills * widgets::PILL_W + (pills + 1.0) * gap
     }
@@ -6943,6 +6946,16 @@ impl eframe::App for ElecraftP3App {
                             {
                                 self.send_cat(&format!("SWH{};FT;FR;", sw.split));
                             }
+                            // K3 / KX3: preamp on / off (a Yaesu has its own in SUB's place)
+                            if !yaesu {
+                                let on = self.rig_state.lock().unwrap().preamp;
+                                if widgets::pill_button(ui, "PRE", on == Some(true), "Preamp on / off, lit from the radio's own state")
+                                    .clicked()
+                                {
+                                    self.rig_state.lock().unwrap().preamp = Some(on != Some(true));
+                                    self.send_cat(if on == Some(true) { "PA0;PA;" } else { "PA1;PA;" });
+                                }
+                            }
                         });
 
                         // Row 2: SPOT, TUNE, SUB
@@ -7012,6 +7025,16 @@ impl eframe::App for ElecraftP3App {
                             {
                                 self.send_cat(if self.sub_on { "SB0;SB;" } else { "SB1;SB;" });
                             }
+                            // K3 / KX3: attenuator on / off (a Yaesu has its own under VFO B)
+                            if !yaesu {
+                                let on = self.rig_state.lock().unwrap().atten;
+                                if widgets::pill_button(ui, "ATT", on == Some(true), "Attenuator on / off, lit from the radio's own state")
+                                    .clicked()
+                                {
+                                    self.rig_state.lock().unwrap().atten = Some(on != Some(true));
+                                    self.send_cat(if on == Some(true) { "RA00;RA;" } else { "RA01;RA;" });
+                                }
+                            }
                         });
                     })
                     .response
@@ -7046,9 +7069,6 @@ impl eframe::App for ElecraftP3App {
 
                     // Speakers: 1 or 2. Not highlighted: the K3 cannot report the setting, so
                     // the app only knows what it last sent.
-                    // SPKRS (K3), with the RF power readout under it
-                    ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
                     let two = self.config.two_speakers;
                     if k3 && widgets::pill_button(
                         ui,
@@ -7067,8 +7087,6 @@ impl eframe::App for ElecraftP3App {
                     {
                         self.set_two_speakers(two != Some(true));
                     }
-                    self.power_readout(ui, ctx);
-                    });
 
                     // The compass, at the right edge (drawn over this row and those under it).
                     // In a window too narrow for that, after the rest.
@@ -7110,12 +7128,16 @@ impl eframe::App for ElecraftP3App {
                 if self.config.radio.is_yaesu() {
                     buttons.max += ui.spacing().item_spacing.x + ATT_W;
                 }
+                // and the RF power readout after them (K3 / KX3: under ATT; Yaesu: right of
+                // its ATT)
+                buttons.max += ui.spacing().item_spacing.x + widgets::PILL_W;
                 let mut btn_ui = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(egui::Rect::from_x_y_ranges(buttons, row.y_range()))
                         .layout(egui::Layout::left_to_right(egui::Align::Center)),
                 );
                 self.noise_buttons(&mut btn_ui);
+                self.power_readout(&mut btn_ui, ctx);
             }
 
             ui.add_space(2.0);
