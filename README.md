@@ -522,6 +522,9 @@ VARA and the like running on the laptop.**
 - **Late and lost sound**: each 5 ms packet also carries a copy of the one sent 25 ms before.
   A missing packet is waited for as long as the player's buffer can cover it (Wi-Fi often
   delivers late rather than never), then filled from its copy, and only then with silence.
+- **Minimized**, the laptop asks the base for no spectrum, meters or LCD, so the sound has
+  the network to itself; they come back with the window. Sound, CAT, decoded CW and PTT go
+  on as before.
 - **Link, last 30 s** (a line on the laptop's window): for the sound received and the sound
   transmitted, the share of 5 ms pieces lost (played as silence), late (came after that),
   saved by their copy, how often the player ran dry, and the buffer it keeps.

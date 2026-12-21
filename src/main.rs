@@ -334,6 +334,8 @@ struct ElecraftP3App {
     // Two PCs (remote.rs): the link to the base when this is the remote; sharing this PC's
     // radio when this is the base, and what its remote last wanted read from the radio
     link: remote::Link,
+    /// The window is minimized
+    minimized: bool,
     /// The link's sound counts a second apart, for the last 30 s
     link_history: std::collections::VecDeque<(Instant, remote::SoundStats, Option<remote::SoundStats>)>,
     // The base's sound at the remote: on the speaker, and to programs such as WSJT-X
@@ -625,6 +627,7 @@ impl ElecraftP3App {
             active_span_label: "100K".to_string(),
             iq,
             link,
+            minimized: false,
             link_history: Default::default(),
             speaker,
             feed,
@@ -1573,16 +1576,19 @@ impl ElecraftP3App {
             if self.link.is_connected() && self.link.info().is_some_and(|i| self.config.follow_base(&i)) {
                 self.apply_p3_present();
             }
+            // Minimized, nothing is drawn: no spectrum, meters or LCD over the network, so the
+            // sound has it to itself (they come back with the window)
+            let shown = !self.minimized;
             self.link.set_wants(remote::Wants {
-                meters: self.config.meters_polled(),
-                lcd: self.config.lcd_shown(),
-                passband: self.config.iq_active(),
+                meters: shown && self.config.meters_polled(),
+                lcd: shown && self.config.lcd_shown(),
+                passband: shown && self.config.iq_active(),
                 cw_decode: self.config.cw_decode_enabled,
                 sound: !self.config.remote_mute || !self.config.remote_feed.is_empty(),
                 station: self.station.is_open(),
                 half_span: self.span_hz,
                 on_b: self.tune_target == TuneTarget::B,
-                no_spectrum: self.config.remote_spectrum == 0,
+                no_spectrum: !shown || self.config.remote_spectrum == 0,
                 spectrum_ms: 1000 / self.config.remote_spectrum.max(1),
                 sound_rate: self.config.remote_sound_rate,
             });
@@ -6808,6 +6814,8 @@ impl eframe::App for ElecraftP3App {
         // The view drawn below may lower this (LCD alone)
         self.min_win_h = MIN_WIN_H;
 
+        // Minimized: the laptop asks the base for less (see remote_frame)
+        self.minimized = ctx.input(|i| i.viewport().minimized == Some(true));
         // Capture live window position & size so they persist reliably on exit
         ctx.input(|i| {
             if i.viewport().minimized == Some(true) {
