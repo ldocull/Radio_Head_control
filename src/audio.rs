@@ -38,16 +38,6 @@ fn read_once(
     block: &mut impl FnMut(&[f32], u32),
 ) -> Result<(), String> {
     let host = cpal::default_host();
-    // What a sound output plays (Windows records it as it goes out)
-    if let Some(out) = name.strip_prefix(PLAYED_ON) {
-        let device = host
-            .output_devices()
-            .map_err(|e| e.to_string())?
-            .find(|d| d.name().is_ok_and(|n| n == out))
-            .ok_or_else(|| format!("sound output \"{}\" not found", out))?;
-        let config = device.default_output_config().map_err(|e| e.to_string())?;
-        return read_from(&device, &config, out, true, running, status, block);
-    }
     let device = if name.is_empty() {
         host.default_input_device().ok_or("this PC has no sound input")?
     } else {
@@ -57,25 +47,9 @@ fn read_once(
             .ok_or_else(|| format!("sound input \"{}\" not found", name))?
     };
     let config = device.default_input_config().map_err(|e| e.to_string())?;
-    read_from(&device, &config, name, false, running, status, block)
-}
-
-/// Read a sound output's own sound instead of an input: `read_input(&format!("{}{}",
-/// PLAYED_ON, output), ...)`. Windows only (elsewhere the output cannot be opened so).
-pub const PLAYED_ON: &str = "played on: ";
-
-fn read_from(
-    device: &cpal::Device,
-    config: &cpal::SupportedStreamConfig,
-    name: &str,
-    played: bool,
-    running: &AtomicBool,
-    status: &mut impl FnMut(String, bool),
-    block: &mut impl FnMut(&[f32], u32),
-) -> Result<(), String> {
     let rate = config.sample_rate().0;
     let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(64);
-    let stream = iq::build_stream(device, config, tx)?;
+    let stream = iq::build_stream(&device, &config, tx)?;
     stream.play().map_err(|e| e.to_string())?;
     let mut heard = false;
     while running.load(Ordering::SeqCst) {
@@ -89,8 +63,6 @@ fn read_from(
                 let mono: Vec<f32> = pairs.chunks_exact(2).map(|p| (p[0] + p[1]) / 2.0).collect();
                 block(&mono, rate);
             }
-            // (an output sends nothing while nothing plays on it)
-            Err(mpsc::RecvTimeoutError::Timeout) if played => {}
             Err(_) => return Err(format!("no sound coming from \"{}\"", name)),
         }
     }

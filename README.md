@@ -722,10 +722,7 @@ near 20.6 MHz from folding onto the display.
 
 - **Sound to this PC** (Setup, under Radio and video, per rig): plays **Sound from the
   radio** on this PC's speaker or headphones, in transmit too: the radio's sidetone and MON come
-  through as the radio puts them out (set them there), so QSK works as on the radio.
-  **monitor** beside it (Windows) plays what WSJT-X, VarAC and the like send to the radio,
-  while it transmits: it is recorded from **Sound to the radio**, so pick there the output
-  those programs use (a DigiRig's, say). All the way left is off. Volume and
+  through as the radio puts them out (set them there), so QSK works as on the radio. Volume and
   **Mute** sit in the bottom bar. The output that feeds the radio is never offered.
 - **crash.log**: if the program fails, what went wrong and where is added to `crash.log`
   beside the settings file (on Windows the folder the program runs from, next to
