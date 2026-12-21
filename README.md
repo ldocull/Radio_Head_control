@@ -720,6 +720,10 @@ near 20.6 MHz from folding onto the display.
 
 ### Other
 
+- **KPA500 window**: its own window, like Antennas (the AMP button opens it). It can go to
+  another screen and opens where it was last, unless that screen is gone.
+- **Gather windows** (Setup, beside Apply & Save): brings this window, Antennas and the
+  KPA500 window to the top left of the main screen, for one lost on a screen no longer there.
 - **Sound to this PC** (Setup, under Radio and video, per rig): plays **Sound from the
   radio** on this PC's speaker or headphones, in transmit too: the radio's sidetone and MON come
   through as the radio puts them out (set them there), so QSK works as on the radio. Volume and

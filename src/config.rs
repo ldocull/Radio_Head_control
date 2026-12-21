@@ -147,6 +147,9 @@ pub struct AppConfig {
     pub amp_ptt_ble: bool,
     /// The most drive the KPA500 gets in operate, and the GPA100 while in use, watts
     /// (power.rs holds every power command to it)
+    /// Where the KPA500 window was last (screen position)
+    #[serde(default)]
+    pub kpa_window_pos: Option<[f32; 2]>,
     #[serde(default = "default_kpa_drive")]
     pub kpa_drive: f32,
     #[serde(default = "default_gpa_drive")]
@@ -572,6 +575,7 @@ impl Default for AppConfig {
             amp_enabled: false,
             amp_address: None,
             amp_ptt_ble: false,
+            kpa_window_pos: None,
             kpa_drive: 24.0,
             gpa_drive: 5.0,
             n3fjp_enabled: false,

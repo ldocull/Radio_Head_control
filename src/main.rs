@@ -1292,13 +1292,26 @@ impl ElecraftP3App {
         );
         let mut open = true;
         let mut ask = None;
-        egui::Window::new(if self.config.remote_on { "KPA500 in the shack" } else { "KPA500" })
-            .id(egui::Id::new("kpa500_window"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_pos(ctx.screen_rect().center() - egui::vec2(170.0, 100.0))
-            .show(ctx, |ui| {
+        // Its own window, like Antennas: it can go to another screen, and opens where it was
+        let title = if self.config.remote_on { "KPA500 in the shack" } else { "KPA500" };
+        let mut builder = egui::ViewportBuilder::default()
+            .with_title(title)
+            .with_inner_size([340.0, 125.0])
+            .with_resizable(false)
+            .with_window_level(if self.config.stay_on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal });
+        // (unless that is off the screen now: a monitor unplugged)
+        if let Some([x, y]) = self.config.kpa_window_pos.filter(|p| platform::window_place_visible(p[0], p[1])) {
+            builder = builder.with_position([x, y]);
+        }
+        let mut place = None;
+        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("kpa500_window"), builder, |ctx, class| {
+            if ctx.input(|i| i.viewport().close_requested()) {
+                open = false;
+            }
+            place = ctx.input(|i| {
+                (i.viewport().minimized != Some(true)).then_some(i.viewport().outer_rect).flatten().map(|r| r.min)
+            });
+            let body = |ui: &mut egui::Ui| {
                 ui.set_width(320.0);
                 ui.horizontal(|ui| {
                     let button = |text: &str, lit: bool, color: egui::Color32| {
@@ -1357,11 +1370,35 @@ impl ElecraftP3App {
                     ui.label(egui::RichText::new(&v.note).color(amber));
                 }
                 ui.label(egui::RichText::new(&v.status).small().weak());
-            });
+            };
+            if class == egui::ViewportClass::Immediate {
+                egui::CentralPanel::default().show(ctx, body);
+            } else {
+                // Backend without multi-window support: a panel in the main window
+                egui::Window::new(title).id(egui::Id::new("kpa500_window")).open(&mut open).collapsible(false).resizable(false).show(ctx, body);
+            }
+        });
+        if let Some(p) = place {
+            self.config.kpa_window_pos = Some([p.x, p.y]);
+        }
+        if !open {
+            self.config.save();
+        }
         if let Some(a) = ask {
             self.kpa_ask(a);
         }
         self.kpa_open &= open;
+    }
+
+    /// Every window of this program to the top left of the main screen, a little apart
+    fn gather_windows(&mut self, ctx: &egui::Context) {
+        let at = |x: f32, y: f32| egui::ViewportCommand::OuterPosition(egui::pos2(x, y));
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, at(40.0, 40.0));
+        ctx.send_viewport_cmd_to(egui::ViewportId::from_hash_of("wr9r_station_window"), at(120.0, 120.0));
+        ctx.send_viewport_cmd_to(egui::ViewportId::from_hash_of("kpa500_window"), at(200.0, 200.0));
+        (self.config.window_x, self.config.window_y) = (40.0, 40.0);
+        self.config.kpa_window_pos = Some([200.0, 200.0]);
+        self.config.save();
     }
 
     /// Setup: the KPA500's COM port
@@ -3335,6 +3372,7 @@ impl ElecraftP3App {
                                 self.cw_decode_setup(ui);
                             });
                         ui.add_space(4.0);
+                        ui.horizontal(|ui| {
                         if ui.button("Apply & Save").clicked() {
                             self.config.save();
                             if self.config.iq_active() {
@@ -3346,6 +3384,17 @@ impl ElecraftP3App {
                                 .serial_tx
                                 .send(SerialCmd::Reconnect(self.config.cat_target()));
                         }
+                        if ui
+                            .button("Gather windows")
+                            .on_hover_text(
+                                "Brings this window, Antennas and the KPA500 window to the top left of the \
+                                 main screen: for when one is lost on a screen no longer there.",
+                            )
+                            .clicked()
+                        {
+                            self.gather_windows(ctx);
+                        }
+                        });
 
                         // N3FJP under Radio and video; narrow, so its text (and the
                         // separator) cannot widen the window
@@ -7339,6 +7388,9 @@ impl eframe::App for ElecraftP3App {
                         let text = egui::RichText::new(" AMP ").color(if self.kpa_open { egui::Color32::WHITE } else { color });
                         if ui.selectable_label(self.kpa_open, text).on_hover_text(tip).clicked() {
                             self.kpa_open = !self.kpa_open;
+                            if !self.kpa_open {
+                                self.config.save(); // (where its window was)
+                            }
                         }
                     }
                     let amp_on = self.config.amp_enabled;
