@@ -344,6 +344,11 @@ struct ElecraftP3App {
     /// At the shack: the radio's sound on this PC's speaker (pc_speaker), and what reads it
     pc_out: audio::Output,
     pc_in: Option<(String, remote::SoundJob)>,
+    /// and what the programs here send to the radio ("Sound to the radio"), heard while it
+    /// transmits, at the monitor level
+    pc_mon: audio::Output,
+    pc_mon_in: Option<(String, remote::SoundJob)>,
+    pc_tx: Arc<AtomicBool>,
     // The PTT button at the remote is on; the space bar must be let go first (the base ended
     // what it keyed)
     ptt_click: bool,
@@ -629,6 +634,9 @@ impl ElecraftP3App {
             radio_out: Default::default(),
             pc_out: Default::default(),
             pc_in: None,
+            pc_mon: Default::default(),
+            pc_mon_in: None,
+            pc_tx: Arc::new(AtomicBool::new(false)),
             ptt_click: false,
             space_dead: Default::default(),
             out_devices: Vec::new(),
@@ -2682,6 +2690,8 @@ impl ElecraftP3App {
         if !on {
             self.pc_out.set(None);
             self.pc_in = None;
+            self.pc_mon.set(None);
+            self.pc_mon_in = None;
             return;
         }
         let speaker = if c.pc_speaker == DEFAULT_SPEAKER { String::new() } else { c.pc_speaker.clone() };
@@ -2696,6 +2706,32 @@ impl ElecraftP3App {
         }
         let volume = if self.config.remote_mute { 0.0 } else { self.config.remote_volume };
         self.pc_out.player.lock().unwrap().volume = volume;
+
+        // The monitor: what WSJT-X, VarAC and the like play into the radio's sound output,
+        // recorded from that output (Windows can) while the radio transmits
+        let c = &self.config;
+        let monitor = cfg!(windows) && c.remote_monitor > 0.0 && !c.radio_sound_out.is_empty();
+        if !monitor {
+            self.pc_mon.set(None);
+            self.pc_mon_in = None;
+            return;
+        }
+        self.pc_mon.set(Some(&speaker));
+        let source = format!("{}{}", audio::PLAYED_ON, c.radio_sound_out);
+        if self.pc_mon_in.as_ref().is_none_or(|(d, _)| *d != source) {
+            let (player, tx) = (Arc::clone(&self.pc_mon.player), Arc::clone(&self.pc_tx));
+            let job = remote::SoundJob::start(&source, move |block, rate| {
+                let mut p = player.lock().unwrap();
+                if tx.load(Ordering::Relaxed) {
+                    p.push(block.iter().copied(), rate);
+                } else {
+                    p.clear();
+                }
+            });
+            self.pc_mon_in = Some((source, job));
+        }
+        self.pc_tx.store(self.rig_state.lock().unwrap().is_tx, Ordering::Relaxed);
+        self.pc_mon.player.lock().unwrap().volume = self.config.remote_monitor * self.config.remote_monitor;
     }
 
     /// Setup: where the radio's sound is played on this PC
@@ -2729,6 +2765,22 @@ impl ElecraftP3App {
             );
         if was != self.config.pc_speaker {
             self.config.save();
+        }
+        if !self.config.pc_speaker.is_empty() && cfg!(windows) {
+            ui.label("monitor");
+            ui.scope(|ui| {
+                ui.spacing_mut().slider_width = 70.0;
+                let r = ui
+                    .add(egui::Slider::new(&mut self.config.remote_monitor, 0.0..=1.0).show_value(false))
+                    .on_hover_text(
+                        "Hear here what WSJT-X, VarAC and the like send to the radio, while it transmits. \
+                         It is taken from \"Sound to the radio\": pick there the output those programs \
+                         use (a DigiRig's, say). All the way left is off.",
+                    );
+                if r.drag_stopped() || r.lost_focus() {
+                    self.config.save();
+                }
+            });
         }
         let p = self.pc_out.problem();
         if !p.is_empty() && !self.config.pc_speaker.is_empty() {
