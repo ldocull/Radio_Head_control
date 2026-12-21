@@ -628,6 +628,16 @@ fn sound_token(password: &str, base: &str, remote: &str) -> String {
     proof(password, "sound", base, remote)[..TOKEN].to_string()
 }
 
+/// A network error as text, without asking Windows for its own wording: on Larry's laptop,
+/// formatting a socket error crashed the program inside Rust's error formatting (Dec 21,
+/// crash.log). The kind and Windows' error number say the same.
+fn io_text(e: &std::io::Error) -> String {
+    match e.raw_os_error() {
+        Some(code) => format!("{:?} (os error {})", e.kind(), code),
+        None => format!("{:?}", e.kind()),
+    }
+}
+
 struct Conn {
     sock: TcpStream,
     buf: Vec<u8>,
@@ -652,7 +662,7 @@ impl Conn {
         v.push(kind);
         v.extend(body);
         self.spoke = Instant::now();
-        self.sock.write_all(&v).map_err(|e| e.to_string())
+        self.sock.write_all(&v).map_err(|e| io_text(&e))
     }
 
     fn send(&mut self, msg: &impl Serialize) -> Result<(), String> {
@@ -669,7 +679,7 @@ impl Conn {
                 self.heard = Instant::now();
             }
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(io_text(&e)),
         }
         if self.heard.elapsed() > GONE {
             return Err("no answer".into());
@@ -1289,7 +1299,7 @@ fn serve(listener: &TcpListener, p: &BaseParts) {
 
 /// Check the password. A wrong one costs a second, so guessing is hopeless.
 fn greet(sock: TcpStream, from: SocketAddr, p: &BaseParts) -> Result<(Conn, String), String> {
-    let mut conn = Conn::new(sock).map_err(|e| e.to_string())?;
+    let mut conn = Conn::new(sock).map_err(|e| io_text(&e))?;
     let mine = nonce()?;
     conn.send(&ToRemote::Hello { proto: PROTO, version: crate::config::VERSION.into(), nonce: mine.clone() })?;
     let ToBase::Login { proto, name, nonce, proof: theirs } = conn.expect(&p.running)? else {
@@ -1563,14 +1573,14 @@ fn session(mut conn: Conn, listener: &TcpListener, p: &BaseParts) -> Result<(), 
     let (mut last_seq, mut sent, mut got) = (None, 0u64, 0u64);
     let mut last_pic = Instant::now() - Duration::from_secs(1);
     let mut rate = 0;
-    let peer = conn.sock.peer_addr().map_err(|e| e.to_string())?.ip();
+    let peer = conn.sock.peer_addr().map_err(|e| io_text(&e))?.ip();
     let mut sound: Option<SoundJob> = None;
     let mut logger = LoggerBase::new();
     let (quiet, mut own_tx) = (Arc::new(AtomicBool::new(false)), None::<Instant>);
     let low = Arc::new(AtomicU32::new(0));
     let guard = Arc::new(Mutex::new(Guard::new(p.tx.clone(), Arc::clone(&p.radio_out), p.tuner.clone(), p.amp.clone())));
     let listener_at: Listener = Arc::default();
-    let udp = p.udp.try_clone().map_err(|e| e.to_string())?;
+    let udp = p.udp.try_clone().map_err(|e| io_text(&e))?;
     let stop = Arc::new(AtomicBool::new(false));
     // However this ends, the radio goes back to receive
     let _end = EndOfSession { guard: Arc::clone(&guard), stop: Arc::clone(&stop) };
@@ -2137,7 +2147,7 @@ impl Link {
             ErrorKind::ConnectionRefused => "not sharing (check the port there)".to_string(),
             _ => "does not answer (is it on, and is its firewall letting this in?)".to_string(),
         })?;
-        let mut conn = Conn::new(sock).map_err(|e| e.to_string())?;
+        let mut conn = Conn::new(sock).map_err(|e| io_text(&e))?;
         let theirs = match conn.expect(running)? {
             ToRemote::Hello { proto: PROTO, nonce, .. } => nonce,
             ToRemote::Hello { version, .. } => return Err(format!("runs {}: both PCs need the same version", version)),
@@ -2163,11 +2173,11 @@ impl Link {
         let low = Arc::clone(&self.low);
         let sound_at = Arc::clone(&self.shared.lock().unwrap().sound_at);
         let ear = StopOnDrop(Arc::default());
-        let udp = UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
-        udp.set_read_timeout(Some(Duration::from_millis(20))).map_err(|e| e.to_string())?;
+        let udp = UdpSocket::bind("0.0.0.0:0").map_err(|e| io_text(&e))?;
+        udp.set_read_timeout(Some(Duration::from_millis(20))).map_err(|e| io_text(&e))?;
         {
             let (players, flags, token) = (self.players.clone(), Arc::clone(&ear.0), token.clone());
-            let udp = udp.try_clone().map_err(|e| e.to_string())?;
+            let udp = udp.try_clone().map_err(|e| io_text(&e))?;
             thread::spawn(move || hear(&udp, addr, &token, &players, &sound_at, &flags));
         }
         // Reads a sound input and sends it while `gate` is open
@@ -3028,6 +3038,13 @@ mod tests {
 
     /// The sound at 48 kHz, 16 kHz and 8 kHz: packets of 5 ms, a third and a sixth of the bytes,
     /// and all of it arrives
+    #[test]
+    fn network_errors_as_text() {
+        let e = std::io::Error::from_raw_os_error(110);
+        assert!(io_text(&e).ends_with("(os error 110)"), "{}", io_text(&e));
+        assert_eq!(io_text(&std::io::Error::from(ErrorKind::TimedOut)), "TimedOut");
+    }
+
     #[test]
     fn a_late_packet_is_played_when_the_player_can_wait() {
         // Packets of 4 samples, each holding its own number; `skip` never come, `late` come

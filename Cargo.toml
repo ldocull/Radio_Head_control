@@ -62,3 +62,9 @@ assets = [
     ["packaging/linux/radio_head.png", "usr/share/icons/hicolor/128x128/apps/", "644"],
     ["README.md", "usr/share/doc/radio-head-control/README.md", "644"],
 ]
+
+# Line tables (in the .pdb on Windows, a separate file on Linux): a crash in crash.log then
+# names the source line. No effect on speed.
+[profile.release]
+debug = "line-tables-only"
+split-debuginfo = "packed"
