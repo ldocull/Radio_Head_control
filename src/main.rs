@@ -2631,15 +2631,39 @@ impl ElecraftP3App {
                 self.config.save();
             }
         });
+        ui.label(
+            egui::RichText::new("The remote hears \"Sound from the radio\" and talks through \"Sound to the radio\", both under Radio and video, at left.")
+                .small()
+                .weak(),
+        );
+        if self.base.is_running() {
+            let c = &self.config;
+            let missing = match (c.cw_audio_in.is_empty(), c.share_tx && c.radio_sound_out.is_empty()) {
+                (true, true) => "No sound is picked: the remote hears nothing, and sends only TUNE and CW",
+                (true, false) => "No sound from the radio is picked: the remote hears nothing",
+                (false, true) => "No sound to the radio is picked: the remote sends only TUNE and CW",
+                (false, false) => "",
+            };
+            if !missing.is_empty() {
+                ui.label(egui::RichText::new(format!("\u{26a0} {}", missing)).small().color(egui::Color32::from_rgb(230, 150, 40)));
+            }
+        }
+        let (status, ok) = self.base.status();
+        let color = if ok { egui::Color32::from_rgb(60, 190, 110) } else { egui::Color32::from_rgb(230, 70, 70) };
+        if self.base.is_running() {
+            let at = remote::my_address().map_or(String::new(), |ip| format!("   |   this PC is {}", ip));
+            status_line(ui, color, &format!("{}{}", status, at));
+        } else if !status.is_empty() {
+            status_line(ui, color, &status);
+        }
+    }
+
+    /// The sound output that feeds the radio (the remote's voice, its programs)
+    fn radio_out_pick(&mut self, ui: &mut egui::Ui) {
         if self.out_devices.is_empty() {
             self.out_devices = audio::output_devices();
         }
         ui.horizontal(|ui| {
-            ui.label("Sound from the radio:");
-            self.radio_sound_pick(ui);
-        });
-        ui.horizontal(|ui| {
-            ui.label("Sound to the radio:");
             let none = "None (TUNE and CW only)";
             let was = self.config.radio_sound_out.clone();
             egui::ComboBox::from_id_salt("radio_out_combo")
@@ -2662,26 +2686,6 @@ impl ElecraftP3App {
                 self.config.save();
             }
         });
-        if self.base.is_running() {
-            let c = &self.config;
-            let missing = match (c.cw_audio_in.is_empty(), c.share_tx && c.radio_sound_out.is_empty()) {
-                (true, true) => "No sound is picked: the remote hears nothing, and sends only TUNE and CW",
-                (true, false) => "No sound from the radio is picked: the remote hears nothing",
-                (false, true) => "No sound to the radio is picked: the remote sends only TUNE and CW",
-                (false, false) => "",
-            };
-            if !missing.is_empty() {
-                ui.label(egui::RichText::new(format!("\u{26a0} {}", missing)).small().color(egui::Color32::from_rgb(230, 150, 40)));
-            }
-        }
-        let (status, ok) = self.base.status();
-        let color = if ok { egui::Color32::from_rgb(60, 190, 110) } else { egui::Color32::from_rgb(230, 70, 70) };
-        if self.base.is_running() {
-            let at = remote::my_address().map_or(String::new(), |ip| format!("   |   this PC is {}", ip));
-            status_line(ui, color, &format!("{}{}", status, at));
-        } else if !status.is_empty() {
-            status_line(ui, color, &status);
-        }
     }
 
     /// Setup window: radio serial port, video source and the optional Hamlib server.
@@ -5467,18 +5471,26 @@ impl ElecraftP3App {
 
     /// Setup's rows for the CW decoder: the sound it listens to, and how loud that is.
     fn cw_decode_setup(&mut self, ui: &mut egui::Ui) {
+        // The radio's sounds, picked here only (the remote uses them too)
+        if !self.config.remote_on {
+            ui.label("Sound from the radio:");
+            self.radio_sound_pick(ui);
+            ui.end_row();
+            ui.label("Sound to the radio:");
+            self.radio_out_pick(ui);
+            ui.end_row();
+        }
         ui.label("CW decode:");
-        // (picked in one place only, with the sound to the radio)
         ui.scope(|ui| {
             ui.set_max_width(280.0);
             let from = match (self.config.cw_audio_in.as_str(), self.config.radio.is_yaesu(), self.config.remote_on) {
                 (_, _, true) => "from the shack PC".to_string(),
-                ("", true, _) => "off: pick Sound from the radio, at right".to_string(),
+                ("", true, _) => "off: pick Sound from the radio, above".to_string(),
                 ("", false, _) => "the radio's own decoder".to_string(),
                 (d, ..) => format!("by ear, from {}", d),
             };
             ui.label(egui::RichText::new(from).weak())
-                .on_hover_text("It listens to \"Sound from the radio\", in the Remote section at right");
+                .on_hover_text("It listens to \"Sound from the radio\", above. With None, a K3 or KX3 shows its own decoder's text: turn on text decode (TEXT DEC) at the radio.");
         });
         ui.end_row();
 
@@ -8483,8 +8495,29 @@ fn keep_crash_log() {
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(append).write(true).truncate(!append).open(&path) {
             let _ = std::io::Write::write_all(&mut f, entry.as_bytes());
         }
-        before(info);
+        // (On Windows that would only write it again: stderr goes to the same file)
+        if !cfg!(windows) {
+            before(info);
+        }
     }));
+    // Windows: the program has no console, so what would go to stderr is lost. That
+    // includes the one line written when it is stopped without a panic (out of memory, a
+    // stack overflow): send it to crash.log too.
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::IntoRawHandle;
+        extern "system" {
+            fn SetStdHandle(which: u32, handle: *mut std::ffi::c_void) -> i32;
+        }
+        const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+        let path = platform::config_write_path("crash.log");
+        if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            // The handle stays open for as long as the program runs
+            unsafe {
+                SetStdHandle(STD_ERROR_HANDLE, f.into_raw_handle());
+            }
+        }
+    }
 }
 
 fn main() -> eframe::Result<()> {
