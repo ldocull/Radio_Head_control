@@ -488,7 +488,7 @@ VARA and the like running on the laptop.**
 - Span, deck, levels and markers are the laptop's own, except an FT-710's span, which is the
   radio's. Both PCs can tune at any time.
 - CW is decoded at the base, and shown at both.
-- **Sound:** pick **Sound from the radio** under **Remote** in Setup at the base (CW decode listens to it too; each saved rig has its own). The
+- **Sound:** pick **Sound from the radio** under **Radio and video** in Setup at the base (CW decode listens to it too; each saved rig has its own). The
   laptop plays it on its default output or another **Speaker**; **Mute** and the volume are at the
   bottom of its window. **Sound to WSJT-X** sends a second copy, at full level and also while
   muted, into a virtual audio cable for a program on the laptop. It is a little
@@ -532,7 +532,7 @@ VARA and the like running on the laptop.**
 - **KPA500:** the laptop's **AMP** button opens the base's amplifier: OPER and STBY, power, SWR,
   temperature and faults. The base puts it in standby when the watchdog had to unkey the radio, and
   when the laptop goes while it is using the amplifier (it put it in OPER, or transmitted with it).
-- **Voice:** at the base, under **Remote** in Setup, pick **Sound to the radio** (the output WSJT-X
+- **Voice:** at the base, under **Radio and video** in Setup, pick **Sound to the radio** (the output WSJT-X
   uses there; on an FT-710 *USB Audio CODEC*). In LSB, USB, AM and FM the laptop then has a **PTT**
   button: click to talk, click again to stop. With **SPACE talks** ticked, hold the space bar
   instead; it does nothing while a box is being typed in or another window is in front. Set
@@ -729,7 +729,7 @@ near 20.6 MHz from folding onto the display.
   turned off (no `TB;` polling) and the text is cleared; back in CW the line returns, and
   the decoder comes back on if it was on before.
   - The app decodes CW itself, from the radio's received audio, on any radio. In **Setup**,
-    under **Remote**, **Sound from the radio**, pick the sound
+    under **Radio and video**, **Sound from the radio**, pick the sound
     input that carries the radio's audio: on an FT-710 the one its USB cable brings (usually
     *USB Audio CODEC*), on an FT-891, K3 or KX3 the one its interface or cable is on. The
     level shows below it while CW Decode is on in CW. With no input picked, a K3 or KX3 shows
