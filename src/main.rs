@@ -8443,7 +8443,52 @@ fn load_window_icon() -> Option<egui::IconData> {
     })
 }
 
+/// A date and time (UTC) for the crash log, without a date library
+fn utc_now() -> String {
+    utc_at(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) as i64)
+}
+
+fn utc_at(s: i64) -> String {
+    let (days, rest) = (s.div_euclid(86400), s.rem_euclid(86400));
+    // Days since 1970 to a civil date (Howard Hinnant's algorithm)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{}-{:02}-{:02} {:02}:{:02}:{:02} UTC", y, m, d, rest / 3600, rest / 60 % 60, rest % 60)
+}
+
+/// Every panic, in any thread, is added to crash.log beside the settings file: on Windows
+/// the program has no console, so the message would otherwise be lost.
+fn keep_crash_log() {
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current().name().unwrap_or("unnamed").to_string();
+        let entry = format!(
+            "{}  {}  thread '{}'\n{}\n{}\n\n",
+            utc_now(),
+            VERSION,
+            thread,
+            info,
+            std::backtrace::Backtrace::force_capture()
+        );
+        let path = platform::config_write_path("crash.log");
+        // Kept small: a file over 1 MB starts again
+        let append = std::fs::metadata(&path).map_or(true, |m| m.len() < 1_000_000);
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(append).write(true).truncate(!append).open(&path) {
+            let _ = std::io::Write::write_all(&mut f, entry.as_bytes());
+        }
+        before(info);
+    }));
+}
+
 fn main() -> eframe::Result<()> {
+    keep_crash_log();
     let config = AppConfig::load();
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([
@@ -8472,4 +8517,14 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| Ok(Box::new(ElecraftP3App::new(cc, config)))),
     )
+}
+
+#[cfg(test)]
+mod crash_log_tests {
+    #[test]
+    fn dates_for_the_crash_log() {
+        assert_eq!(super::utc_at(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(super::utc_at(1_798_243_200 + 3_723), "2026-12-26 01:02:03 UTC");
+        assert_eq!(super::utc_at(951_782_400), "2000-02-29 00:00:00 UTC");
+    }
 }

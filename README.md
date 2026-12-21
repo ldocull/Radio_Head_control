@@ -720,6 +720,10 @@ near 20.6 MHz from folding onto the display.
 
 ### Other
 
+- **crash.log**: if the program fails, what went wrong and where is added to `crash.log`
+  beside the settings file (on Windows the folder the program runs from, next to
+  `p3_config.json`; on Linux `~/.config/k3_p3/`), with the time (UTC) and version. Send it
+  along with a report. It starts again once it reaches 1 MB.
 - **CW decode**: a ticker of decoded CW, shown in CW and CW-REV only.
   Turn it on with the **CW Decode** button. In other modes the line goes, the decoder is
   turned off (no `TB;` polling) and the text is cleared; back in CW the line returns, and
