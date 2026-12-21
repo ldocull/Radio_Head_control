@@ -50,7 +50,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 /// Both ends must agree on this: raise it when the messages change.
-const PROTO: u32 = 11;
+const PROTO: u32 = 12;
 pub const DEFAULT_PORT: u16 = 4540;
 
 const MSG: u8 = 0;
@@ -288,11 +288,12 @@ pub fn allowed(cmds: &str, radio: Radio) -> bool {
             return radio == Radio::FT710 && n.len() == 5 && n.bytes().all(|b| b.is_ascii_digit());
         }
         // Read only
-        if ["AN", "GT", "VX", "IC", "BG", "SW", "PO", "TQ", "DS", "K30", "K31", "RX"].contains(&c) {
+        if ["AN", "GT", "VX", "IC", "BG", "SW", "PO", "TQ", "DS", "K30", "K31", "K20", "K22", "PC", "RX"].contains(&c) {
             return true;
         }
-        const SET: [&str; 19] = [
-            "FA", "FB", "FT", "FR", "BN", "MD", "BW", "IS", "CW", "NB", "PA", "RA", "SB", "LK", "KS",
+        // (PC: the shack holds the power to its amplifier's limit, see power.rs)
+        const SET: [&str; 20] = [
+            "FA", "FB", "FT", "FR", "BN", "MD", "BW", "IS", "CW", "NB", "PA", "RA", "SB", "LK", "KS", "PC",
             "UPB", "DNB", "UP", "DN",
         ];
         SET.iter().any(|s| {
@@ -2372,7 +2373,7 @@ mod tests {
             for bad in [
                 "TX;", "TX1;", "KY CQ;", "KYA;", "SWH16;", "FA;TX;", "FA00014074000;TX;", "SWH16", "FA", "FA;TX",
                 "~TX1;", "~MX1;", "~SS0550000;~TX1;", "MN135;", "#SPN;", "SWT99;", "SWTx;", "SWH;", "~KY05;", "~AC002;",
-                "FA000140KY;", "TB;", "PC100;", "AN2;", "tx;", " TX;", "\nTX;", "SWH016;", "SWH+16;", "FA;;TX;",
+                "FA000140KY;", "TB;", "PC1x0;", "AN2;", "tx;", " TX;", "\nTX;", "SWH016;", "SWH+16;", "FA;;TX;",
             ] {
                 assert!(!allowed(bad, r), "{} on {:?}", bad, r);
             }
@@ -2386,7 +2387,7 @@ mod tests {
             assert!(open <= 8, "{:?} {}", r, open);
             for good in [
                 "FA00014074000;FA;", "FB00007030000;FB;BN$;", "MD3;", "MD$2;MD$;", "BN05;", "BW0050;BW;IS;", "IS 9999;IS;",
-                "UP3;FA;", "DNB3;FB;", "NB1;NB;", "K31;DS;K30;", "AN;GT;PA;RA;BW;IS;CW;VX;NB;IC;", "KS022;KS;", "PA+;", "RX;",
+                "UP3;FA;", "DNB3;FB;", "NB1;NB;", "K31;DS;K30;", "AN;GT;PA;RA;BW;IS;CW;VX;NB;IC;", "KS022;KS;", "PA+;", "RX;", "K22;PC;K20;", "PC050;PC;", "K22;PC0250;PC;K20;",
             ] {
                 assert!(allowed(good, r), "{} on {:?}", good, r);
             }

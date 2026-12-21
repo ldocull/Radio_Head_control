@@ -242,6 +242,25 @@ Under the centre buttons:
 All three light from the radio's own state, so a change made at the radio shows too. They
 are read when the radio connects, on every band or mode change, and after each click.
 
+**RF power** (the small `50.0 W` readout under SPKRS, or in that place on the other radios):
+what the radio reports, read every second or two and after a band change. The K3 keeps one
+power per band, so the readout follows the band; the KX3 and the Yaesus have one for all
+bands. Scroll over it to step it like a VFO (1 W; on the KX3 0.1 W below 5 W, then 0.5 W),
+or click it, type a value and press Enter (Esc cancels). Ranges: K3 0-110 W, KX3 0.1-15 W
+(3 W on 2 m), FT-710 / FT-891 5-100 W. Nothing about power is kept on the PC.
+
+With an amplifier in use the readout turns amber and shows **KPA** or **GPA**, and no power
+above its limit reaches the radio, whoever asks: this program, Hamlib or the laptop.
+
+- KPA500 (in OPER, or asked for it): **Most drive in OPER**, in Setup, default 24 W. OPER
+  waits until a higher power has been lowered to it. Turned above it at the radio's own
+  knob, the amplifier goes to STBY; a band change that brings a higher power for that band
+  lowers it instead.
+- GPA100 (AMP button on): **Most drive while on**, default 5 W. Above it, the power is
+  lowered to half of it (2.5 W).
+
+At the laptop the readout works the same; the shack holds the limit.
+
 ### Filter controls (under the VFO cards)
 
 When the K3 LCD is not on screen, a bar under VFO A shows the receive filter, like the

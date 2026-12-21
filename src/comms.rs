@@ -401,6 +401,8 @@ pub struct RigState {
     pub front_end: Option<(u8, u8)>, // FE; Yaesu preamp and attenuator steps (yaesu.rs)
     pub bw_hz: Option<u32>,     // BW; (10 Hz units on the wire)
     pub vox: Option<bool>,      // VX;
+    /// RF power the radio is set to, watts (PC; see power.rs)
+    pub power: Option<f32>,
     pub nb: Option<bool>,       // NB; (main receiver)
     pub dual_pb: Option<bool>,  // IC; byte c bit 5: CW dual passband (K3) or APF on
     pub full_qsk: Option<bool>, // IC; byte c bit 6: full QSK (1) or semi break-in (0)
@@ -470,6 +472,7 @@ impl Default for RigState {
             front_end: None,
             bw_hz: None,
             vox: None,
+            power: None,
             nb: None,
             dual_pb: None,
             full_qsk: None,
@@ -710,6 +713,7 @@ fn serial_worker(
     // VFO B's filter width (BW$), 10 Hz units
     let re_bw_b = Regex::new(r"^BW\$(\d{4});").unwrap();
     let re_vx = Regex::new(r"VX[01];").unwrap();
+    let re_pc = Regex::new(r"^PC\d{3}[01]?;").unwrap();
     let re_nb = Regex::new(r"NB[01];").unwrap();
     // IC: five flag bytes, each with bit 7 set (so never ';'), read as Latin-1 chars
     let re_ic = Regex::new(r"^IC(.{5});").unwrap();
@@ -827,6 +831,8 @@ fn serial_worker(
                 SerialCmd::Ptt(_) => {} // handled above
                 SerialCmd::Write(s) => {
                     active_until = Instant::now() + ACTIVE_HOLD;
+                    // An amplifier in use: no power above its limit, whoever asks
+                    let s = crate::power::hold(&s, crate::power::cap()).unwrap_or(s);
                     let (fa, fb) = {
                         let st = rig_state.lock().unwrap();
                         (st.frequency, st.frequency_b)
@@ -1113,6 +1119,10 @@ fn serial_worker(
                             let v = (b[2] - b'0', b[3] - b'0');
                             changed |= st.front_end != Some(v);
                             st.front_end = Some(v);
+                        } else if let Some(m) = re_pc.find(&msg) {
+                            let v = crate::power::parse(m.as_str().trim_end_matches(';'));
+                            changed |= st.power != v;
+                            st.power = v;
                         } else if let Some(m) = re_vx.find(&msg) {
                             let v = m.as_str().as_bytes()[2] == b'1';
                             changed |= st.vox != Some(v);
@@ -1212,6 +1222,8 @@ fn serial_worker(
             }
 
             let meters_active = meter_poll_active.load(Ordering::Relaxed);
+            // RF power, with tenths where the radio has them (a Yaesu link drops the K22 / K20)
+            let power_ask = crate::power::ask(crate::config::Radio::KX3);
             let p3 = p3_active.load(Ordering::Relaxed);
             let lcd = lcd_active.load(Ordering::Relaxed);
             // The LCD poll already carries BW / IS / CW
@@ -1360,8 +1372,8 @@ fn serial_worker(
                             }
                             c
                         }
-                        4 if target.is_yaesu() => b"BN;BN$;FT;LK;LK$;KS;FE;".to_vec(),
-                        4 => b"BN;BN$;FT;LK;LK$;KS;".to_vec(),
+                        4 if target.is_yaesu() => b"BN;BN$;FT;LK;LK$;KS;FE;PC;".to_vec(),
+                        4 => [b"BN;BN$;FT;LK;LK$;KS;" as &[u8], power_ask.as_bytes()].concat(),
                         _ => b"MD;MD$;FR;".to_vec(),
                     }
                 } else {
@@ -1371,6 +1383,9 @@ fn serial_worker(
                         c.extend_from_slice(b"TQ;");
                     }
                     c.extend_from_slice(if idle_step == 0 { b"BN$;MD$;" as &[u8] } else { b"FT;FR;SB;" });
+                    if idle_step == 1 {
+                        c.extend_from_slice(power_ask.as_bytes());
+                    }
                     if target.is_yaesu() {
                         c.extend_from_slice(b"FE;");
                     }

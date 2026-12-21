@@ -62,6 +62,9 @@ pub struct AmpView {
     pub fault: u8,
     pub status: String,
     pub note: String,
+    /// The most drive it gets in operate, watts (set in the shack)
+    #[serde(default)]
+    pub most: f32,
 }
 
 #[derive(Default)]
@@ -210,6 +213,11 @@ impl Kpa {
         }
     }
 
+    /// The shack's drive limit, shown with the amplifier
+    pub fn set_most(&self, watts: f32) {
+        self.0.lock().unwrap().view.most = watts;
+    }
+
     /// A wish for operate waits for the radio to receive: its state must be read afresh
     pub fn is_holding(&self) -> bool {
         self.0.lock().unwrap().held.is_some()
@@ -226,7 +234,7 @@ impl Kpa {
             } else if st.view.fault != 0 {
                 "the amplifier has a fault"
             } else if at.elapsed() >= ASK_LASTS {
-                "the radio kept transmitting"
+                "the radio was not ready (transmitting, or its drive above the limit)"
             } else {
                 ""
             };
@@ -235,8 +243,10 @@ impl Kpa {
                 st.say(&format!("OPER not done: {}", why));
             } else if at.elapsed() < LOOK {
                 waits = "OPER: asked for";
-            } else if rig.tx || !may_switch() {
+            } else if rig.tx {
                 waits = "OPER: waits for the end of the transmission";
+            } else if !may_switch() {
+                waits = "OPER: waits for the drive to come down, or the remote to stop sending";
             } else {
                 st.held = None;
                 st.queue.push("^OS1;");

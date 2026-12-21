@@ -141,6 +141,12 @@ pub struct AppConfig {
     pub amp_address: Option<String>,
     #[serde(default)]
     pub amp_ptt_ble: bool,
+    /// The most drive the KPA500 gets in operate, and the GPA100 while in use, watts
+    /// (power.rs holds every power command to it)
+    #[serde(default = "default_kpa_drive")]
+    pub kpa_drive: f32,
+    #[serde(default = "default_gpa_drive")]
+    pub gpa_drive: f32,
     // Optional link to N3FJP's TCP API (N3FJP is the server; this app connects to it).
     #[serde(default)]
     pub n3fjp_enabled: bool,
@@ -428,6 +434,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_kpa_drive() -> f32 {
+    24.0
+}
+
+fn default_gpa_drive() -> f32 {
+    5.0
+}
+
 fn default_kpa_rate() -> u32 {
     38400
 }
@@ -553,6 +567,8 @@ impl Default for AppConfig {
             amp_enabled: false,
             amp_address: None,
             amp_ptt_ble: false,
+            kpa_drive: 24.0,
+            gpa_drive: 5.0,
             n3fjp_enabled: false,
             n3fjp_host: default_n3fjp_host(),
             n3fjp_port: default_n3fjp_port(),

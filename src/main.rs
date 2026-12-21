@@ -25,6 +25,7 @@ mod meters;
 mod logline;
 mod n3fjp;
 mod platform;
+mod power;
 mod remote;
 mod rigctl;
 mod rotator;
@@ -352,6 +353,12 @@ struct ElecraftP3App {
     speaker_is_cable: bool,
     /// The radio was asked whether it transmits, for a wish for OPER
     kpa_asked: bool,
+    /// RF power: the amplifier watch, the last wheel step (shown until the radio answers)
+    /// and the text being typed in place of the readout
+    power_watch: power::Watch,
+    power_pending: Option<(f32, Instant)>,
+    power_edit: Option<String>,
+    power_note: Option<(String, Instant)>,
     // At the remote: how often the base had unkeyed us when last looked, and when the radio
     // was last seen sending our CW
     base_trips: u32,
@@ -624,6 +631,10 @@ impl ElecraftP3App {
             default_out: Default::default(),
             speaker_is_cable: false,
             kpa_asked: false,
+            power_watch: power::Watch::default(),
+            power_pending: None,
+            power_edit: None,
+            power_note: None,
             base_trips: 0,
             wsjtx_now: Default::default(),
             wsjtx_logged: None,
@@ -1079,6 +1090,150 @@ impl ElecraftP3App {
         self.kpa.is_set_up().then(|| self.kpa.view())
     }
 
+    /// The amplifier in use here, and the drive it allows (None: none, or this is the laptop,
+    /// where the shack holds it)
+    fn power_amp(&self) -> Option<power::Amp> {
+        if self.config.remote_on {
+            return None;
+        }
+        if self.kpa.is_set_up() {
+            let v = self.kpa.view();
+            if v.on && (v.operate || self.kpa.is_holding()) {
+                let most = self.config.kpa_drive;
+                return Some(power::Amp { name: "KPA500", most, lower_to: most, standby: true });
+            }
+        }
+        if self.config.amp_enabled {
+            let most = self.config.gpa_drive;
+            return Some(power::Amp { name: "GPA100", most, lower_to: most / 2.0, standby: false });
+        }
+        None
+    }
+
+    /// The drive limit as the readout shows it: here, or the shack's KPA500 at the laptop
+    fn power_limit(&self) -> Option<(f32, &'static str)> {
+        if self.config.remote_on {
+            return self.kpa_view().filter(|v| v.on && v.operate && v.most > 0.0).map(|v| (v.most, "KPA500"));
+        }
+        self.power_amp().map(|a| (a.most, a.name))
+    }
+
+    /// Every frame: the shack holds the power to the amplifier's limit
+    fn power_frame(&mut self) {
+        self.kpa.set_most(self.config.kpa_drive);
+        let amp = self.power_amp();
+        power::set_cap(amp.as_ref().map(|a| a.most));
+        let (watts, band) = {
+            let st = self.rig_state.lock().unwrap();
+            (st.power.filter(|_| st.connected), st.band_a)
+        };
+        let vhf = comms::is_vhf(band);
+        match self.power_watch.step(amp.as_ref(), watts, band, Instant::now()) {
+            Some(power::Act::Set(w)) => {
+                let name = amp.as_ref().map_or("", |a| a.name);
+                self.send_cat(&power::set(self.config.radio, w, vhf));
+                self.power_note = Some((format!("Power lowered to {} for the {}", power::text(w), name), Instant::now()));
+            }
+            Some(power::Act::Standby) => {
+                let most = self.config.kpa_drive;
+                self.kpa.standby(&format!("STBY: the radio's power went above {}", power::text(most)));
+                self.power_note = Some((format!("KPA500 to STBY: power above {}", power::text(most)), Instant::now()));
+            }
+            None => {}
+        }
+        self.power_note.take_if(|n| n.1.elapsed() >= Duration::from_secs(10));
+    }
+
+    /// The RF power readout: the wheel steps it like a VFO, a click types a value
+    fn power_readout(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let radio = self.config.radio;
+        let (reported, vhf, connected) = {
+            let st = self.rig_state.lock().unwrap();
+            (st.power, comms::is_vhf(st.band_a), st.connected)
+        };
+        let range = power::range(radio, vhf);
+        let limit = self.power_limit();
+        let top = limit.map_or(range.max, |(m, _)| m.min(range.max));
+        let size = egui::vec2(widgets::PILL_W, widgets::PILL_H);
+        // Typing a value
+        if let Some(mut text) = self.power_edit.take() {
+            let r = ui.add_sized(size, egui::TextEdit::singleline(&mut text).horizontal_align(egui::Align::Center));
+            r.request_focus();
+            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                if let Ok(w) = text.trim().trim_end_matches(['W', 'w']).trim().parse::<f32>() {
+                    let w = power::snap(radio, w.min(top), vhf);
+                    self.send_cat(&power::set(radio, w, vhf));
+                    self.power_pending = Some((w, Instant::now()));
+                }
+            } else if !ui.input(|i| i.key_pressed(egui::Key::Escape)) && !r.lost_focus() {
+                self.power_edit = Some(text);
+            }
+            return;
+        }
+        let pending = self.power_pending.filter(|p| p.1.elapsed() < Duration::from_millis(1500)).map(|p| p.0);
+        let shown = pending.or(reported.filter(|_| connected));
+        let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+        let dark = ui.visuals().dark_mode;
+        let amber = egui::Color32::from_rgb(230, 170, 40);
+        let held = limit.is_some();
+        let p = ui.painter();
+        p.rect_filled(rect, 6.0, if dark { egui::Color32::from_gray(22) } else { egui::Color32::from_gray(235) });
+        p.rect_stroke(
+            rect,
+            6.0,
+            egui::Stroke::new(1.0_f32, if held { amber } else if resp.hovered() { ui.visuals().widgets.hovered.fg_stroke.color } else { egui::Color32::from_gray(if dark { 70 } else { 170 }) }),
+        );
+        let digits = shown.map_or("--.-".to_string(), |w| format!("{:4.1}", w));
+        let color = if shown.is_none() {
+            ui.visuals().weak_text_color()
+        } else if held {
+            amber
+        } else if dark {
+            egui::Color32::from_rgb(110, 220, 140)
+        } else {
+            egui::Color32::from_rgb(20, 130, 60)
+        };
+        let unit = p.text(rect.right_center() - egui::vec2(5.0, -1.0), egui::Align2::RIGHT_CENTER, "W", egui::FontId::proportional(10.0), ui.visuals().weak_text_color());
+        p.text(egui::pos2(unit.left() - 2.0, rect.center().y), egui::Align2::RIGHT_CENTER, digits, egui::FontId::monospace(15.0), color);
+        if let Some((_, name)) = limit {
+            let tag = if name == "KPA500" { "KPA" } else { "GPA" };
+            p.text(rect.left_top() + egui::vec2(4.0, 1.0), egui::Align2::LEFT_TOP, tag, egui::FontId::proportional(8.0), amber);
+        }
+        let mut tip = format!(
+            "RF power{}. Scroll to step it, click to type a value.\n{}",
+            if radio == Radio::K3 { " (the K3 keeps one for each band)" } else { "" },
+            match shown {
+                Some(_) => format!("The radio can be set from {} to {}.", power::text(range.min), power::text(range.max)),
+                None => "Not read from the radio yet.".into(),
+            }
+        );
+        if let Some((most, name)) = limit {
+            tip += &format!("\n{} in use: no more than {}{}.", name, power::text(most), if self.config.remote_on { ", held by the shack" } else { "" });
+        }
+        if let Some((n, _)) = &self.power_note {
+            tip += &format!("\n{}", n);
+        }
+        let resp = resp.on_hover_text(tip);
+        if !connected {
+            return;
+        }
+        if resp.clicked() {
+            self.power_edit = Some(shown.map_or(String::new(), |w| format!("{:.1}", w)));
+        }
+        if resp.hovered() {
+            let notches = wheel_notches(ctx);
+            if let (true, Some(base)) = (notches != 0, shown) {
+                let st = power::step(radio, base);
+                let new = power::snap(radio, (base + notches as f32 * st).min(top), vhf);
+                if new != base {
+                    self.send_cat(&power::set(radio, new, vhf));
+                }
+                self.power_pending = Some((new, Instant::now()));
+                ctx.request_repaint_after(Duration::from_millis(1600));
+            }
+        }
+    }
+
     /// OPER, STBY or clearing a fault was clicked
     fn kpa_ask(&self, ask: kpa500::Ask) {
         if self.config.remote_on {
@@ -1108,7 +1263,12 @@ impl ElecraftP3App {
             self.egui_ctx.request_repaint_after(Duration::from_millis(50));
         }
         self.kpa_asked = self.kpa.is_holding();
-        self.kpa.serve(rig, || !self.base.is_running() || self.base.may_switch());
+        // OPER waits until the radio's power is at or under the limit (lowered by
+        // power_frame); then, with a laptop connected, until it is not sending
+        let most = self.config.kpa_drive;
+        let power = self.rig_state.lock().unwrap().power;
+        let drive_ok = power.is_none_or(|w| w <= most + 0.01);
+        self.kpa.serve(rig, || drive_ok && (!self.base.is_running() || self.base.may_switch()));
         if self.kpa_open || !self.kpa.view().note.is_empty() {
             self.egui_ctx.request_repaint_after(Duration::from_millis(250));
         }
@@ -1238,6 +1398,18 @@ impl ElecraftP3App {
                 self.config.save();
                 self.kpa_port();
             }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Most drive in OPER:");
+            let r = ui.add(egui::DragValue::new(&mut self.config.kpa_drive).range(1.0..=60.0).speed(0.2).suffix(" W"));
+            if r.changed() {
+                self.config.save();
+            }
+            r.on_hover_text(
+                "While the KPA500 is in OPER, or about to go there, no power above this reaches the \
+                 radio from anywhere (this PC, Hamlib, the laptop). A higher power is lowered to it \
+                 before OPER. Turned above it at the radio's own knob: the amplifier goes to STBY.",
+            );
         });
         if self.kpa.is_set_up() {
             let v = self.kpa.view();
@@ -2076,6 +2248,17 @@ impl ElecraftP3App {
         }
 
         ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label("Most drive while on:");
+            let r = ui.add(egui::DragValue::new(&mut self.config.gpa_drive).range(0.5..=10.0).speed(0.1).suffix(" W"));
+            if r.changed() {
+                self.config.save();
+            }
+            r.on_hover_text(
+                "While the AMP button is on, no power above this reaches the radio. A higher power \
+                 is lowered to half of it (5 W: 2.5 W).",
+            );
+        });
         if ui
             .checkbox(&mut self.config.amp_ptt_ble, "PTT over Bluetooth (amp keys with TX)")
             .changed()
@@ -4564,12 +4747,11 @@ impl ElecraftP3App {
 
     /// The width of the top row: the VFO cards and the buttons between and beside them.
     fn top_group_w(&self, gap: f32) -> f32 {
-        // (The KX3 has no SPKRS menu entry, so that button goes; a Yaesu has neither that
-        // nor MIC / LINE.)
+        // (The KX3 has no SPKRS menu entry, so its last column holds only the power
+        // readout; a Yaesu has no MIC / LINE either.)
         let pills = match self.config.radio {
-            Radio::K3 => 5.0,
-            Radio::KX3 => 4.0,
-            Radio::FT710 | Radio::FT891 => 3.0,
+            Radio::K3 | Radio::KX3 => 5.0,
+            Radio::FT710 | Radio::FT891 => 4.0,
         };
         2.0 * widgets::VFO_CARD_W + pills * widgets::PILL_W + (pills + 1.0) * gap
     }
@@ -6857,6 +7039,9 @@ impl eframe::App for ElecraftP3App {
 
                     // Speakers: 1 or 2. Not highlighted: the K3 cannot report the setting, so
                     // the app only knows what it last sent.
+                    // SPKRS (K3), with the RF power readout under it
+                    ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
                     let two = self.config.two_speakers;
                     if k3 && widgets::pill_button(
                         ui,
@@ -6875,6 +7060,8 @@ impl eframe::App for ElecraftP3App {
                     {
                         self.set_two_speakers(two != Some(true));
                     }
+                    self.power_readout(ui, ctx);
+                    });
 
                     // The compass, at the right edge (drawn over this row and those under it).
                     // In a window too narrow for that, after the rest.
@@ -6932,8 +7119,8 @@ impl eframe::App for ElecraftP3App {
 
             // What the mouse tunes, with the cursor readout above it: at the far left, over
             // the TX / RX badge (click-to-tune is a panadapter feature, P3 or I/Q)
-            // With the classic meter there, it goes under VFO B, or on a K3, which has VFO B's
-            // filter there, under SPKRS.
+            // With the classic meter there, it goes under MIC (a Yaesu, which has none: under
+            // VFO B).
             let (tgt_label, tgt_color) = match self.active_marker {
                 ActiveMarker::A => ("MKR A", TuneTarget::A.ui_color(dark)),
                 ActiveMarker::B => ("MKR B", TuneTarget::A.ui_color(dark)),
@@ -6944,9 +7131,10 @@ impl eframe::App for ElecraftP3App {
             let moved = classic.is_some() && classic_beside;
             if self.config.pan_shown() && moved {
                 let what = if self.mouse_target_locked() { "Locked" } else { "Mouse" };
-                let (at, align) = if self.config.radio == Radio::K3 {
-                    let x = b_card_rect.right() + gap + widgets::PILL_W / 2.0;
-                    (egui::pos2(x, b_card_rect.bottom() + 2.0), egui::Align2::CENTER_TOP)
+                // Under MIC (the column under SPKRS has the power readout above it)
+                let (at, align) = if !self.config.radio.is_yaesu() {
+                    let x = a_card_rect.left() - gap - widgets::PILL_W / 2.0;
+                    (egui::pos2(x, a_card_rect.bottom() + 2.0), egui::Align2::CENTER_TOP)
                 } else {
                     (b_card_rect.right_bottom() + egui::vec2(-4.0, 4.0), egui::Align2::RIGHT_TOP)
                 };
@@ -8145,6 +8333,7 @@ impl eframe::App for ElecraftP3App {
         // 9a. Station pop-out window (WR9R antenna switch + KAT500)
         self.station.show(ctx, self.config.dark_mode);
         self.kpa_frame();
+        self.power_frame();
         self.kpa_window(ctx);
         // IP connected switch / KAT500: set them for VFO A's band when it changes.
         // The band comes from VFO A's frequency (never VFO B), falling back to the

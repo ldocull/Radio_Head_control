@@ -780,7 +780,7 @@ impl<P: Read + Write> YaesuLink<P> {
             return String::new(); // asked by vfo_step
         }
         match c {
-            "FA" | "FB" | "KS" | "LK" | "VX" => return format!("{};", c),
+            "FA" | "FB" | "KS" | "LK" | "VX" | "PC" => return format!("{};", c),
             "MD" => return "MD0;".into(),
             "MD$" => return "MD1;".into(),
             "BN" | "BN$" => {
@@ -905,6 +905,11 @@ impl<P: Read + Write> YaesuLink<P> {
                 }
                 // The same band numbers on both
                 "BN" if digits(arg) => return format!("BS{};", arg),
+                // RF power in watts (5-100 on both)
+                "PC" if digits(arg) && arg.len() == 3 => {
+                    let w: u32 = arg.parse().unwrap_or(0);
+                    return format!("PC{:03};", w.clamp(5, 100));
+                }
                 "MD" => {
                     let (side, m) = match arg.strip_prefix('$') {
                         Some(m) => ('1', m),
@@ -1058,7 +1063,13 @@ impl<P: Read + Write> YaesuLink<P> {
                     _ => self.say(&format!("TQ{};", tx)),
                 }
             }
-            "PC" => self.got_watts = arg.trim().parse().ok(),
+            "PC" => {
+                self.got_watts = arg.trim().parse().ok();
+                // The power TUNE uses for a moment is not the one to show
+                if let (Some(w), Tune::Off) = (self.got_watts, &self.tune) {
+                    self.say(&format!("PC{:03};", w));
+                }
+            }
             "SM" => {
                 if let Ok(v) = arg[1..].parse::<f32>() {
                     self.say(&format!("BG{:02};", interpolate(&S_CAL, v).round() as u32));
@@ -1295,6 +1306,15 @@ mod tests {
         l.port.sent.clear();
         while heard(l, "") != "" {}
         l.port.sent.clone()
+    }
+
+    #[test]
+    fn rf_power_passes_both_ways() {
+        let mut l = link();
+        assert_eq!(sent(&mut l, "K22;PC;K20;"), "PC;", "the K22 / K20 mean nothing here");
+        assert_eq!(sent(&mut l, "PC050;PC;"), "PC050;PC;");
+        assert_eq!(sent(&mut l, "PC001;"), "PC005;", "5 W is its least");
+        assert_eq!(heard(&mut l, "PC050;"), "PC050;");
     }
 
     #[test]
