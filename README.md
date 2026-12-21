@@ -791,9 +791,9 @@ with buttons to turn it. It talks to **PstRotatorAz** over UDP:
   call in the log line (or, with none, the heading PstRotatorAz is turning to). Both show
   as numbers beside the compass. N is at the top, with degrees marked every 30.
 - **Only on the rotator's bands**: in **Setup**, under **Rotator**, tick the bands your
-  rotatable antenna covers (40 M to 6 M, and 2 M; 20, 15 and 10 M to start with). The compass comes
-  and goes as VFO A changes band, and on a band not ticked nothing turns, even in AUTO. If
-  the antenna is still turning when you change band, the compass stays, with **STOP**,
+  rotatable antenna covers (40 M to 6 M, and 2 M; 20, 15 and 10 M to start with). On a band not
+  ticked (VFO A's) the compass is greyed out and nothing turns, even in AUTO. If the
+  antenna is still turning when you change band, the compass stays lit, with **STOP**,
   until it stops.
 - **AUTO / MAN**: in AUTO the rotator turns to each new bearing N3FJP looks up. In MAN it
   turns only on **GO**. **STOP** always stops it: it sends STOP and also tells PstRotatorAz

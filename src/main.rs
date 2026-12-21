@@ -4931,12 +4931,13 @@ impl ElecraftP3App {
     /// Show the compass: on the rotator's bands, and on any other until a turn under way
     /// has ended, so that STOP stays in reach.
     fn rotator_shown(&self) -> bool {
-        self.rotator.is_running() && (self.rotator_band_ok() || self.rotator.is_moving())
+        self.rotator.is_running()
     }
 
     /// Rotator: AUTO turns to each new bearing N3FJP looks up; the compass, with
     /// AUTO/MAN, GO and STOP, is drawn in the space kept at the right edge. On a band not
-    /// ticked for the rotator nothing turns, and the compass is hidden.
+    /// ticked for the rotator nothing turns, and the compass is greyed out (still lit while
+    /// the antenna is turning, so STOP stays in reach).
     fn rotator_frame(&mut self, ctx: &egui::Context) {
         if !self.rotator.is_running() {
             return;
@@ -4981,6 +4982,7 @@ impl ElecraftP3App {
             self.rotator.last_sent().unwrap_or_else(|| "Nothing sent yet".to_string())
         );
         let dark = self.config.dark_mode;
+        let grey = !band_ok && !self.rotator.is_moving();
         // The compass, headings and buttons sit in one frame, styled like the VFO cards
         let (frame_bg, frame_border) = if dark {
             (egui::Color32::from_rgb(31, 34, 40), egui::Color32::from_rgb(56, 61, 71))
@@ -4991,6 +4993,9 @@ impl ElecraftP3App {
             .order(egui::Order::Foreground)
             .fixed_pos(slot.min)
             .show(ctx, |ui| {
+                if grey {
+                    ui.disable();
+                }
                 egui::Frame::none()
                     .fill(frame_bg)
                     .stroke(egui::Stroke::new(1.0_f32, frame_border))
@@ -5115,7 +5120,9 @@ impl ElecraftP3App {
                                 }
                             });
                         });
-                    });
+                    })
+                    .response
+                    .on_disabled_hover_text("The rotator is not used on this band (Setup > Rotator: bands).");
             });
     }
 
