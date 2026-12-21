@@ -77,6 +77,8 @@ fn read_once(
 /// after running dry on a poor Wi-Fi. Seconds. (VARA's connections count on quick answers.)
 const WAIT_MIN: f64 = 0.045;
 const WAIT_MAX: f64 = 0.4;
+/// Seconds without running dry before the player waits a little less
+const STEADY: f64 = 20.0;
 
 /// A tone made here for what the radio sends, when its own sidetone does not come over: the
 /// text it was given, at its keyer's speed, or a carrier.
@@ -228,9 +230,9 @@ impl Player {
         self.buf.extend(samples);
         if std::mem::take(&mut self.ran_dry) {
             self.underruns += 1;
-            // Keep more waiting from now on
-            self.needs = self.needs.max(self.wait * 1.25).min(WAIT_MAX);
-            self.wait = (self.wait * 1.5).min(WAIT_MAX);
+            // Keep more waiting for a while (it comes back down: see `pull`)
+            self.needs = self.needs.max(self.wait * 1.15).min(WAIT_MAX);
+            self.wait = (self.wait * 1.25).min(WAIT_MAX);
             self.steady = 0.0;
         }
         // Nobody is playing, or a stall's worth came at once: keep the newest
@@ -276,11 +278,14 @@ impl Player {
         }
         let loudest = out.iter().fold(0.0f32, |m, v| m.max(v.abs()));
         self.peak = loudest.max(self.peak * (-secs as f32 / 0.3).exp());
-        // A minute without trouble: a little less waiting will do
+        // Every 20 s without running dry: a little less waiting will do. What the network
+        // once needed counts less and less, so a bad patch does not cost delay for good (from
+        // the most, 400 ms, back to 45 ms in about 4.5 minutes)
         self.steady += secs;
-        if self.steady > 60.0 {
+        if self.steady > STEADY {
             self.steady = 0.0;
-            self.wait = (self.wait * 0.9).max(self.needs);
+            self.needs = (self.needs * 0.85).max(WAIT_MIN);
+            self.wait = (self.wait * 0.85).max(self.needs);
         }
     }
 }
@@ -680,6 +685,30 @@ mod tests {
         }
         println!("delays in ms: {:?}", delays);
         assert!(delays.iter().all(|d| *d <= delays[0] && *d < 70), "{:?}", delays);
+    }
+
+    #[test]
+    fn the_delay_comes_back_down() {
+        let mut p = Player::default();
+        let mut out = [0.0f32; 480];
+        // A bad patch: it runs dry again and again, and waits the most
+        for _ in 0..20 {
+            for _ in 0..30 {
+                p.push(std::iter::repeat_n(0.5, 480), 48_000);
+                p.pull(&mut out, 48_000);
+            }
+            for _ in 0..(p.wait_ms() / 10 + 5) {
+                p.pull(&mut out, 48_000);
+            }
+        }
+        assert_eq!(p.wait_ms(), 400, "the most");
+        // Then five clean minutes, 10 ms at a time
+        for _ in 0..30_000 {
+            p.push(std::iter::repeat_n(0.5, 480), 48_000);
+            p.pull(&mut out, 48_000);
+        }
+        assert!(p.wait_ms() <= 50, "back to {} ms", p.wait_ms());
+        assert!(p.waiting() < 0.08, "and the sound itself waits {} s", p.waiting());
     }
 
     #[test]
