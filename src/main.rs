@@ -341,11 +341,9 @@ struct ElecraftP3App {
     monitor: audio::Output,
     // At the base: the remote's sound, into the radio
     radio_out: audio::Output,
-    /// At the shack: the radio's sound on this PC's speaker (pc_speaker), what reads it, and
-    /// whether the radio transmits (then it is quiet)
+    /// At the shack: the radio's sound on this PC's speaker (pc_speaker), and what reads it
     pc_out: audio::Output,
     pc_in: Option<(String, remote::SoundJob)>,
-    pc_quiet: Arc<AtomicBool>,
     // The PTT button at the remote is on; the space bar must be let go first (the base ended
     // what it keyed)
     ptt_click: bool,
@@ -631,7 +629,6 @@ impl ElecraftP3App {
             radio_out: Default::default(),
             pc_out: Default::default(),
             pc_in: None,
-            pc_quiet: Arc::new(AtomicBool::new(false)),
             ptt_click: false,
             space_dead: Default::default(),
             out_devices: Vec::new(),
@@ -2673,8 +2670,8 @@ impl ElecraftP3App {
         }
     }
 
-    /// At the shack: play "Sound from the radio" on this PC's speaker, quiet while it transmits
-    /// (but not in CW, for the radio's sidetone)
+    /// At the shack: play "Sound from the radio" on this PC's speaker, always: what the radio
+    /// puts out while it transmits (its sidetone, MON) is its own business, and QSK needs it
     fn pc_speaker_frame(&mut self) {
         let c = &self.config;
         let on = !c.remote_on
@@ -2691,23 +2688,12 @@ impl ElecraftP3App {
         self.pc_out.set(Some(&speaker));
         let input = c.cw_audio_in.clone();
         if self.pc_in.as_ref().is_none_or(|(d, _)| *d != input) {
-            let (player, quiet) = (Arc::clone(&self.pc_out.player), Arc::clone(&self.pc_quiet));
+            let player = Arc::clone(&self.pc_out.player);
             let job = remote::SoundJob::start(&input, move |block, rate| {
-                let mut p = player.lock().unwrap();
-                if quiet.load(Ordering::Relaxed) {
-                    p.clear();
-                } else {
-                    p.push(block.iter().copied(), rate);
-                }
+                player.lock().unwrap().push(block.iter().copied(), rate);
             });
             self.pc_in = Some((input, job));
         }
-        // Quiet in transmit, except in CW: the radio's sidetone comes this way
-        let (tx, mode) = {
-            let st = self.rig_state.lock().unwrap();
-            (st.is_tx, st.mode_a)
-        };
-        self.pc_quiet.store(tx && !matches!(mode, Some(3) | Some(7)), Ordering::Relaxed);
         let volume = if self.config.remote_mute { 0.0 } else { self.config.remote_volume };
         self.pc_out.player.lock().unwrap().volume = volume;
     }
@@ -2738,8 +2724,8 @@ impl ElecraftP3App {
             })
             .response
             .on_hover_text(
-                "Plays \"Sound from the radio\" on this PC's speaker or headphones, quiet while the radio \
-                 transmits voice or data (in CW its sidetone plays). Volume and Mute: in the bottom bar. Never the output that feeds the radio.",
+                "Plays \"Sound from the radio\" on this PC's speaker or headphones, in transmit too: \
+                 the radio's sidetone and MON come through as it puts them out. Volume and Mute: in the bottom bar. Never the output that feeds the radio.",
             );
         if was != self.config.pc_speaker {
             self.config.save();
