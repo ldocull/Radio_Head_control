@@ -720,6 +720,9 @@ near 20.6 MHz from folding onto the display.
 
 ### Other
 
+- **Sound to this PC** (Setup, under Radio and video, per rig): plays **Sound from the
+  radio** on this PC's speaker or headphones, quiet while the radio transmits. Volume and
+  **Mute** sit in the bottom bar. The output that feeds the radio is never offered.
 - **crash.log**: if the program fails, what went wrong and where is added to `crash.log`
   beside the settings file (on Windows the folder the program runs from, next to
   `p3_config.json`; on Linux `~/.config/k3_p3/`), with the time (UTC) and version. Send it

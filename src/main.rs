@@ -287,6 +287,8 @@ struct Live {
 /// Smallest window (inner size, points). In the LCD-only view the height minimum shrinks to
 /// what the LCD needs at MIN_WIN_W (see `draw_k3_display`).
 const MIN_WIN_W: f32 = 840.0;
+/// pc_speaker's word for "this PC's default output" ("" there means none)
+const DEFAULT_SPEAKER: &str = "(default)";
 const MIN_WIN_H: f32 = 580.0;
 /// Absolute floor for a remembered window height; the per-view minimum is applied at runtime.
 const MIN_WIN_H_FLOOR: f32 = 300.0;
@@ -339,6 +341,11 @@ struct ElecraftP3App {
     monitor: audio::Output,
     // At the base: the remote's sound, into the radio
     radio_out: audio::Output,
+    /// At the shack: the radio's sound on this PC's speaker (pc_speaker), what reads it, and
+    /// whether the radio transmits (then it is quiet)
+    pc_out: audio::Output,
+    pc_in: Option<(String, remote::SoundJob)>,
+    pc_quiet: Arc<AtomicBool>,
     // The PTT button at the remote is on; the space bar must be let go first (the base ended
     // what it keyed)
     ptt_click: bool,
@@ -622,6 +629,9 @@ impl ElecraftP3App {
             feed,
             monitor,
             radio_out: Default::default(),
+            pc_out: Default::default(),
+            pc_in: None,
+            pc_quiet: Arc::new(AtomicBool::new(false)),
             ptt_click: false,
             space_dead: Default::default(),
             out_devices: Vec::new(),
@@ -2533,7 +2543,12 @@ impl ElecraftP3App {
     fn sound_controls(&mut self, ui: &mut egui::Ui) {
         ui.separator();
         let r = ui.add(egui::Button::new(egui::RichText::new("Mute").small()).selected(self.config.remote_mute).small());
-        if r.on_hover_text("The radio's sound on this PC's speaker. WSJT-X still gets it while muted.").clicked() {
+        let tip = if self.config.remote_on {
+            "The radio's sound on this PC's speaker. WSJT-X still gets it while muted."
+        } else {
+            "The radio's sound on this PC (Setup: Sound to this PC)"
+        };
+        if r.on_hover_text(tip).clicked() {
             self.config.remote_mute = !self.config.remote_mute;
             self.config.save();
         }
@@ -2655,6 +2670,77 @@ impl ElecraftP3App {
             status_line(ui, color, &format!("{}{}", status, at));
         } else if !status.is_empty() {
             status_line(ui, color, &status);
+        }
+    }
+
+    /// At the shack: play "Sound from the radio" on this PC's speaker, quiet while it transmits
+    fn pc_speaker_frame(&mut self) {
+        let c = &self.config;
+        let on = !c.remote_on
+            && !c.pc_speaker.is_empty()
+            && !c.cw_audio_in.is_empty()
+            // never back into the radio
+            && c.pc_speaker != c.radio_sound_out;
+        if !on {
+            self.pc_out.set(None);
+            self.pc_in = None;
+            return;
+        }
+        let speaker = if c.pc_speaker == DEFAULT_SPEAKER { String::new() } else { c.pc_speaker.clone() };
+        self.pc_out.set(Some(&speaker));
+        let input = c.cw_audio_in.clone();
+        if self.pc_in.as_ref().is_none_or(|(d, _)| *d != input) {
+            let (player, quiet) = (Arc::clone(&self.pc_out.player), Arc::clone(&self.pc_quiet));
+            let job = remote::SoundJob::start(&input, move |block, rate| {
+                let mut p = player.lock().unwrap();
+                if quiet.load(Ordering::Relaxed) {
+                    p.clear();
+                } else {
+                    p.push(block.iter().copied(), rate);
+                }
+            });
+            self.pc_in = Some((input, job));
+        }
+        self.pc_quiet.store(self.rig_state.lock().unwrap().is_tx, Ordering::Relaxed);
+        let volume = if self.config.remote_mute { 0.0 } else { self.config.remote_volume };
+        self.pc_out.player.lock().unwrap().volume = volume;
+    }
+
+    /// Setup: where the radio's sound is played on this PC
+    fn pc_speaker_pick(&mut self, ui: &mut egui::Ui) {
+        if self.out_devices.is_empty() {
+            self.out_devices = audio::output_devices();
+        }
+        let none = "None (not played here)";
+        let was = self.config.pc_speaker.clone();
+        let shown = match was.as_str() {
+            "" => none,
+            DEFAULT_SPEAKER => "This PC's default output",
+            d => d,
+        }
+        .to_string();
+        egui::ComboBox::from_id_salt("pc_speaker_combo")
+            .width(190.0)
+            .selected_text(shown)
+            .show_ui(ui, |ui| {
+                let pick = &mut self.config.pc_speaker;
+                ui.selectable_value(pick, String::new(), none);
+                ui.selectable_value(pick, DEFAULT_SPEAKER.to_string(), "This PC's default output");
+                for d in self.out_devices.iter().filter(|d| **d != self.config.radio_sound_out) {
+                    ui.selectable_value(pick, d.clone(), d);
+                }
+            })
+            .response
+            .on_hover_text(
+                "Plays \"Sound from the radio\" on this PC's speaker or headphones, quiet while the radio \
+                 transmits. Volume and Mute: in the bottom bar. Never the output that feeds the radio.",
+            );
+        if was != self.config.pc_speaker {
+            self.config.save();
+        }
+        let p = self.pc_out.problem();
+        if !p.is_empty() && !self.config.pc_speaker.is_empty() {
+            ui.label(egui::RichText::new(format!("\u{26a0} {}", p)).small().color(egui::Color32::from_rgb(230, 150, 40)));
         }
     }
 
@@ -5479,6 +5565,9 @@ impl ElecraftP3App {
             ui.label("Sound to the radio:");
             self.radio_out_pick(ui);
             ui.end_row();
+            ui.label("Sound to this PC:");
+            ui.horizontal(|ui| self.pc_speaker_pick(ui));
+            ui.end_row();
         }
         ui.label("CW decode:");
         ui.scope(|ui| {
@@ -7600,7 +7689,7 @@ impl eframe::App for ElecraftP3App {
                     format!("COM {} @ {}", self.config.comm_port, self.config.comm_rate)
                 };
                 ui.label(egui::RichText::new(place).small().weak());
-                if self.config.remote_on {
+                if self.config.remote_on || (!self.config.pc_speaker.is_empty() && !self.config.cw_audio_in.is_empty()) {
                     self.sound_controls(ui);
                 }
                 if let Some(note) = self.link.note().filter(|_| self.config.remote_on) {
@@ -8375,6 +8464,7 @@ impl eframe::App for ElecraftP3App {
         self.station.show(ctx, self.config.dark_mode);
         self.kpa_frame();
         self.power_frame();
+        self.pc_speaker_frame();
         self.kpa_window(ctx);
         // IP connected switch / KAT500: set them for VFO A's band when it changes.
         // The band comes from VFO A's frequency (never VFO B), falling back to the

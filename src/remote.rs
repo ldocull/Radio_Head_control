@@ -1459,14 +1459,14 @@ impl Sorter {
 }
 
 /// A thread that reads a sound input, stopped when dropped
-struct SoundJob {
+pub struct SoundJob {
     device: String,
     running: Arc<AtomicBool>,
     problem: Arc<Mutex<String>>,
 }
 
 impl SoundJob {
-    fn start(device: &str, out: impl FnMut(&[f32], u32) + Send + 'static) -> Self {
+    pub fn start(device: &str, out: impl FnMut(&[f32], u32) + Send + 'static) -> Self {
         let job = SoundJob {
             device: device.to_string(),
             running: Arc::new(AtomicBool::new(true)),

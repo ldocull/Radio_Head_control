@@ -106,6 +106,10 @@ pub struct AppConfig {
     // The sound output that feeds the radio, for a remote's voice and data ("" = none; per rig)
     #[serde(default)]
     pub radio_sound_out: String,
+    // The radio's sound played on this PC's speaker, at the shack ("" = not played; per rig).
+    // Volume and Mute are the remote's (remote_volume, remote_mute).
+    #[serde(default)]
+    pub pc_speaker: String,
     pub window_x: f32,
     pub window_y: f32,
     pub window_width: f32,
@@ -548,6 +552,7 @@ impl Default for AppConfig {
             share_tx: false,
             share_watchdog_ms: default_watchdog_ms(),
             radio_sound_out: String::new(),
+            pc_speaker: String::new(),
             window_x: 100.0,
             window_y: 100.0,
             window_width: 920.0,
@@ -727,10 +732,11 @@ pub struct Rig {
 
 /// The settings a rig keeps, with everything that starts "iq_", "rtl_" or "remote_". The rest (window,
 /// logger, spots, CW messages, rotator, amplifier, ...) is the same for every rig.
-const RIG_SETTINGS: [&str; 20] = [
+const RIG_SETTINGS: [&str; 21] = [
     "radio", "comm_port", "comm_rate", "cat_link", "rigctld_host", "rigctld_port", "video_source",
     "p3_present", "p3_deck", "bare_deck", "show_meters", "mic_line_in", "two_speakers", "has_2m",
     "scope_avg", "classic_meter", "cw_audio_in", "radio_sound_out", "kpa_port", "kpa_rate",
+    "pc_speaker",
 ];
 
 /// What goes with a make of radio: its COM port and the way its spectrum is shown.
@@ -882,6 +888,7 @@ impl AppConfig {
         };
         // (a rig saved before there was this setting has no KPA500)
         all.insert("kpa_port".into(), "".into());
+        all.insert("pc_speaker".into(), "".into());
         all.insert("remote_spectrum".into(), default_remote_spectrum().into());
         all.insert("remote_sound_rate".into(), 0.into());
         all.extend(self.rigs[i].settings.clone());
