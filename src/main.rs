@@ -8654,8 +8654,86 @@ fn keep_crash_log() {
     }
 }
 
+/// Windows: a crash that is no panic (an access violation, say) is written to crash.log
+/// too: the fault, where, the thread, and the calls that led there. The addresses come
+/// first, as offsets in Radio_Head.exe (looked up later with its .pdb, should anything
+/// after them fail in a damaged program), then the same with names.
+#[cfg(windows)]
+fn catch_native_crashes() {
+    use std::ffi::c_void;
+    #[repr(C)]
+    struct ExceptionRecord {
+        code: u32,
+        flags: u32,
+        next: *mut ExceptionRecord,
+        address: *mut c_void,
+        params: u32,
+        info: [usize; 15],
+    }
+    #[repr(C)]
+    struct ExceptionPointers {
+        record: *mut ExceptionRecord,
+        context: *mut c_void,
+    }
+    type Filter = unsafe extern "system" fn(*mut ExceptionPointers) -> i32;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetUnhandledExceptionFilter(filter: Option<Filter>) -> Option<Filter>;
+        fn RtlCaptureStackBackTrace(skip: u32, count: u32, frames: *mut *mut c_void, hash: *mut u32) -> u16;
+        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+    }
+    unsafe extern "system" fn filter(p: *mut ExceptionPointers) -> i32 {
+        use std::io::Write;
+        // SAFETY: Windows hands the filter valid exception pointers
+        let (code, at, kind, target) = unsafe {
+            let r = &*(*p).record;
+            (r.code, r.address as usize, r.info[0], r.info[1])
+        };
+        let base = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
+        let mut frames = [std::ptr::null_mut(); 48];
+        let n = unsafe { RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+        let mut err = std::io::stderr(); // (crash.log, see keep_crash_log)
+        let what = match (code, kind) {
+            (0xc000_0005, 0) => "reading",
+            (0xc000_0005, 1) => "writing",
+            (0xc000_0005, 8) => "running",
+            _ => "",
+        };
+        let _ = writeln!(
+            err,
+            "{}  {}  crash 0x{:08x} at Radio_Head.exe+0x{:x} ({} 0x{:x}), thread '{}'",
+            utc_now(),
+            VERSION,
+            code,
+            at.wrapping_sub(base),
+            what,
+            target,
+            std::thread::current().name().unwrap_or("unnamed")
+        );
+        let _ = write!(err, "calls:");
+        for f in &frames[..n] {
+            let a = *f as usize;
+            if a >= base && a - base < 0x1000_0000 {
+                let _ = write!(err, " +0x{:x}", a - base);
+            } else {
+                let _ = write!(err, " 0x{:x}", a);
+            }
+        }
+        let _ = writeln!(err);
+        let _ = writeln!(err, "{}\n", std::backtrace::Backtrace::force_capture());
+        let _ = err.flush();
+        0 // EXCEPTION_CONTINUE_SEARCH: Windows ends the program and reports it as before
+    }
+    // SAFETY: installs a function that lives for the whole program
+    unsafe {
+        SetUnhandledExceptionFilter(Some(filter));
+    }
+}
+
 fn main() -> eframe::Result<()> {
     keep_crash_log();
+    #[cfg(windows)]
+    catch_native_crashes();
     let config = AppConfig::load();
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([
