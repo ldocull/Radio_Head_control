@@ -4831,20 +4831,25 @@ impl ElecraftP3App {
             self.send_cat(if on { "NB1;NB;" } else { "NB0;NB;" });
         }
 
-        // K3 in CW: XFIL in NTCH's place, as an on/off for DUAL PB (XFIL held at the rig),
-        // lit from the K3's own reading (IC byte c bit 5)
-        if self.config.radio == Radio::K3 && self.cw_decode_mode() {
+        // K3 / KX3 in CW: XFIL (K3) or APF (KX3) in NTCH's place, as an on/off for DUAL PB
+        // (XFIL held at the K3) or APF (tapped at the KX3), lit from the radio's own reading (IC byte c bit 5)
+        let elecraft = matches!(self.config.radio, Radio::K3 | Radio::KX3);
+        if elecraft && self.cw_decode_mode() {
+            let kx3 = self.config.radio == Radio::KX3;
             if widgets::pill_button(
                 ui,
-                "XFIL",
+                if kx3 { "APF" } else { "XFIL" },
                 dual_pb == Some(true),
-                "DUAL PB on/off (holds XFIL on the K3): the CW dual passband filter. \
-                 Lit while it is on.",
+                if kx3 {
+                    "APF on/off (the KX3's APF switch): the CW audio peaking filter. Lit while it is on."
+                } else {
+                    "DUAL PB on/off (holds XFIL on the K3): the CW dual passband filter. Lit while it is on."
+                },
             )
             .clicked()
             {
                 self.rig_state.lock().unwrap().dual_pb = Some(dual_pb != Some(true));
-                self.send_cat("SWH29;IC;");
+                self.send_cat(if kx3 { "SWT20;IC;" } else { "SWH29;IC;" });
                 self.send_cat(comms::PASSBAND_QUERY);
             }
             return;
@@ -6891,8 +6896,8 @@ impl eframe::App for ElecraftP3App {
         }
         self.sync_cw_decode(ctx);
         self.bset_tick();
-        if read_filter && self.config.radio == Radio::K3 && self.cw_decode_mode() {
-            // XFIL's light: DUAL PB on or off for this band / mode
+        if read_filter && matches!(self.config.radio, Radio::K3 | Radio::KX3) && self.cw_decode_mode() {
+            // XFIL's light: DUAL PB (K3) or APF (KX3) on or off for this band / mode
             self.send_cat("IC;");
         }
 

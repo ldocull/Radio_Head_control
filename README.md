@@ -240,6 +240,7 @@ Under the centre buttons:
 | NB | Noise blanker on / off (`NB0` / `NB1`) |
 | NTCH | Notch on / off (K3: taps NTCH; KX3: holds APF). Lit for the auto or the manual notch |
 | XFIL | K3 in CW / CW-R, in NTCH's place: DUAL PB on / off (holds XFIL on the K3). Lit from the K3's own reading (`IC` byte c bit 5). Fine-tune the width with the slider under VFO A |
+| APF | KX3 in CW / CW-R, in NTCH's place: the audio peaking filter on / off (taps APF on the KX3). Lit from the KX3's own reading (`IC` byte c bit 5) |
 
 All three light from the radio's own state, so a change made at the radio shows too. They
 are read when the radio connects, on every band or mode change, and after each click.
@@ -1123,6 +1124,7 @@ src/
 | Sub receiver | `SB0` / `SB1` (dual watch on the KX3) |
 | Noise controls | `NB0` / `NB1` / `NB;` noise blanker; NR and NTCH read back with `K31;DS;K30;` (DS extra icon byte) |
 | XFIL (K3, CW) | `SWH29` holds XFIL (DUAL PB on / off); `IC;` reads it back, on a band / mode change and after each click |
+| APF (KX3, CW) | `SWT20` taps APF; `IC;` reads it back the same way |
 | VFO lock | `LK` / `LK$` (0 unlocked, 1 locked) |
 | Mic input | LINE: `MN015;MP000;MN053;UP;UP;UP;MN255;` MIC: `MN015;MP000;MN053;DN;DN;DN;MN255;` |
 | Mic input (KX3) | LINE: `MN135;MP000;MN082;MP000;MN255;` MIC: `MN135;MP016;MN082;MP001;MN255;` |
