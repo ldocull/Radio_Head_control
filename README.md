@@ -255,7 +255,7 @@ what the radio reports, read every second or two and after a band change. The K3
 power per band, so the readout follows the band; the KX3 and the Yaesus have one for all
 bands. Scroll over it to step it like a VFO (1 W; on the KX3 0.1 W below 5 W, then 0.5 W),
 or click it, type a value and press Enter (Esc cancels). Ranges: K3 0-110 W, KX3 0.1-15 W
-(3 W on 2 m), FT-710 / FT-891 5-100 W. Nothing about power is kept on the PC.
+(3 W on 2 m), FT-710 / FT-891 5-100 W.
 
 With an amplifier in use the readout turns amber and shows **KPA** or **GPA**, and no power
 above its limit reaches the radio, whoever asks: this program, Hamlib or the laptop.
@@ -263,7 +263,8 @@ above its limit reaches the radio, whoever asks: this program, Hamlib or the lap
 - KPA500 (in OPER, or asked for it): **Most drive in OPER**, in Setup, default 24 W. OPER
   waits until a higher power has been lowered to it. Turned above it at the radio's own
   knob, the amplifier goes to STBY; a band change that brings a higher power for that band
-  lowers it instead.
+  lowers it instead. Out of OPER, the power from before comes back (a K3 with the AUX cable
+  and PWR SET = PER-BAND changes between its two powers by itself, and those are kept).
 - GPA100 (AMP button on): **Most drive while on**, default 5 W. Above it, the power is
   lowered to half of it (2.5 W).
 
@@ -741,7 +742,10 @@ near 20.6 MHz from folding onto the display.
   limit, no connection (the GPA100's Bluetooth is let go when you switch to a rig without it).
   Tick the GPA100 on a QRP rig (the KX3) and the KPA500 on the rig it is cabled to (the K3).
 - **KPA500 window**: its own window, like Antennas (the AMP button opens it). It can go to
-  another screen and opens where it was last, unless that screen is gone.
+  another screen and opens where it was last, unless that screen is gone, and has its own
+  **Stay on top**. The power bar is green to 500 W, yellow to 600 and red above. **OFF** puts the
+  amplifier in standby and switches it off once nothing is transmitted; **ON** switches it on
+  again (its rear switch has to be on).
 - **Gather windows** (Setup, beside Apply & Save): brings this window, Antennas and the
   KPA500 window to the top left of the main screen, for one lost on a screen no longer there.
 - **App Audio Interface** (shack PC's Setup, under Radio and video, per rig): WSJT-X, VARA,

@@ -216,6 +216,69 @@ fn spot_mode(spot: &spots::Spot) -> String {
 
 /// A coloured status dot and its text, wrapped to the column: a long error (such as a
 /// port already in use) must not widen the window.
+/// The KPA500 window's inner width, and in how many frames it finds its place as it opens
+const KPA_W: f32 = 340.0;
+const KPA_SETTLE: u8 = 5;
+
+/// The KPA500's power, in the same colours on the dark and the light theme: mid gray, filled
+/// green to 500 W, yellow to 600 and red above, with bold black figures in the middle.
+/// `None`: the amplifier does not answer.
+fn kpa_power_bar(ui: &mut egui::Ui, watts: Option<f32>) {
+    const FULL: f32 = 700.0; // (as the amplifier's own bar)
+    let zones = [
+        (0.0, 500.0, egui::Color32::from_rgb(70, 200, 110)),
+        (500.0, 600.0, egui::Color32::from_rgb(245, 205, 60)),
+        (600.0, FULL, egui::Color32::from_rgb(240, 95, 80)),
+    ];
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 4.0, egui::Color32::from_gray(150));
+    let x = |w: f32| rect.left() + rect.width() * (w / FULL).clamp(0.0, 1.0);
+    let now = watts.unwrap_or(0.0);
+    for (from, to, color) in zones {
+        if now > from {
+            let part = egui::Rect::from_x_y_ranges(x(from)..=x(now.min(to)), rect.y_range());
+            // (round only where the bar's own ends are)
+            let mut r = egui::Rounding::ZERO;
+            if from == 0.0 {
+                (r.nw, r.sw) = (4.0, 4.0);
+            }
+            if now >= FULL && to == FULL {
+                (r.ne, r.se) = (4.0, 4.0);
+            }
+            p.rect_filled(part, r, color);
+        }
+    }
+    let text = watts.map_or("--".into(), |w| format!("{:.0} W", w));
+    // The font has no bold: drawn twice, a little apart
+    for dx in [-0.5, 0.5] {
+        p.text(rect.center() + egui::vec2(dx, 0.0), egui::Align2::CENTER_CENTER, &text, egui::FontId::proportional(24.0), egui::Color32::BLACK);
+    }
+}
+
+/// Setup's left column: text in it wraps at this width, and so cannot widen the window
+const SETUP_COL_W: f32 = 345.0;
+
+/// A name (a sound device's) cut to what fits a drop-down list in Setup
+fn fit_name(ui: &egui::Ui, name: &str) -> String {
+    const MOST: f32 = 240.0;
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let mut w = 0.0;
+    let fits = ui.fonts(|f| {
+        name.chars()
+            .take_while(|c| {
+                w += f.glyph_width(&font, *c);
+                w <= MOST
+            })
+            .count()
+    });
+    if fits == name.chars().count() {
+        name.to_string()
+    } else {
+        format!("{}\u{2026}", name.chars().take(fits.saturating_sub(1)).collect::<String>().trim_end())
+    }
+}
+
 fn status_line(ui: &mut egui::Ui, color: egui::Color32, text: &str) {
     ui.horizontal_top(|ui| {
         ui.colored_label(color, "●");
@@ -376,6 +439,8 @@ struct ElecraftP3App {
     /// RF power: the amplifier watch, the last wheel step (shown until the radio answers)
     /// and the text being typed in place of the readout
     power_watch: power::Watch,
+    power_kept: power::Kept,
+    kpa_was_oper: bool,
     power_pending: Option<(f32, Instant)>,
     power_edit: Option<String>,
     power_note: Option<(String, Instant)>,
@@ -429,6 +494,9 @@ struct ElecraftP3App {
     kpa: kpa500::Kpa,
     /// The KPA500's window
     kpa_open: bool,
+    /// Its window's inner height, and frames left in which it is put to its place
+    kpa_height: f32,
+    kpa_settle: u8,
     // Setup window (serial / video settings + optional Hamlib server)
     setup_open: bool,
     /// The name being typed for a rig, and whether it is a new one (else a rename)
@@ -623,6 +691,7 @@ impl ElecraftP3App {
             Arc::clone(&radio_out.player),
             Arc::clone(&app_out.player),
         );
+        let power_kept = power::Kept::new(config.kpa_power_before.clone(), config.kpa_drive);
         let mut app = Self {
             config,
             rig_state,
@@ -671,6 +740,8 @@ impl ElecraftP3App {
             kpa_asked: false,
             gpa_was_used: false,
             power_watch: power::Watch::default(),
+            power_kept,
+            kpa_was_oper: false,
             power_pending: None,
             power_edit: None,
             power_note: None,
@@ -705,6 +776,8 @@ impl ElecraftP3App {
             amp: amp::Amp::new(amp_ptt_ble),
             kpa: Default::default(),
             kpa_open: false,
+            kpa_height: 140.0,
+            kpa_settle: KPA_SETTLE,
             setup_open: false,
             rig_name: None,
             title: String::new(),
@@ -1198,7 +1271,7 @@ impl ElecraftP3App {
         }
         if self.kpa.is_set_up() {
             let v = self.kpa.view();
-            if v.on && (v.operate || self.kpa.is_holding()) {
+            if v.on && (v.operate || self.kpa.wants_operate()) {
                 let most = self.config.kpa_drive;
                 return Some(power::Amp { name: "KPA500", most, lower_to: most, standby: true });
             }
@@ -1233,14 +1306,23 @@ impl ElecraftP3App {
         self.kpa.set_most(self.config.kpa_drive);
         let amp = self.power_amp();
         power::set_cap(amp.as_ref().map(|a| a.most));
-        let (watts, band) = {
+        let (watts, band, receives) = {
             let st = self.rig_state.lock().unwrap();
-            (st.power.filter(|_| st.connected), st.band_a)
+            (st.power.filter(|_| st.connected), st.band_a, st.connected && !st.is_tx)
         };
         let vhf = comms::is_vhf(band);
+        let oper = amp.is_some() && self.kpa.view().operate;
+        if oper && !std::mem::replace(&mut self.kpa_was_oper, oper) {
+            self.power_watch.in_operate(Instant::now());
+        }
+        self.kpa_was_oper = oper;
         match self.power_watch.step(amp.as_ref(), watts, band, Instant::now()) {
             Some(power::Act::Set(w)) => {
                 let name = amp.as_ref().map_or("", |a| a.name);
+                // (not for the GPA100: with the AMP button off it may still be amplifying)
+                if let Some(from) = watts.filter(|_| name == "KPA500") {
+                    self.power_kept.lowered(band, from, w);
+                }
                 self.send_cat(&power::set(self.config.radio, w, vhf));
                 self.power_note = Some((format!("Power lowered to {} for the {}", power::text(w), name), Instant::now()));
             }
@@ -1250,6 +1332,22 @@ impl ElecraftP3App {
                 self.power_note = Some((format!("KPA500 to STBY: power above {}", power::text(most)), Instant::now()));
             }
             None => {}
+        }
+        if !self.config.remote_on {
+            let v = self.kpa.view();
+            let bypassed = receives && !v.operate && (v.on || v.off);
+            match self.power_kept.step(amp.is_some(), bypassed, watts, band, Instant::now()) {
+                Some(power::Back::Ask) => self.send_cat(power::ask(self.config.radio)),
+                Some(power::Back::Set(w)) => {
+                    self.send_cat(&power::set(self.config.radio, w, vhf));
+                    self.power_note = Some((format!("Power back to {}: the KPA500 is out of OPER", power::text(w)), Instant::now()));
+                }
+                None => {}
+            }
+            if self.config.kpa_power_before != self.power_kept.before() {
+                self.config.kpa_power_before = self.power_kept.before().to_vec();
+                self.config.save();
+            }
         }
         self.power_note.take_if(|n| n.1.elapsed() >= Duration::from_secs(10));
     }
@@ -1348,7 +1446,7 @@ impl ElecraftP3App {
     /// OPER, STBY or clearing a fault was clicked
     fn kpa_ask(&self, ask: kpa500::Ask) {
         if self.config.remote_on {
-            if ask != kpa500::Ask::Operate || self.remote_may_tx(true) {
+            if !matches!(ask, kpa500::Ask::Operate | kpa500::Ask::PowerOn) || self.remote_may_tx(true) {
                 self.link.ask_amp(ask);
             }
         } else {
@@ -1399,28 +1497,46 @@ impl ElecraftP3App {
         let title = if self.config.remote_on { "KPA500 in the shack" } else { "KPA500" };
         let mut builder = egui::ViewportBuilder::default()
             .with_title(title)
-            .with_inner_size([340.0, 125.0])
+            .with_inner_size([KPA_W, self.kpa_height])
             .with_resizable(false)
-            .with_window_level(if self.config.stay_on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal });
-        // (unless that is off the screen now: a monitor unplugged)
-        if let Some([x, y]) = self.config.kpa_window_pos.filter(|p| platform::window_place_visible(p[0], p[1])) {
-            builder = builder.with_position([x, y]);
+            .with_window_level(if self.config.stay_on_top || self.config.kpa_on_top {
+                egui::WindowLevel::AlwaysOnTop
+            } else {
+                egui::WindowLevel::Normal
+            });
+        // Put there while it opens only, or it would pull against a drag. The place is in
+        // pixels: points differ between monitors of different scaling, and which scaling the
+        // window has is known only once it is on its monitor.
+        // (not if that is off the screen now: a monitor unplugged)
+        let put = self.config.kpa_window_px.filter(|p| self.kpa_settle > 0 && platform::window_place_visible(p[0], p[1]));
+        if let Some([x, y]) = put {
+            let k = ctx.pixels_per_point();
+            builder = builder.with_position([x / k, y / k]);
         }
-        let mut place = None;
+        let mut place: Option<[f32; 2]> = None;
+        let mut height = self.kpa_height;
+        let mut on_top = self.config.kpa_on_top;
         ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("kpa500_window"), builder, |ctx, class| {
             if ctx.input(|i| i.viewport().close_requested()) {
                 open = false;
             }
+            let k = ctx.pixels_per_point();
             place = ctx.input(|i| {
-                (i.viewport().minimized != Some(true)).then_some(i.viewport().outer_rect).flatten().map(|r| r.min)
+                let v = i.viewport();
+                (v.minimized != Some(true)).then_some(v.outer_rect).flatten().map(|r| [(r.min.x * k).round(), (r.min.y * k).round()])
             });
+            if let (Some(want), Some(is)) = (put, place) {
+                if want != is {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(want[0] / k, want[1] / k)));
+                }
+            }
             let body = |ui: &mut egui::Ui| {
-                ui.set_width(320.0);
+                ui.set_width(KPA_W - 16.0);
                 ui.horizontal(|ui| {
                     let button = |text: &str, lit: bool, color: egui::Color32| {
                         let t = egui::RichText::new(text).size(16.0).strong();
                         let b = egui::Button::new(if lit { t.color(egui::Color32::BLACK) } else { t });
-                        (if lit { b.fill(color) } else { b }).min_size(egui::vec2(96.0, 32.0))
+                        (if lit { b.fill(color) } else { b }).min_size(egui::vec2(80.0, 32.0))
                     };
                     let may = !self.config.remote_on || self.remote_may_tx(false);
                     if ui
@@ -1443,6 +1559,26 @@ impl ElecraftP3App {
                     if v.fault != 0 && ui.add(button("CLEAR", false, red)).on_hover_text("Clear the fault").clicked() {
                         ask = Some(kpa500::Ask::ClearFault);
                     }
+                    if v.can_power {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let text = egui::RichText::new(if v.on { "OFF" } else { "ON" }).size(14.0);
+                            let b = egui::Button::new(text).min_size(egui::vec2(46.0, 32.0));
+                            let r = ui.add_enabled(v.on || (v.off && may), b);
+                            let r = r.on_hover_text(if v.on {
+                                "Turns the amplifier off: standby at once, then off when nothing is transmitted"
+                            } else {
+                                "Turns the amplifier on"
+                            });
+                            let r = r.on_disabled_hover_text(if v.off {
+                                "The shack PC does not let the remote transmit (its Setup)"
+                            } else {
+                                "The amplifier does not answer: its rear switch has to be on"
+                            });
+                            if r.clicked() {
+                                ask = Some(if v.on { kpa500::Ask::PowerOff } else { kpa500::Ask::PowerOn });
+                            }
+                        });
+                    }
                 });
                 ui.add_space(6.0);
                 if v.fault != 0 {
@@ -1452,12 +1588,8 @@ impl ElecraftP3App {
                             .strong(),
                     );
                 }
-                ui.add(
-                    egui::ProgressBar::new(if v.on { v.watts as f32 / 600.0 } else { 0.0 })
-                        .desired_height(18.0)
-                        .fill(if v.watts > 500 { red } else { green })
-                        .text(if v.on { format!("{} W", v.watts) } else { "--".into() }),
-                );
+                kpa_power_bar(ui, v.on.then_some(v.watts as f32));
+                ui.add_space(2.0);
                 ui.horizontal(|ui| {
                     let swr = if v.swr >= 1.0 { format!("{:.1}", v.swr) } else { "--".into() };
                     let swr = egui::RichText::new(format!("SWR {}", swr)).strong();
@@ -1472,7 +1604,22 @@ impl ElecraftP3App {
                 if !v.note.is_empty() {
                     ui.label(egui::RichText::new(&v.note).color(amber));
                 }
-                ui.label(egui::RichText::new(&v.status).small().weak());
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(KPA_W - 120.0);
+                        ui.add(egui::Label::new(egui::RichText::new(&v.status).small().weak()).wrap());
+                    });
+                    {
+                        // (over a main window that stays on top it has to as well)
+                        let forced = self.config.stay_on_top;
+                        let mut shown = on_top || forced;
+                        let r = ui.add_enabled(!forced, egui::Checkbox::new(&mut shown, egui::RichText::new("Stay on top").small()));
+                        if r.on_disabled_hover_text("The main window's Stay on Top is on, so this one is too").changed() {
+                            on_top = shown;
+                        }
+                    }
+                });
+                height = ui.cursor().top() - ui.max_rect().top() - ui.spacing().item_spacing.y;
             };
             if class == egui::ViewportClass::Immediate {
                 egui::CentralPanel::default().show(ctx, body);
@@ -1481,11 +1628,24 @@ impl ElecraftP3App {
                 egui::Window::new(title).id(egui::Id::new("kpa500_window")).open(&mut open).collapsible(false).resizable(false).show(ctx, body);
             }
         });
-        if let Some(p) = place {
-            self.config.kpa_window_pos = Some([p.x, p.y]);
+        // As tall as what is in it (a fault or a note adds a line)
+        let height = (height + 16.0).ceil();
+        if (height - self.kpa_height).abs() > 1.0 {
+            self.kpa_height = height;
+            ctx.request_repaint();
+        }
+        if self.kpa_settle > 0 {
+            self.kpa_settle -= 1;
+            ctx.request_repaint();
+        } else if place.is_some() {
+            self.config.kpa_window_px = place;
+        }
+        if !open || on_top != self.config.kpa_on_top {
+            self.config.kpa_on_top = on_top;
+            self.config.save();
         }
         if !open {
-            self.config.save();
+            self.kpa_settle = KPA_SETTLE;
         }
         if let Some(a) = ask {
             self.kpa_ask(a);
@@ -1500,7 +1660,8 @@ impl ElecraftP3App {
         ctx.send_viewport_cmd_to(egui::ViewportId::from_hash_of("wr9r_station_window"), at(120.0, 120.0));
         ctx.send_viewport_cmd_to(egui::ViewportId::from_hash_of("kpa500_window"), at(200.0, 200.0));
         (self.config.window_x, self.config.window_y) = (40.0, 40.0);
-        self.config.kpa_window_pos = Some([200.0, 200.0]);
+        let k = ctx.pixels_per_point();
+        self.config.kpa_window_px = Some([200.0 * k, 200.0 * k]);
         self.config.save();
     }
 
@@ -2541,7 +2702,7 @@ impl ElecraftP3App {
                 let shown = if pick.is_empty() { none.to_string() } else { pick.clone() };
                 egui::ComboBox::from_id_salt(label)
                     .width(190.0)
-                    .selected_text(shown)
+                    .selected_text(fit_name(ui, &shown))
                     .show_ui(ui, |ui| {
                         ui.selectable_value(pick, String::new(), none);
                         for d in &self.out_devices {
@@ -2992,7 +3153,7 @@ impl ElecraftP3App {
             let none = "None (apps use the radio's)";
             egui::ComboBox::from_id_salt("app_to_combo")
                 .width(190.0)
-                .selected_text(if was.0.is_empty() { none } else { &was.0 })
+                .selected_text(fit_name(ui, if was.0.is_empty() { none } else { &was.0 }))
                 .show_ui(ui, |ui| {
                     let pick = &mut self.config.app_sound_to;
                     ui.selectable_value(pick, String::new(), none);
@@ -3027,7 +3188,7 @@ impl ElecraftP3App {
             let shown = if self.config.app_sound_from.is_empty() { "None" } else { &self.config.app_sound_from }.to_string();
             egui::ComboBox::from_id_salt("app_from_combo")
                 .width(190.0)
-                .selected_text(shown)
+                .selected_text(fit_name(ui, &shown))
                 .show_ui(ui, |ui| {
                     let pick = &mut self.config.app_sound_from;
                     ui.selectable_value(pick, String::new(), "None");
@@ -3048,14 +3209,13 @@ impl ElecraftP3App {
             }
         }
         ui.label("");
-        ui.scope(|ui| {
-            ui.set_max_width(300.0);
+        ui.vertical(|ui| {
             if self.config.app_sound_to.is_empty() {
                 ui.hyperlink_to(egui::RichText::new("get VB-CABLE").small(), "https://vb-audio.com/Cable/");
             } else {
                 ui.label(
                     egui::RichText::new(format!(
-                        "In every app: input {},\noutput {},\nradio and PTT by Hamlib NET rigctl 127.0.0.1:{}",
+                        "In every app: input {}, output {}, radio and PTT by Hamlib NET rigctl 127.0.0.1:{}",
                         self.config.app_sound_from, self.config.app_sound_to, self.config.hamlib_port
                     ))
                     .small()
@@ -3118,7 +3278,7 @@ impl ElecraftP3App {
         .to_string();
         egui::ComboBox::from_id_salt("pc_speaker_combo")
             .width(190.0)
-            .selected_text(shown)
+            .selected_text(fit_name(ui, &shown))
             .show_ui(ui, |ui| {
                 let pick = &mut self.config.pc_speaker;
                 ui.selectable_value(pick, String::new(), none);
@@ -3151,7 +3311,7 @@ impl ElecraftP3App {
             let was = self.config.radio_sound_out.clone();
             egui::ComboBox::from_id_salt("radio_out_combo")
                 .width(190.0)
-                .selected_text(if was.is_empty() { none } else { &was })
+                .selected_text(fit_name(ui, if was.is_empty() { none } else { &was }))
                 .show_ui(ui, |ui| {
                     let pick = &mut self.config.radio_sound_out;
                     ui.selectable_value(pick, String::new(), none);
@@ -3198,6 +3358,7 @@ impl ElecraftP3App {
                         ui.label(egui::RichText::new("Radio and video").strong());
                         egui::Grid::new("setup_radio_grid")
                             .num_columns(2)
+                            .max_col_width(SETUP_COL_W)
                             .spacing([10.0, 6.0])
                             .show(ui, |ui| {
                                 p3_changed |= self.remote_setup(ui);
@@ -3475,7 +3636,7 @@ impl ElecraftP3App {
                                         };
                                         egui::ComboBox::from_id_salt("iq_dev_combo")
                                             .width(190.0)
-                                            .selected_text(shown)
+                                            .selected_text(fit_name(ui, &shown))
                                             .show_ui(ui, |ui| {
                                                 ui.selectable_value(
                                                     &mut self.config.iq_device,
@@ -3676,7 +3837,7 @@ impl ElecraftP3App {
                                     ui.end_row();
 
                                     ui.label("rigctld port:");
-                                    ui.horizontal(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
                                         ui.add(
                                             egui::DragValue::new(&mut self.config.rigctld_port)
                                                 .range(1024..=65535),
@@ -4022,11 +4183,11 @@ impl ElecraftP3App {
             ui.add_enabled_ui(!self.config.rigs.is_empty() && !tx, |ui| {
                 egui::ComboBox::from_id_salt("rig_combo")
                     .width(230.0)
-                    .selected_text(match current {
+                    .selected_text(fit_name(ui, match current {
                         Some(i) => self.config.rigs[i].name.as_str(),
                         None if self.config.rigs.is_empty() => "(none saved yet)",
                         None => "(not saved)",
-                    })
+                    }))
                     .show_ui(ui, |ui| {
                         for (i, r) in self.config.rigs.iter().enumerate() {
                             if ui.selectable_label(current == Some(i), &r.name).clicked() && current != Some(i) {
@@ -5945,7 +6106,7 @@ impl ElecraftP3App {
             let shown = if self.config.cw_audio_in.is_empty() { none } else { &self.config.cw_audio_in }.to_string();
             egui::ComboBox::from_id_salt("radio_sound_combo")
                 .width(190.0)
-                .selected_text(shown)
+                .selected_text(fit_name(ui, &shown))
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.config.cw_audio_in, String::new(), none);
                     for d in &self.iq_devices {
@@ -5986,7 +6147,8 @@ impl ElecraftP3App {
             self.app_audio_setup(ui);
         }
         ui.label("CW decode:");
-        ui.scope(|ui| {
+        // (vertical: in a Grid's cell a plain scope is laid out sideways, and never wraps)
+        ui.vertical(|ui| {
             ui.set_max_width(280.0);
             let from = match (self.config.cw_audio_in.as_str(), self.config.radio.is_yaesu(), self.config.remote_on) {
                 (_, _, true) => "from the shack PC".to_string(),
@@ -6002,7 +6164,7 @@ impl ElecraftP3App {
         ui.label("");
         let st = self.cw_listener.status();
         let amber = egui::Color32::from_rgb(230, 150, 40);
-        ui.scope(|ui| {
+        ui.vertical(|ui| {
             // Narrow: a long line here would widen the window
             ui.set_max_width(280.0);
             if self.config.cw_audio_in.is_empty() {
@@ -7795,6 +7957,7 @@ impl eframe::App for ElecraftP3App {
                         if ui.selectable_label(self.kpa_open, text).on_hover_text(tip).clicked() {
                             self.kpa_open = !self.kpa_open;
                             if !self.kpa_open {
+                                self.kpa_settle = KPA_SETTLE;
                                 self.config.save(); // (where its window was)
                             }
                         }

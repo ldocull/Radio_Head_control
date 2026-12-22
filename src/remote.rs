@@ -1654,7 +1654,7 @@ fn session(mut conn: Conn, listener: &TcpListener, p: &BaseParts) -> Result<(), 
                 ToBase::Amp(a) => {
                     // (to transmit with it, the remote must be allowed to transmit)
                     let may = p.shared.lock().unwrap().info.may_tx;
-                    if may || a != kpa500::Ask::Operate {
+                    if may || !matches!(a, kpa500::Ask::Operate | kpa500::Ask::PowerOn) {
                         p.amp.ask(a, true);
                         p.ctx.request_repaint();
                     }

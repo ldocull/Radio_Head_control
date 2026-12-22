@@ -3,7 +3,8 @@
 //!
 //! The K3 keeps a power for each band, the KX3 and the Yaesus one for all bands. Either way
 //! the program shows only what the radio reports and asks again after a change and after a
-//! band change, so nothing about power is kept on this PC.
+//! band change. The one thing kept here is what the power was before it was lowered for the
+//! KPA500, to put it back ([`Kept`]).
 //!
 //! The K3 is set and read in whole watts (`PCnnn`), the Yaesus too. The KX3's low powers
 //! need tenths, so it is asked in its K22 form for a moment (`PCnnn0` = nnn tenths of a
@@ -171,6 +172,12 @@ pub struct Watch {
 }
 
 impl Watch {
+    /// The amplifier is in operate now: a K3 then goes to its own power for that, which is
+    /// lowered if need be, as after a band change
+    pub fn in_operate(&mut self, now: Instant) {
+        self.band_at = Some(now);
+    }
+
     /// Every frame: the amplifier in use (None: none), the power the radio reports and its
     /// band
     pub fn step(&mut self, amp: Option<&Amp>, watts: Option<f32>, band: Option<u8>, now: Instant) -> Option<Act> {
@@ -201,9 +208,133 @@ impl Watch {
     }
 }
 
+/// What [`Kept`] wants done
+#[derive(Clone, PartialEq, Debug)]
+pub enum Back {
+    /// Read the power again
+    Ask,
+    Set(f32),
+}
+
+/// The power before it was lowered for the KPA500, put back when the amplifier has left
+/// operate.
+///
+/// A K3 with PWR SET = PER-BAND and the AUX cable has two powers for each band, one for the
+/// amplifier in operate and one for standby, and changes between them itself. It is lowered
+/// before the amplifier goes to operate, so it is the standby one that was overwritten. Any
+/// other radio has one power, that stays at the drive level. Either way it is put back only
+/// if the radio does not come back to a power of its own.
+#[derive(Default)]
+pub struct Kept {
+    /// By band: the power before
+    before: Vec<(Option<u8>, f32)>,
+    /// What it was lowered to
+    to: f32,
+    /// The last power in operate, and its band
+    last: Option<(Option<u8>, f32)>,
+    band: Option<u8>,
+    since: Option<Instant>,
+    asked: bool,
+}
+
+impl Kept {
+    /// (the K3 takes up to a second to change between its two powers)
+    const ASK: Duration = Duration::from_millis(1500);
+    const DECIDE: Duration = Duration::from_millis(2500);
+
+    /// As it was when the program ended (with the amplifier in operate)
+    pub fn new(before: Vec<(Option<u8>, f32)>, to: f32) -> Self {
+        Self { before, to, ..Default::default() }
+    }
+
+    pub fn before(&self) -> &[(Option<u8>, f32)] {
+        &self.before
+    }
+
+    pub fn lowered(&mut self, band: Option<u8>, from: f32, to: f32) {
+        if !self.before.iter().any(|b| b.0 == band) {
+            self.before.push((band, from));
+        }
+        self.to = to;
+    }
+
+    /// Every frame. `using`: the amplifier is in operate or on its way there. `bypassed`: it
+    /// says that it is in standby or off, and the radio receives.
+    pub fn step(&mut self, using: bool, bypassed: bool, watts: Option<f32>, band: Option<u8>, now: Instant) -> Option<Back> {
+        if using {
+            self.last = watts.map(|w| (band, w)).or(self.last);
+        }
+        if using || !bypassed || band != self.band {
+            self.band = band;
+            (self.since, self.asked) = (None, false);
+            return None;
+        }
+        let i = self.before.iter().position(|b| b.0 == band)?;
+        let at = now.duration_since(*self.since.get_or_insert(now));
+        if at < Self::ASK {
+            return None;
+        }
+        if !std::mem::replace(&mut self.asked, true) {
+            return Some(Back::Ask);
+        }
+        let w = watts.filter(|_| at >= Self::DECIDE)?;
+        let was = self.before.swap_remove(i).1;
+        let same = |x: f32| (x - w).abs() < 0.6;
+        let ours = same(self.to) || self.last.is_some_and(|l| l.0 == band && same(l.1));
+        (ours && was > w).then_some(Back::Set(was))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_power_comes_back() {
+        let t = Instant::now();
+        let s = |n: u64| t + Duration::from_millis(n);
+        // `after`: what the radio reports once the amplifier is in standby
+        let leave = |k: &mut Kept, after: f32| {
+            assert_eq!(k.step(false, false, Some(22.0), Some(5), s(900)), None, "it has not said so");
+            assert_eq!(k.step(false, true, Some(after), Some(5), s(1000)), None);
+            assert_eq!(k.step(false, true, Some(after), Some(5), s(2600)), Some(Back::Ask));
+            assert_eq!(k.step(false, true, Some(after), Some(5), s(2700)), None);
+            let r = k.step(false, true, Some(after), Some(5), s(3600));
+            assert_eq!(k.step(false, true, Some(after), Some(5), s(9000)), None, "once");
+            r
+        };
+        let begin = || {
+            let mut k = Kept::default();
+            k.lowered(Some(5), 80.0, 24.0);
+            assert_eq!(k.step(true, false, Some(24.0), Some(5), s(0)), None);
+            assert_eq!(k.step(true, false, Some(22.0), Some(5), s(500)), None);
+            k
+        };
+        // The K3's standby power is the 24 W that was written over it
+        assert_eq!(leave(&mut begin(), 24.0), Some(Back::Set(80.0)));
+        // One power only: still at the drive that was used last
+        assert_eq!(leave(&mut begin(), 22.0), Some(Back::Set(80.0)));
+        // The radio came back to a power of its own
+        assert_eq!(leave(&mut begin(), 50.0), None);
+        // Never lowered: nothing is done
+        assert_eq!(Kept::default().step(false, true, Some(24.0), Some(5), s(9000)), None);
+
+        // Left on another band: put back when its band comes again, not before
+        let mut k = begin();
+        assert_eq!(k.step(true, false, Some(20.0), Some(9), s(600)), None);
+        for n in [1000, 3000, 4000] {
+            assert_eq!(k.step(false, true, Some(100.0), Some(9), s(n)), None);
+        }
+        assert_eq!(k.step(false, true, Some(100.0), Some(5), s(4050)), None);
+        assert_eq!(k.step(false, true, Some(24.0), Some(5), s(4100)), None);
+        assert_eq!(k.step(false, true, Some(24.0), Some(5), s(5700)), Some(Back::Ask));
+        // (in operate again before it was: still the first one)
+        assert_eq!(k.step(true, false, Some(24.0), Some(5), s(5800)), None);
+        k.lowered(Some(5), 30.0, 24.0);
+        assert_eq!(k.step(false, true, Some(24.0), Some(5), s(5900)), None);
+        assert_eq!(k.step(false, true, Some(24.0), Some(5), s(7500)), Some(Back::Ask));
+        assert_eq!(k.step(false, true, Some(24.0), Some(5), s(8500)), Some(Back::Set(80.0)));
+    }
 
     #[test]
     fn commands_and_answers() {
@@ -248,6 +379,10 @@ mod tests {
         // A band change brings that band's power: lowered, not standby
         assert_eq!(w.step(Some(&kpa), Some(24.0), Some(5), s(9500)), None);
         assert_eq!(w.step(Some(&kpa), Some(80.0), Some(6), s(10000)), Some(Act::Set(24.0)));
+        // Just in operate, and the K3 comes with a higher power of its own for that
+        w.in_operate(s(18000));
+        assert_eq!(w.step(Some(&kpa), Some(24.0), Some(6), s(18100)), None);
+        assert_eq!(w.step(Some(&kpa), Some(30.0), Some(6), s(19000)), Some(Act::Set(24.0)));
         // Not in use: nothing
         assert_eq!(w.step(None, Some(100.0), Some(6), s(20000)), None);
         // The GPA100 has no standby: it is lowered every time

@@ -161,11 +161,16 @@ pub struct AppConfig {
     pub amp_address: Option<String>,
     #[serde(default)]
     pub amp_ptt_ble: bool,
+    /// Where the KPA500 window was last, in the screen's pixels
+    #[serde(default)]
+    pub kpa_window_px: Option<[f32; 2]>,
+    #[serde(default)]
+    pub kpa_on_top: bool,
+    /// By band: the radio's power before it was lowered for the KPA500, still to be put back
+    #[serde(default)]
+    pub kpa_power_before: Vec<(Option<u8>, f32)>,
     /// The most drive the KPA500 gets in operate, and the GPA100 while in use, watts
     /// (power.rs holds every power command to it)
-    /// Where the KPA500 window was last (screen position)
-    #[serde(default)]
-    pub kpa_window_pos: Option<[f32; 2]>,
     #[serde(default = "default_kpa_drive")]
     pub kpa_drive: f32,
     #[serde(default = "default_gpa_drive")]
@@ -596,7 +601,9 @@ impl Default for AppConfig {
             gpa_used: false,
             amp_address: None,
             amp_ptt_ble: false,
-            kpa_window_pos: None,
+            kpa_window_px: None,
+            kpa_on_top: false,
+            kpa_power_before: Vec::new(),
             kpa_drive: 24.0,
             gpa_drive: 5.0,
             n3fjp_enabled: false,

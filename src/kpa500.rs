@@ -8,9 +8,11 @@
 //! Commands are those of Elecraft's "KPA500 Programmer's Reference": a set is not answered, so
 //! the state shown is what the amplifier says when asked.
 //!
-//! Turned off, it is in its boot loader, where a single letter is a command: 'P' turns it on, and
-//! a stray 'D' can hang it until its rear switch is used. So nothing sent here has either letter
-//! in it, and its rate is a setting: trying out rates would send it rubbish.
+//! Turned off, it is in its boot loader, where a single letter is a command: 'P' turns it on,
+//! 'I' is answered with "KPA500", and a stray 'D' can hang it until its rear switch is used. So
+//! nothing asked here over and over has a P or D in it, and its rate is a setting: trying out
+//! rates would send it rubbish. The one P goes out for a click on ON, by itself, and only
+//! after the boot loader has said who it is.
 
 use crate::station::RigNow;
 use eframe::egui;
@@ -31,6 +33,9 @@ const SLOW: Duration = Duration::from_millis(500);
 const SLOW_ASKS: [&str; 4] = ["^FL;", "^TM;", "^VI;", "^BN;"];
 /// Nothing heard for this long: it is off, or the cable is out.
 const SILENT: Duration = Duration::from_millis(1500);
+/// After the P: nothing is sent for this long, and by then it should have come on
+const QUIET: Duration = Duration::from_millis(1000);
+const STARTS: Duration = Duration::from_secs(12);
 const CONFIRMS: Duration = Duration::from_secs(2);
 /// The radio is asked afresh whether it transmits: the answer has this long to arrive.
 const LOOK: Duration = Duration::from_millis(400);
@@ -43,6 +48,9 @@ pub enum Ask {
     Operate,
     Standby,
     ClearFault,
+    /// (a remote sends these two only to a base whose view has `can_power`)
+    PowerOn,
+    PowerOff,
 }
 
 /// The amplifier as it is shown, here or at a remote
@@ -65,6 +73,12 @@ pub struct AmpView {
     /// The most drive it gets in operate, watts (set in the shack)
     #[serde(default)]
     pub most: f32,
+    /// It is switched off, and its boot loader answers: it can be turned on from here
+    #[serde(default)]
+    pub off: bool,
+    /// The program at the amplifier knows how to turn it on and off
+    #[serde(default)]
+    pub can_power: bool,
 }
 
 #[derive(Default)]
@@ -79,6 +93,12 @@ struct State {
     note: Option<(String, Instant)>,
     /// The remote put it in operate, or transmitted with it
     by_remote: bool,
+    /// Off is wished for: goes out once nothing is transmitted
+    off_at: Option<Instant>,
+    /// ON was clicked: the P has to go out
+    power_on: bool,
+    /// The P went out: it starts up
+    starting: Option<Instant>,
 }
 
 impl State {
@@ -127,9 +147,11 @@ impl State {
     }
 
     fn gone(&mut self, status: String) {
-        self.view = AmpView { status, ..Default::default() };
+        self.view = AmpView { status, can_power: true, ..Default::default() };
         self.queue.clear();
         self.sent = None;
+        self.off_at = None;
+        self.power_on = false;
         if self.held.take().is_some() {
             self.say("OPER not done: the amplifier does not answer");
         }
@@ -167,17 +189,35 @@ impl Kpa {
     pub fn ask(&self, ask: Ask, remote: bool) {
         let mut st = self.0.lock().unwrap();
         st.note = None;
+        if ask == Ask::PowerOn {
+            if st.view.off && st.starting.is_none() {
+                st.power_on = true;
+            } else if !st.view.on {
+                st.say("ON not done: the amplifier does not answer");
+            }
+            return;
+        }
         if !st.view.on {
             return st.say("The amplifier does not answer");
         }
         match ask {
+            // Out of the way of the RF at once; off when nothing is transmitted
+            Ask::PowerOff => {
+                drop(st);
+                self.standby("");
+                self.0.lock().unwrap().off_at = Some(Instant::now());
+            }
+            Ask::PowerOn => {}
             Ask::Standby => {
                 drop(st);
                 self.standby("");
             }
             Ask::ClearFault => st.queue.push("^FLC;"),
             Ask::Operate if st.view.fault != 0 => st.say("OPER not done: clear the fault first"),
-            Ask::Operate => st.held = Some((Instant::now(), remote)),
+            Ask::Operate => {
+                st.off_at = None;
+                st.held = Some((Instant::now(), remote));
+            }
         }
     }
 
@@ -185,6 +225,7 @@ impl Kpa {
     pub fn standby(&self, why: &str) {
         let mut st = self.0.lock().unwrap();
         st.held = None;
+        st.off_at = None;
         if st.port.is_none() {
             return;
         }
@@ -220,6 +261,12 @@ impl Kpa {
 
     /// A wish for operate waits for the radio to receive: its state must be read afresh
     pub fn is_holding(&self) -> bool {
+        let st = self.0.lock().unwrap();
+        st.held.is_some() || st.off_at.is_some()
+    }
+
+    /// On its way to operate
+    pub fn wants_operate(&self) -> bool {
         self.0.lock().unwrap().held.is_some()
     }
 
@@ -252,6 +299,17 @@ impl Kpa {
                 st.queue.push("^OS1;");
                 st.sent = Some((true, Instant::now()));
                 st.by_remote = remote;
+            }
+        }
+        if let Some(at) = st.off_at {
+            if at.elapsed() >= ASK_LASTS {
+                st.off_at = None;
+                st.say("OFF not done: the radio kept transmitting");
+            } else if at.elapsed() < LOOK || rig.tx || st.view.watts > 0 || st.view.operate {
+                waits = "OFF: once nothing is transmitted";
+            } else {
+                st.off_at = None;
+                st.queue.push("^ON0;");
             }
         }
         if let Some((on, at)) = st.sent {
@@ -297,7 +355,7 @@ impl Kpa {
         let mut text = String::new();
         let mut buf = [0u8; 256];
         while running.load(Ordering::SeqCst) {
-            let orders = {
+            let (orders, on, wake) = {
                 let mut st = self.0.lock().unwrap();
                 if st.port.as_ref() != Some(at) {
                     return;
@@ -305,7 +363,10 @@ impl Kpa {
                 if heard.elapsed() >= SILENT {
                     heard = Instant::now();
                     // (its boot loader answers the I in ^VI; with its name)
-                    let status = if text.contains("KPA500") {
+                    let off = text.contains("KPA500");
+                    let status = if st.starting.is_some_and(|t| t.elapsed() < STARTS) {
+                        "The amplifier is starting".to_string()
+                    } else if off {
                         "The amplifier is off".to_string()
                     } else {
                         format!("No answer on {} at {}: is the amplifier on, and the cable in its RS232 PC jack?", port, rate)
@@ -315,17 +376,41 @@ impl Kpa {
                         st.gone(status);
                         ctx.request_repaint();
                     }
+                    if st.starting.is_some_and(|t| t.elapsed() >= STARTS) {
+                        st.starting = None;
+                        st.say("ON: the amplifier has not come on");
+                    }
+                    st.view.off = off && st.starting.is_none();
                 }
-                std::mem::take(&mut st.queue)
+                let wake = std::mem::take(&mut st.power_on) && st.view.off;
+                if wake {
+                    st.starting = Some(Instant::now());
+                    st.view.off = false;
+                    st.view.status = "The amplifier is starting".into();
+                }
+                (std::mem::take(&mut st.queue), st.view.on, wake)
             };
+            if wake {
+                // By itself, once, and then left alone while it checks its firmware
+                let sent = p.write_all(b"P").and_then(|_| p.flush());
+                text.clear();
+                heard = Instant::now();
+                (fast, slow) = (heard + QUIET, heard + QUIET);
+                ctx.request_repaint();
+                if sent.is_err() {
+                    self.0.lock().unwrap().starting = None;
+                }
+            }
             let mut out: String = orders.concat();
             if fast.elapsed() >= FAST || !orders.is_empty() {
                 fast = Instant::now();
-                out.push_str("^OS;^WS;");
+                // Volts and amps with the watts, or they show another moment than these
+                out.push_str(if on { "^OS;^WS;^VI;" } else { "^OS;" });
             }
             if slow.elapsed() >= SLOW {
                 slow = Instant::now();
-                out.push_str(SLOW_ASKS[next % SLOW_ASKS.len()]);
+                // (off or silent: only who it is)
+                out.push_str(if on { SLOW_ASKS[next % SLOW_ASKS.len()] } else { "^VI;" });
                 next += 1;
             }
             let mut failed = !out.is_empty() && p.write_all(out.as_bytes()).is_err();
@@ -349,6 +434,8 @@ impl Kpa {
                 if ["^OS0", "^OS1"].contains(&text[..i].trim()) || st.view.on {
                     heard = Instant::now();
                     st.view.on = true;
+                    st.view.off = false;
+                    st.starting = None;
                     st.view.status = format!("Connected on {} at {}", port, rate);
                     st.line(&text[..i]);
                 }
@@ -556,5 +643,109 @@ mod tests {
         assert!(v.on && v.operate && v.temp_c == Some(31) && v.status == "Connected on COM9 at 38400", "{:?}", v);
         // It went silent: nothing of it is shown any more
         assert!(!off.on && !off.operate && off.temp_c.is_none());
+    }
+
+    /// Off and on again: one P for a click, only to a boot loader that has said who it is
+    #[test]
+    fn turns_on_and_off() {
+        #[derive(Default)]
+        struct Amp {
+            on: bool,
+            deaf: bool,
+            out: std::collections::VecDeque<u8>,
+            line: String,
+            got: Arc<Mutex<String>>,
+        }
+        impl Read for Amp {
+            fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+                let Some(c) = self.out.pop_front() else {
+                    thread::sleep(Duration::from_millis(2));
+                    return Err(ErrorKind::TimedOut.into());
+                };
+                b[0] = c;
+                Ok(1)
+            }
+        }
+        impl Write for Amp {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                for &c in b {
+                    self.got.lock().unwrap().push(c as char);
+                    if self.deaf {
+                        continue;
+                    }
+                    if !self.on {
+                        match c {
+                            b'I' => self.out.extend(b"KPA500"),
+                            b'P' => self.on = true,
+                            _ => {}
+                        }
+                        continue;
+                    }
+                    self.line.push(c as char);
+                    if c == b';' {
+                        match std::mem::take(&mut self.line).as_str() {
+                            "^OS;" => self.out.extend(b"^OS0;"),
+                            "^WS;" => self.out.extend(b"^WS000 000;"),
+                            "^ON0;" => self.on = false,
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let got = Arc::new(Mutex::new(String::new()));
+        let run = |deaf: bool| {
+            let k = Kpa::default();
+            let at = ("COM9".to_string(), 38400);
+            k.set_port(Some((&at.0, at.1)));
+            let mut amp = Amp { deaf, got: got.clone(), ..Default::default() };
+            let k2 = k.clone();
+            let t = thread::spawn(move || k2.session(&at, &mut amp, &AtomicBool::new(true), &egui::Context::default()));
+            (k, t)
+        };
+        let until = |k: &Kpa, what: &dyn Fn(&AmpView) -> bool| {
+            let t = Instant::now();
+            while !what(&k.view()) {
+                assert!(t.elapsed() < Duration::from_secs(8), "{:?}", k.view());
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let ps = || got.lock().unwrap().matches('P').count();
+        // Nothing answers: a click sends nothing
+        let (k, t) = run(true);
+        until(&k, &|v| v.status.contains("No answer"));
+        k.ask(Ask::PowerOn, false);
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(ps(), 0);
+        k.set_port(None);
+        t.join().unwrap();
+
+        let (k, t) = run(false);
+        until(&k, &|v| v.off);
+        assert_eq!(ps(), 0, "never by itself");
+        // (two quick clicks are one)
+        k.ask(Ask::PowerOn, false);
+        k.ask(Ask::PowerOn, false);
+        until(&k, &|v| v.on);
+        k.ask(Ask::PowerOn, false);
+        // Off: standby at once, and off only when nothing is transmitted
+        let (rx, tx) = (RigNow { connected: true, tx: false, band: Some(5) }, RigNow { connected: true, tx: true, band: Some(5) });
+        k.ask(Ask::PowerOff, false);
+        thread::sleep(LOOK + Duration::from_millis(50));
+        k.serve(tx, || true);
+        thread::sleep(Duration::from_millis(100));
+        assert!(got.lock().unwrap().contains("^OS0;") && !got.lock().unwrap().contains("^ON0;"));
+        k.serve(rx, || true);
+        until(&k, &|v| v.off && !v.on);
+        thread::sleep(Duration::from_secs(2));
+        assert!(k.view().off, "it stays known as off, and stays off");
+        assert_eq!(ps(), 1);
+        assert!(!got.lock().unwrap().contains('D'));
+        k.set_port(None);
+        t.join().unwrap();
     }
 }
