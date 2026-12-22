@@ -440,6 +440,7 @@ struct ElecraftP3App {
     /// and the text being typed in place of the readout
     power_watch: power::Watch,
     power_kept: power::Kept,
+    tune_power: power::TunePower,
     kpa_was_oper: bool,
     power_pending: Option<(f32, Instant)>,
     power_edit: Option<String>,
@@ -692,6 +693,7 @@ impl ElecraftP3App {
             Arc::clone(&app_out.player),
         );
         let power_kept = power::Kept::new(config.kpa_power_before.clone(), config.kpa_drive);
+        let tune_power = power::TunePower::new(config.kpa_tun_before);
         let mut app = Self {
             config,
             rig_state,
@@ -741,6 +743,7 @@ impl ElecraftP3App {
             gpa_was_used: false,
             power_watch: power::Watch::default(),
             power_kept,
+            tune_power,
             kpa_was_oper: false,
             power_pending: None,
             power_edit: None,
@@ -1343,6 +1346,21 @@ impl ElecraftP3App {
                     self.power_note = Some((format!("Power back to {}: the KPA500 is out of OPER", power::text(w)), Instant::now()));
                 }
                 None => {}
+            }
+            // TUNE follows the power that is set while the KPA500 is in operate
+            let kpa = amp.as_ref().is_some_and(|a| a.name == "KPA500") && !self.config.radio.is_yaesu();
+            let answer = self.rig_state.lock().unwrap().tun_power.take();
+            if let Some(cmds) = self.tune_power.step(kpa, bypassed, receives, watts, answer, Instant::now()) {
+                self.send_cat(&cmds);
+            }
+            power::hold_tune(kpa && v.operate && !self.tune_power.is_safe(watts));
+            if power::take_refused() {
+                self.kpa.tell("TUNE not sent: could not see that the radio's TUN PWR is on NOR. Use STBY for TUNE");
+                (self.tune_on, self.tune_seen_tx) = (false, false);
+            }
+            if self.config.kpa_tun_before != self.tune_power.before() {
+                self.config.kpa_tun_before = self.tune_power.before();
+                self.config.save();
             }
             if self.config.kpa_power_before != self.power_kept.before() {
                 self.config.kpa_power_before = self.power_kept.before().to_vec();

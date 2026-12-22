@@ -272,6 +272,9 @@ above its limit reaches the radio, whoever asks: this program, Hamlib or the lap
   knob, the amplifier goes to STBY; a band change that brings a higher power for that band
   lowers it instead. Out of OPER, the power from before comes back (a K3 with the AUX cable
   and PWR SET = PER-BAND changes between its two powers by itself, and those are kept).
+  **TUNE** then gives no more than the power that is set: a number in the radio's CONFIG:TUN
+  PWR above it is put to NOR while the amplifier is in OPER, and back afterwards. If the
+  radio does not confirm that, TUNE is not sent.
 - GPA100 (AMP button on): **Most drive while on**, default 5 W. Above it, the power is
   lowered to half of it (2.5 W).
 

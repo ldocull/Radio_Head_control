@@ -169,6 +169,9 @@ pub struct AppConfig {
     /// By band: the radio's power before it was lowered for the KPA500, still to be put back
     #[serde(default)]
     pub kpa_power_before: Vec<(Option<u8>, f32)>,
+    /// The K3's CONFIG:TUN PWR before it was put to NOR for the KPA500, still to be put back
+    #[serde(default)]
+    pub kpa_tun_before: Option<u16>,
     /// The most drive the KPA500 gets in operate, and the GPA100 while in use, watts
     /// (power.rs holds every power command to it)
     #[serde(default = "default_kpa_drive")]
@@ -604,6 +607,7 @@ impl Default for AppConfig {
             kpa_window_px: None,
             kpa_on_top: false,
             kpa_power_before: Vec::new(),
+            kpa_tun_before: None,
             kpa_drive: 24.0,
             gpa_drive: 5.0,
             n3fjp_enabled: false,

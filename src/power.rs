@@ -169,6 +169,8 @@ pub struct Watch {
     band: Option<u8>,
     band_at: Option<Instant>,
     lowered: Option<Instant>,
+    /// The last power under the limit, and its band: what a higher one goes back to
+    good: Option<(Option<u8>, f32)>,
 }
 
 impl Watch {
@@ -183,7 +185,7 @@ impl Watch {
     pub fn step(&mut self, amp: Option<&Amp>, watts: Option<f32>, band: Option<u8>, now: Instant) -> Option<Act> {
         let Some(amp) = amp else {
             self.on = false;
-            self.lowered = None;
+            (self.lowered, self.good) = (None, None);
             return None;
         };
         if band != self.band {
@@ -194,6 +196,7 @@ impl Watch {
             || self.band_at.is_some_and(|t| now.duration_since(t) < BAND_GRACE);
         let w = watts?;
         if w <= amp.most + 0.01 {
+            self.good = Some((band, w));
             self.lowered = None;
             return None;
         }
@@ -202,9 +205,125 @@ impl Watch {
         }
         if fresh || !amp.standby {
             self.lowered = Some(now);
-            return Some(Act::Set(amp.lower_to));
+            let good = self.good.filter(|g| amp.standby && g.0 == band).map(|g| g.1);
+            return Some(Act::Set(good.unwrap_or(amp.lower_to)));
         }
         Some(Act::Standby)
+    }
+}
+
+/// The CAT loop holds TUNE back: the KPA500 is in operate and what TUNE would give is not known
+static HOLD_TUNE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A TUNE was held back, and nobody has been told yet
+static REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn tune_refused() {
+    REFUSED.store(true, Ordering::Relaxed);
+}
+
+pub fn take_refused() -> bool {
+    REFUSED.swap(false, Ordering::Relaxed)
+}
+
+pub fn hold_tune(on: bool) {
+    HOLD_TUNE.store(on, Ordering::Relaxed);
+}
+
+pub fn tune_is_held() -> bool {
+    HOLD_TUNE.load(Ordering::Relaxed)
+}
+
+/// Commands on their way to the radio, without an Elecraft's TUNE while it is held back.
+/// None: nothing to change.
+pub fn without_tune(cmds: &str, held: bool) -> Option<String> {
+    (held && cmds.split(';').any(|c| c == "SWH16")).then(|| cmds.split_inclusive(';').filter(|c| *c != "SWH16;").collect())
+}
+
+/// The K3's (and KX3's) CONFIG:TUN PWR while the KPA500 is in operate.
+///
+/// A number there is what TUNE gives, whatever the power is set to (Elecraft suggests 25 W for
+/// the KAT500): too much for the amplifier. So it is put to NOR (TUNE follows the power) while
+/// the amplifier is in operate, and back afterwards; that way the radio's own TUNE button is
+/// covered too. A number that is not above the power set is left.
+///
+/// The menu's value (measured on a K3): 0 = NOR, 100 = 10 W. Above 100 the scale is not known;
+/// it is put back as it was read, and counts as above.
+#[derive(Default)]
+pub struct TunePower {
+    /// What the user has there, while it is changed
+    before: Option<u16>,
+    /// What the radio last said
+    now: Option<u16>,
+    using: bool,
+    asked: Option<Instant>,
+    tries: u8,
+}
+
+impl TunePower {
+    const ANSWERS: Duration = Duration::from_millis(1500);
+    const TRIES: u8 = 4;
+    const ASK: &'static str = "MN058;MP;MN255;";
+
+    /// `before`: as it was when the program ended with the amplifier in operate
+    pub fn new(before: Option<u16>) -> Self {
+        Self { before, ..Default::default() }
+    }
+
+    pub fn before(&self) -> Option<u16> {
+        self.before
+    }
+
+    /// TUNE cannot give more than the power that is set
+    pub fn is_safe(&self, watts: Option<f32>) -> bool {
+        self.now.is_some_and(|n| Self::fits(n, watts))
+    }
+
+    fn fits(n: u16, watts: Option<f32>) -> bool {
+        n == 0 || (n <= 100 && watts.is_some_and(|w| n as f32 / 10.0 <= w + 0.01))
+    }
+
+    /// Every frame. `using`: the KPA500 is in operate or on its way. `bypassed`: it says that it
+    /// is in standby or off. `answer`: what the radio said since the last question.
+    /// Returns commands for the radio, only while it receives.
+    pub fn step(&mut self, using: bool, bypassed: bool, receives: bool, watts: Option<f32>, answer: Option<u16>, now: Instant) -> Option<String> {
+        if using != self.using {
+            // Read it afresh: it may have been changed at the radio
+            self.using = using;
+            (self.now, self.asked, self.tries) = (None, None, 0);
+        }
+        if let Some(n) = answer.filter(|_| self.asked.is_some()) {
+            self.now = Some(n);
+            (self.asked, self.tries) = (None, 0);
+            if self.before.is_some_and(|b| b == n || (using && n != 0)) {
+                self.before = None; // (back as it was, or changed at the radio)
+            }
+        }
+        let put = if using {
+            match self.now {
+                None => None,
+                Some(n) if Self::fits(n, watts) => {
+                    // A number of the user's that fits again: back to it
+                    let b = self.before.filter(|b| Self::fits(*b, watts))?;
+                    Some(b)
+                }
+                Some(n) => {
+                    self.before = Some(n);
+                    Some(0)
+                }
+            }
+        } else {
+            if !bypassed {
+                return None;
+            }
+            Some(self.before?)
+        };
+        if !receives || self.tries >= Self::TRIES || self.asked.is_some_and(|t| now.duration_since(t) < Self::ANSWERS) {
+            return None;
+        }
+        self.asked = Some(now);
+        self.tries += 1;
+        Some(put.map_or(Self::ASK.to_string(), |n| format!("MN058;MP{:03};MP;MN255;", n)))
     }
 }
 
@@ -288,6 +407,76 @@ impl Kept {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tune_follows_the_power_in_operate() {
+        let t = Instant::now();
+        let s = |n: u64| t + Duration::from_millis(n);
+        let w8 = Some(8.0);
+        // 25 W there: read, put to NOR, confirmed; in standby put back
+        let mut p = TunePower::new(None);
+        assert_eq!(p.step(false, true, true, w8, None, s(0)), None, "not in use: left alone");
+        assert_eq!(p.step(true, false, false, w8, None, s(5)), None, "not while transmitting");
+        assert_eq!(p.step(true, false, true, w8, None, s(10)).as_deref(), Some("MN058;MP;MN255;"));
+        assert!(!p.is_safe(w8), "not known");
+        assert_eq!(p.step(true, false, true, w8, Some(130), s(200)).as_deref(), Some("MN058;MP000;MP;MN255;"));
+        assert!(!p.is_safe(w8) && p.before() == Some(130));
+        assert_eq!(p.step(true, false, true, w8, Some(0), s(400)), None);
+        assert!(p.is_safe(w8) && p.before() == Some(130));
+        assert_eq!(p.step(false, false, true, w8, None, s(5000)), None, "not yet out of operate");
+        assert_eq!(p.step(false, true, true, w8, None, s(6000)).as_deref(), Some("MN058;MP130;MP;MN255;"));
+        assert_eq!(p.step(false, true, true, w8, Some(130), s(6200)), None);
+        assert!(p.before().is_none());
+        assert_eq!(p.step(false, true, true, w8, None, s(9000)), None);
+
+        // NOR already: only read
+        let mut p = TunePower::new(None);
+        p.step(true, false, true, w8, None, s(0));
+        assert_eq!(p.step(true, false, true, w8, Some(0), s(100)), None);
+        assert!(p.is_safe(w8) && p.before().is_none());
+
+        // 10 W fits a power of 20 W, and no longer one of 8 W
+        let mut p = TunePower::new(None);
+        p.step(true, false, true, Some(20.0), None, s(0));
+        assert_eq!(p.step(true, false, true, Some(20.0), Some(100), s(100)), None);
+        assert!(p.is_safe(Some(20.0)) && !p.is_safe(w8));
+        assert_eq!(p.step(true, false, true, w8, None, s(200)).as_deref(), Some("MN058;MP000;MP;MN255;"));
+        assert_eq!(p.step(true, false, true, w8, Some(0), s(300)), None);
+        assert_eq!(p.step(true, false, true, Some(20.0), None, s(400)).as_deref(), Some("MN058;MP100;MP;MN255;"));
+        assert_eq!(p.step(true, false, true, Some(20.0), Some(100), s(500)), None);
+
+        // The radio does not answer: a few tries, and never safe
+        let mut p = TunePower::new(None);
+        let n = (0..200).filter(|i| p.step(true, false, true, w8, None, s(i * 100)).is_some()).count();
+        assert!(n == 4 && !p.is_safe(w8));
+
+        // Ended in operate last time: put back once it is in standby; in operate still kept
+        let mut p = TunePower::new(Some(130));
+        p.step(true, false, true, w8, None, s(0));
+        assert_eq!(p.step(true, false, true, w8, Some(0), s(100)), None);
+        assert_eq!(p.before(), Some(130));
+        assert_eq!(p.step(false, true, true, w8, None, s(200)).as_deref(), Some("MN058;MP130;MP;MN255;"));
+    }
+
+    #[test]
+    fn tune_is_held_back() {
+        assert_eq!(without_tune("SWH16;", true).as_deref(), Some(""));
+        assert_eq!(without_tune("FA;SWH16;BN;", true).as_deref(), Some("FA;BN;"));
+        assert_eq!(without_tune("SWH16;", false), None);
+        assert_eq!(without_tune("SWH13;RX;", true), None);
+    }
+
+    #[test]
+    fn a_higher_power_goes_back_to_the_last_one() {
+        let kpa = Amp { name: "KPA500", most: 24.0, lower_to: 24.0, standby: true };
+        let t = Instant::now();
+        let mut w = Watch::default();
+        assert_eq!(w.step(Some(&kpa), Some(8.0), Some(4), t), None);
+        assert_eq!(w.step(Some(&kpa), Some(50.0), Some(4), t + Duration::from_secs(1)), Some(Act::Set(8.0)));
+        // Another band: nothing known there
+        assert_eq!(w.step(Some(&kpa), Some(8.0), Some(4), t + Duration::from_secs(2)), None);
+        assert_eq!(w.step(Some(&kpa), Some(50.0), Some(5), t + Duration::from_secs(3)), Some(Act::Set(24.0)));
+    }
 
     #[test]
     fn the_power_comes_back() {
