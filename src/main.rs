@@ -26,6 +26,7 @@ mod logline;
 mod n3fjp;
 mod platform;
 mod power;
+mod programs;
 mod remote;
 mod rigctl;
 mod rotator;
@@ -345,6 +346,12 @@ struct ElecraftP3App {
     monitor: audio::Output,
     // At the base: the remote's sound, into the radio
     radio_out: audio::Output,
+    /// App Audio Interface at the shack: the output into the cable, what reads the radio and
+    /// the cable's other end, and what joins them (programs.rs)
+    app_out: audio::Output,
+    app_radio_in: Option<(String, remote::SoundJob)>,
+    app_in: Option<(String, remote::SoundJob)>,
+    programs: programs::Programs,
     /// At the shack: the radio's sound on this PC's speaker (pc_speaker), and what reads it
     pc_out: audio::Output,
     pc_in: Option<(String, remote::SoundJob)>,
@@ -605,6 +612,13 @@ impl ElecraftP3App {
         let spot_list = spots::SpotList::default();
         spot_list.restore(config.spot_max_age());
 
+        let (radio_out, app_out) = (audio::Output::default(), audio::Output::default());
+        let programs = programs::Programs::new(
+            serial_tx.clone(),
+            Arc::clone(&rig_state),
+            Arc::clone(&radio_out.player),
+            Arc::clone(&app_out.player),
+        );
         let mut app = Self {
             config,
             rig_state,
@@ -634,7 +648,11 @@ impl ElecraftP3App {
             speaker,
             feed,
             monitor,
-            radio_out: Default::default(),
+            radio_out,
+            app_out,
+            app_radio_in: None,
+            app_in: None,
+            programs,
             pc_out: Default::default(),
             pc_in: None,
             ptt_click: false,
@@ -1568,7 +1586,7 @@ impl ElecraftP3App {
         // The feed goes on while the speaker is muted
         // Never the speaker into the cable: VARA and WSJT-X would hear everything twice. Windows
         // may have made the cable its default output, so that is looked up now and then.
-        if self.config.remote_on && self.default_out.1.is_none_or(|t| t.elapsed() > Duration::from_secs(3)) {
+        if (self.config.remote_on || self.app_audio_on()) && self.default_out.1.is_none_or(|t| t.elapsed() > Duration::from_secs(3)) {
             self.default_out = (audio::default_output(), Some(Instant::now()));
         }
         let c = &self.config;
@@ -1588,8 +1606,9 @@ impl ElecraftP3App {
         self.monitor.set(monitors.then_some(c.remote_speaker.as_str()));
         self.monitor.player.lock().unwrap().volume = c.remote_monitor * c.remote_monitor;
         let out = Some(c.radio_sound_out.as_str())
-            .filter(|d| !c.remote_on && c.share_tx && !d.is_empty() && self.base.peer().is_some());
+            .filter(|d| !c.remote_on && !d.is_empty() && ((c.share_tx && self.base.peer().is_some()) || self.app_audio_on()));
         self.radio_out.set(out);
+        self.app_audio_frame();
         if self.config.remote_on {
             self.remote_key();
             self.station_at_remote();
@@ -1794,6 +1813,7 @@ impl ElecraftP3App {
             Arc::clone(&self.rig_state),
             self.serial_tx.clone(),
             Arc::clone(&self.running),
+            self.programs.clone(),
         );
     }
 
@@ -2802,6 +2822,228 @@ impl ElecraftP3App {
         }
     }
 
+    /// The App Audio Interface is in use here (at the shack)
+    fn app_audio_on(&self) -> bool {
+        !self.config.remote_on && !self.config.app_sound_to.is_empty()
+    }
+
+    /// What is wrong with the App Audio Interface's settings ("" = nothing)
+    fn app_audio_problem(&self) -> String {
+        let c = &self.config;
+        if c.app_sound_to == c.radio_sound_out || c.app_sound_from == c.cw_audio_in {
+            "the apps and the radio have the same sound device in Setup: apps get the cable".into()
+        } else if c.cw_audio_in.is_empty() {
+            "choose \"Sound from the radio\" in Setup".into()
+        } else if c.radio_sound_out.is_empty() {
+            "choose \"Sound to the radio\" in Setup".into()
+        } else if c.app_sound_from.is_empty() {
+            "choose \"Sound from apps\" in Setup".into()
+        } else {
+            let job = |j: &Option<(String, remote::SoundJob)>| j.as_ref().map_or(String::new(), |j| j.1.problem());
+            [self.radio_out.problem(), self.app_out.problem(), job(&self.app_radio_in), job(&self.app_in)]
+                .into_iter()
+                .find(|p| !p.is_empty())
+                .unwrap_or_default()
+        }
+    }
+
+    /// Why the radio would not send a program's sound now ("" = it would). PTT goes with the
+    /// radio's input: the line or rear input is for programs, the mic for its own PTT.
+    fn app_tx_refused(&self) -> String {
+        let source = self.rig_state.lock().unwrap().tx_sound;
+        match (self.config.radio, source) {
+            (Radio::K3 | Radio::KX3, _) if self.config.mic_line_in == Some(false) => {
+                format!("the {} is in MIC, click it to LINE", self.config.radio.label())
+            }
+            (Radio::FT891, Some(0)) if !self.config.app_on_mic => "the FT-891 is in MIC, click it to REAR".into(),
+            (Radio::FT710, Some(0)) => "the FT-710's MOD SOURCE is MIC, set it to AUTO".into(),
+            (Radio::FT710, Some(2)) => "the FT-710's MOD SOURCE is REAR, set it to AUTO".into(),
+            _ => String::new(),
+        }
+    }
+
+    /// At the shack: carry the sound between the radio and the apps' cable
+    fn app_audio_frame(&mut self) {
+        if !self.app_audio_on() {
+            self.programs.set(false, "");
+            self.app_out.set(None);
+            self.app_radio_in = None;
+            self.app_in = None;
+            return;
+        }
+        let c = &self.config;
+        // (never a loop: the cable is not the radio)
+        let loops = c.app_sound_to == c.radio_sound_out || c.app_sound_from == c.cw_audio_in;
+        self.app_out.set((!loops).then_some(c.app_sound_to.as_str()));
+        let reads = |was: &mut Option<(String, remote::SoundJob)>, device: &str, start: &dyn Fn(&str) -> remote::SoundJob| {
+            if loops || device.is_empty() {
+                *was = None;
+            } else if was.as_ref().is_none_or(|(d, _)| d != device) {
+                *was = None; // (closed before the next is opened)
+                *was = Some((device.to_string(), start(device)));
+            }
+        };
+        let player = &self.app_out.player;
+        reads(&mut self.app_radio_in, &c.cw_audio_in, &|d| {
+            let player = Arc::clone(player);
+            player.lock().unwrap().least(programs::WAIT);
+            remote::SoundJob::start(d, move |block, rate| player.lock().unwrap().push(block.iter().copied(), rate))
+        });
+        let p = &self.programs;
+        reads(&mut self.app_in, &c.app_sound_from, &|d| {
+            let p = p.clone();
+            remote::SoundJob::start(d, move |block, rate| p.sound(block, rate))
+        });
+        let refuse = match self.app_audio_problem() {
+            p if p.is_empty() => self.app_tx_refused(),
+            p => p,
+        };
+        self.programs.set(true, &refuse);
+    }
+
+    /// At the shack: how the apps are connected, piece by piece
+    fn app_audio_row(&mut self, ui: &mut egui::Ui) {
+        let amber = egui::Color32::from_rgb(230, 170, 40);
+        let green = egui::Color32::from_rgb(60, 190, 110);
+        let small = |t: String| egui::RichText::new(t).small();
+        let v = self.programs.view();
+        ui.horizontal(|ui| {
+            ui.label(small("Apps:".into()).strong())
+                .on_hover_text("App Audio Interface (Setup): WSJT-X, VARA and the like, through the cable");
+            let clients = self.rigctl.client_count();
+            if !self.rigctl.is_running() {
+                ui.label(small("Hamlib server is off (Setup)".into()).color(amber));
+            } else if clients == 0 {
+                ui.label(small(format!("no app on Hamlib :{}", self.config.hamlib_port)).color(amber));
+            } else {
+                ui.label(small(format!("{} on Hamlib", clients)).color(green));
+            }
+            ui.separator();
+            ui.label(small("receive".into())).on_hover_text("The radio's sound going into the cable");
+            let peak = self.app_out.player.lock().unwrap().peak;
+            Self::level_bar(ui, peak, 70.0);
+            ui.separator();
+            ui.label(small("send".into())).on_hover_text(
+                "What is heard at the cable's other end. In receive that is the radio's sound coming \
+                 round: it shows that the cable works. While an app has PTT on it is the app's own \
+                 sound, going to the radio.",
+            );
+            Self::level_bar(ui, v.level, 70.0);
+            if v.keyed {
+                ui.label(small("PTT on, sending".into()).color(widgets::TX_COLOR));
+            } else {
+                ui.label(small("PTT off".into()).weak());
+            }
+            let elecraft = !self.config.radio.is_yaesu();
+            let said = if !v.note.is_empty() {
+                v.note
+            } else if !v.refuse.is_empty() {
+                format!("apps cannot transmit: {}", v.refuse)
+            } else if elecraft && self.config.mic_line_in.is_none() {
+                "MIC / LINE not known: click it to LINE for apps".into()
+            } else {
+                return;
+            };
+            ui.separator();
+            ui.label(small(format!("\u{26a0} {}", said)).color(amber));
+        });
+    }
+
+    /// Setup: the App Audio Interface
+    fn app_audio_setup(&mut self, ui: &mut egui::Ui) {
+        if self.out_devices.is_empty() {
+            self.out_devices = audio::output_devices();
+        }
+        let was = (self.config.app_sound_to.clone(), self.config.app_sound_from.clone(), self.config.app_on_mic);
+        ui.label(egui::RichText::new("App Audio Interface").strong());
+        ui.label(egui::RichText::new("for WSJT-X, VARA, fldigi...").small().weak()).on_hover_text(
+            "The apps stay on a virtual cable whatever rig is in use; Radio Head carries the sound \
+             to and from the radio's own sound devices, above. With None the apps use those devices \
+             themselves, as before.",
+        );
+        ui.end_row();
+        ui.label("Sound to apps:");
+        ui.horizontal(|ui| {
+            let none = "None (apps use the radio's)";
+            egui::ComboBox::from_id_salt("app_to_combo")
+                .width(190.0)
+                .selected_text(if was.0.is_empty() { none } else { &was.0 })
+                .show_ui(ui, |ui| {
+                    let pick = &mut self.config.app_sound_to;
+                    ui.selectable_value(pick, String::new(), none);
+                    for d in self.out_devices.iter().filter(|d| **d != self.config.radio_sound_out) {
+                        ui.selectable_value(pick, d.clone(), d);
+                    }
+                })
+                .response
+                .on_hover_text("The output that the apps hear: with VB-CABLE, CABLE Input");
+            if ui.button("Rescan").clicked() {
+                self.out_devices = audio::output_devices();
+                self.iq_devices = iq::input_devices();
+            }
+        });
+        ui.end_row();
+        if self.config.app_sound_to != was.0 {
+            // The other end goes with it
+            if self.iq_devices.is_empty() {
+                self.iq_devices = iq::input_devices();
+            }
+            if self.config.app_sound_to.is_empty() {
+                self.config.app_sound_from.clear();
+            } else if let Some(d) = programs::other_end(&self.config.app_sound_to, &self.iq_devices) {
+                self.config.app_sound_from = d;
+            }
+        }
+        if !self.config.app_sound_to.is_empty() {
+            if self.iq_devices.is_empty() {
+                self.iq_devices = iq::input_devices();
+            }
+            ui.label("Sound from apps:");
+            let shown = if self.config.app_sound_from.is_empty() { "None" } else { &self.config.app_sound_from }.to_string();
+            egui::ComboBox::from_id_salt("app_from_combo")
+                .width(190.0)
+                .selected_text(shown)
+                .show_ui(ui, |ui| {
+                    let pick = &mut self.config.app_sound_from;
+                    ui.selectable_value(pick, String::new(), "None");
+                    for d in self.iq_devices.iter().filter(|d| **d != self.config.cw_audio_in) {
+                        ui.selectable_value(pick, d.clone(), d);
+                    }
+                })
+                .response
+                .on_hover_text("The input at which the apps are heard: with VB-CABLE, CABLE Output. It goes to the radio only while an app has PTT on.");
+            ui.end_row();
+            if self.config.radio == Radio::FT891 {
+                ui.label("");
+                ui.checkbox(&mut self.config.app_on_mic, "FT-891: the interface is on the mic jack").on_hover_text(
+                    "Off: apps may transmit only with the radio on REAR, where a SignaLink or DigiRig \
+                     is on the RTTY/DATA jack",
+                );
+                ui.end_row();
+            }
+        }
+        ui.label("");
+        ui.scope(|ui| {
+            ui.set_max_width(300.0);
+            if self.config.app_sound_to.is_empty() {
+                ui.hyperlink_to(egui::RichText::new("get VB-CABLE").small(), "https://vb-audio.com/Cable/");
+            } else {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "In every app: input {}, output {}, radio and PTT by Hamlib NET rigctl 127.0.0.1:{}",
+                        self.config.app_sound_from, self.config.app_sound_to, self.config.hamlib_port
+                    ))
+                    .small()
+                    .weak(),
+                );
+            }
+        });
+        ui.end_row();
+        if was != (self.config.app_sound_to.clone(), self.config.app_sound_from.clone(), self.config.app_on_mic) {
+            self.config.save();
+        }
+    }
+
     /// At the shack: play "Sound from the radio" on this PC's speaker, always: what the radio
     /// puts out while it transmits (its sidetone, MON) is its own business, and QSK needs it
     fn pc_speaker_frame(&mut self) {
@@ -2809,8 +3051,14 @@ impl ElecraftP3App {
         let on = !c.remote_on
             && !c.pc_speaker.is_empty()
             && !c.cw_audio_in.is_empty()
-            // never back into the radio
-            && c.pc_speaker != c.radio_sound_out;
+            // never back into the radio, nor into the apps' cable
+            && c.pc_speaker != c.radio_sound_out
+            && (c.app_sound_to.is_empty()
+                || !audio::into_cable(
+                    if c.pc_speaker == DEFAULT_SPEAKER { &self.default_out.0 } else { &c.pc_speaker },
+                    &c.app_sound_to,
+                    &c.app_sound_from,
+                ));
         if !on {
             self.pc_out.set(None);
             self.pc_in = None;
@@ -4980,12 +5228,13 @@ impl ElecraftP3App {
     /// The width of the top row: the VFO cards and the buttons between and beside them.
     fn top_group_w(&self, gap: f32) -> f32 {
         // MIC, four centre columns (the 4th: PRE, ATT, power) and SPKRS on a K3; the KX3
-        // has no SPKRS menu entry; a Yaesu has three centre columns, no MIC / LINE, and its
+        // has no SPKRS menu entry; a Yaesu has three centre columns (the FT-891 MIC / REAR too), and its
         // ATT and power readout under VFO B.
         let pills = match self.config.radio {
             Radio::K3 => 6.0,
             Radio::KX3 => 5.0,
-            Radio::FT710 | Radio::FT891 => 3.0,
+            Radio::FT891 => 4.0, // (MIC / REAR)
+            Radio::FT710 => 3.0,
         };
         2.0 * widgets::VFO_CARD_W + pills * widgets::PILL_W + (pills + 1.0) * gap
     }
@@ -5709,6 +5958,7 @@ impl ElecraftP3App {
             ui.label("Sound to this PC:");
             ui.horizontal(|ui| self.pc_speaker_pick(ui));
             ui.end_row();
+            self.app_audio_setup(ui);
         }
         ui.label("CW decode:");
         ui.scope(|ui| {
@@ -7076,6 +7326,26 @@ impl eframe::App for ElecraftP3App {
                     }
                     ui.add_space(left);
 
+                    // FT-891: MIC or REAR, as the radio reports it for the mode in use
+                    if self.config.radio == Radio::FT891 {
+                        let source = self.rig_state.lock().unwrap().tx_sound;
+                        let text = match source {
+                            Some(0) => "MIC",
+                            Some(1) => "REAR",
+                            Some(_) => "MIC -",
+                            None => "MIC ?",
+                        };
+                        let tip = "Transmit sound in this mode (menu 11-05 in SSB, 08-09 in DATA), read from the radio.\n\
+                                   MIC: the front mic, with its own PTT. REAR: the RTTY/DATA jack, for WSJT-X and the \
+                                   like by CAT; the front mic is off then.";
+                        if widgets::pill_button(ui, text, source == Some(1), tip).clicked() {
+                            if self.config.remote_on {
+                                self.link.set_note("MIC / REAR is set at the base");
+                            } else if let Some(s @ (0 | 1)) = source {
+                                self.send_cat(if s == 0 { "XS1;" } else { "XS0;" });
+                            }
+                        }
+                    }
                     // Mic input: MIC or LINE, as last sent from this app (see set_mic_line_in)
                     let line_in = self.config.mic_line_in;
                     if !yaesu && widgets::pill_button(
@@ -7702,6 +7972,9 @@ impl eframe::App for ElecraftP3App {
             if self.config.remote_on && self.link.is_connected() {
                 self.programs_row(ui);
                 self.link_row(ui);
+            }
+            if self.app_audio_on() {
+                self.app_audio_row(ui);
             }
             if self.cw_mode_ok() || self.cw_type_open || self.cw.active_within(Duration::ZERO) {
                 self.cw_bar(ui);

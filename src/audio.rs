@@ -75,7 +75,7 @@ fn read_once(
 
 /// Sound kept waiting, so that late packets do not leave holes: to begin with, and at most
 /// after running dry on a poor Wi-Fi. Seconds. (VARA's connections count on quick answers.)
-const WAIT_MIN: f64 = 0.045;
+pub const WAIT_MIN: f64 = 0.045;
 const WAIT_MAX: f64 = 0.4;
 /// Seconds without running dry before the player waits a little less
 const STEADY: f64 = 20.0;
@@ -155,6 +155,8 @@ pub struct Player {
     /// Where the next sample is, past the second in `buf`
     pos: f64,
     wait: f64,
+    /// The least it keeps waiting (more over a network than from this PC)
+    least: f64,
     /// What this network has shown to need
     needs: f64,
     /// It ran dry: a fault only if more of the same sound comes. The end of a transmission is
@@ -182,6 +184,7 @@ impl Default for Player {
             rate: 48_000,
             pos: 0.0,
             wait: WAIT_MIN,
+            least: WAIT_MIN,
             needs: WAIT_MIN,
             ran_dry: false,
             fill: WAIT_MIN,
@@ -205,6 +208,13 @@ impl Player {
     /// What it keeps waiting now, ms
     pub fn wait_ms(&self) -> u32 {
         (self.wait * 1000.0) as u32
+    }
+
+    /// Keep at least `secs` waiting; what was learned with another least is forgotten
+    pub fn least(&mut self, secs: f64) {
+        if self.least != secs {
+            (self.least, self.needs, self.wait) = (secs, secs, secs);
+        }
     }
 
     /// Nothing left to play
@@ -284,7 +294,7 @@ impl Player {
         self.steady += secs;
         if self.steady > STEADY {
             self.steady = 0.0;
-            self.needs = (self.needs * 0.85).max(WAIT_MIN);
+            self.needs = (self.needs * 0.85).max(self.least);
             self.wait = (self.wait * 0.85).max(self.needs);
         }
     }

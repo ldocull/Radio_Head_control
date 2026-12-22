@@ -11,6 +11,7 @@
 //! \dump_state, \get_powerstat, q. Anything else answers "RPRT -11" (not available).
 
 use crate::comms::{RigState, SerialCmd};
+use crate::programs::Programs;
 use std::{
     collections::VecDeque,
     io::{Read, Write},
@@ -37,6 +38,8 @@ struct Shared {
     /// Number of clients that currently have the transmitter keyed with `T 1`.
     keyed: Arc<AtomicUsize>,
     log: Arc<Mutex<VecDeque<String>>>,
+    /// The App Audio Interface keys the radio when it is in use
+    programs: Programs,
 }
 
 pub struct RigctlServer {
@@ -93,6 +96,7 @@ impl RigctlServer {
         rig: Arc<Mutex<RigState>>,
         tx: Sender<SerialCmd>,
         app_running: Arc<AtomicBool>,
+        programs: Programs,
     ) {
         self.stop();
 
@@ -120,6 +124,7 @@ impl RigctlServer {
             clients: Arc::clone(&self.clients),
             keyed: Arc::new(AtomicUsize::new(0)),
             log: Arc::clone(&self.log),
+            programs,
         };
         *self.status.lock().unwrap() = format!("Listening on {}", addr);
         push_log(&self.log, format!("listening on {}", addr));
@@ -134,6 +139,7 @@ impl RigctlServer {
         if let Some(sh) = self.shared.take() {
             sh.stop.store(true, Ordering::SeqCst);
             if sh.keyed.swap(0, Ordering::SeqCst) > 0 {
+                sh.programs.gone();
                 let _ = sh.tx.send(SerialCmd::Ptt(false));
                 // let the serial thread write it before the app shuts down
                 thread::sleep(Duration::from_millis(150));
@@ -221,6 +227,7 @@ fn client_loop(mut stream: TcpStream, peer: SocketAddr, sh: Shared) {
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
                 Some(v.saturating_sub(1))
             });
+        sh.programs.gone();
         let _ = sh.tx.send(SerialCmd::Ptt(false));
         push_log(&sh.log, format!("{} left while keyed: sent RX;", peer));
     }
@@ -426,7 +433,7 @@ fn handle_command(line: &str, sh: &Shared, keyed: &mut bool) -> (String, bool) {
         // ---- PTT ----
         "t" | "\\get_ptt" => {
             let _ = take_vfo(&mut args);
-            let tx = sh.rig.lock().unwrap().is_tx;
+            let tx = sh.programs.keyed().unwrap_or_else(|| sh.rig.lock().unwrap().is_tx);
             (format!("{}\n", if tx { 1 } else { 0 }), false)
         }
         "T" | "\\set_ptt" => {
@@ -435,9 +442,16 @@ fn handle_command(line: &str, sh: &Shared, keyed: &mut bool) -> (String, bool) {
                 return (rprt(-1), false);
             };
             let on = *v != "0";
+            match sh.programs.ptt(on) {
+                Ok(true) => {}
+                // Ahead of anything queued, so the radio keys / unkeys at once
+                Ok(false) => drop(sh.tx.send(SerialCmd::Ptt(on))),
+                Err(why) => {
+                    push_log(&sh.log, format!("PTT refused: {}", why));
+                    return (rprt(-9), false);
+                }
+            }
             set_keyed(sh, keyed, on);
-            // Ahead of anything queued, so the radio keys / unkeys at once
-            let _ = sh.tx.send(SerialCmd::Ptt(on));
             (rprt(0), false)
         }
 

@@ -415,7 +415,12 @@ impl Guard {
                         // (afresh, but the counts go on)
                         let stats = self.sorter.stats;
                         self.sorter = Sorter { stats, ..Default::default() };
-                        self.radio.lock().unwrap().clear();
+                        {
+                            // (a program at the shack may have used it with less waiting)
+                            let mut r = self.radio.lock().unwrap();
+                            r.clear();
+                            r.least(crate::audio::WAIT_MIN);
+                        }
                         let _ = self.tx.send(SerialCmd::Ptt(true));
                     }
                 }
@@ -1537,6 +1542,11 @@ impl SoundJob {
             )
         });
         job
+    }
+
+    /// What is wrong with it ("" = nothing)
+    pub fn problem(&self) -> String {
+        self.problem.lock().unwrap().clone()
     }
 }
 

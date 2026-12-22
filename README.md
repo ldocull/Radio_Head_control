@@ -738,6 +738,26 @@ near 20.6 MHz from folding onto the display.
   another screen and opens where it was last, unless that screen is gone.
 - **Gather windows** (Setup, beside Apply & Save): brings this window, Antennas and the
   KPA500 window to the top left of the main screen, for one lost on a screen no longer there.
+- **App Audio Interface** (shack PC's Setup, under Radio and video, per rig): WSJT-X, VARA,
+  fldigi and the like stay on one virtual audio cable whatever radio is in use, and Radio
+  Head carries the sound to and from that radio.
+  - **Sound to apps**: the output the apps hear (VB-CABLE: *CABLE Input*). Its other end is
+    then filled in at **Sound from apps** (*CABLE Output*). One cable does for both ways: no
+    received sound goes into it while an app transmits. None: the apps use the radio's sound
+    devices themselves.
+  - It needs **Sound from the radio** and **Sound to the radio** set for the rig.
+  - In every app, once: input *CABLE Output*, output *CABLE Input*, radio and PTT by Hamlib
+    NET rigctl at 127.0.0.1:4532. An app's sound goes to the radio only while it has PTT on
+    through Hamlib; PTT by a COM port or VOX does not count.
+  - PTT goes with the radio's input: on **MIC** an app's PTT is refused, so that no open mic
+    goes out in place of its tones. Programs need **LINE** on a K3 / KX3, **REAR** on an
+    FT-891 (the button left of VFO A, read from the radio; menu 11-05 in SSB, 08-09 in DATA)
+    and MOD SOURCE AUTO (or USB) on an FT-710. With an FT-891 whose interface is on the mic
+    jack, tick that in Setup.
+  - A line in the window shows the apps on Hamlib, both sound levels, PTT, and why an app
+    cannot transmit.
+  - FT-891 with a SignaLink: turn its DLY fully down. For digital modes the radio must be on
+    USB: DATA BFO (08-12) comes set to LSB, and SSB BFO (11-07) AUTO is LSB on 40 m and below.
 - **Sound to this PC** (Setup, under Radio and video, per rig): plays **Sound from the
   radio** on this PC's speaker or headphones, in transmit too: the radio's sidetone and MON come
   through as the radio puts them out (set them there), so QSK works as on the radio. Volume and

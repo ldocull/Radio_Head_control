@@ -401,6 +401,9 @@ pub struct RigState {
     pub front_end: Option<(u8, u8)>, // FE; Yaesu preamp and attenuator steps (yaesu.rs)
     pub bw_hz: Option<u32>,     // BW; (10 Hz units on the wire)
     pub vox: Option<bool>,      // VX;
+    /// Yaesu: where the transmit sound comes from in this mode (XS; see yaesu.rs): 0 the mic,
+    /// 1 the input programs use, 2 another jack, 9 none (CW, RTTY)
+    pub tx_sound: Option<u8>,
     /// RF power the radio is set to, watts (PC; see power.rs)
     pub power: Option<f32>,
     pub nb: Option<bool>,       // NB; (main receiver)
@@ -472,6 +475,7 @@ impl Default for RigState {
             front_end: None,
             bw_hz: None,
             vox: None,
+            tx_sound: None,
             power: None,
             nb: None,
             dual_pb: None,
@@ -708,6 +712,7 @@ fn serial_worker(
     let re_gt = Regex::new(r"GT\d{3}[^;]*;").unwrap();
     let re_pa = Regex::new(r"PA[01];").unwrap();
     let re_ra = Regex::new(r"RA\d{2};").unwrap();
+    let re_xs = Regex::new(r"^XS\d;").unwrap();
     let re_fe = Regex::new(r"^FE\d\d;").unwrap();
     let re_bw = Regex::new(r"BW\d{4};").unwrap();
     // VFO B's filter width (BW$), 10 Hz units
@@ -865,6 +870,7 @@ fn serial_worker(
                     let mut st = rig_state.lock().unwrap();
                     st.b_follows_a = !target.is_yaesu();
                     st.front_end = None;
+                    st.tx_sound = None;
                     st.connected = port.is_some();
                     st.status_msg = if port.is_some() {
                         format!("CAT: {}", target.label())
@@ -1119,6 +1125,10 @@ fn serial_worker(
                             let v = (b[2] - b'0', b[3] - b'0');
                             changed |= st.front_end != Some(v);
                             st.front_end = Some(v);
+                        } else if let Some(m) = re_xs.find(&msg) {
+                            let v = Some(m.as_str().as_bytes()[2] - b'0');
+                            changed |= st.tx_sound != v;
+                            st.tx_sound = v;
                         } else if let Some(m) = re_pc.find(&msg) {
                             let v = crate::power::parse(m.as_str().trim_end_matches(';'));
                             changed |= st.power != v;
@@ -1374,7 +1384,7 @@ fn serial_worker(
                             }
                             c
                         }
-                        4 if target.is_yaesu() => b"BN;BN$;FT;LK;LK$;KS;FE;PC;".to_vec(),
+                        4 if target.is_yaesu() => b"BN;BN$;FT;LK;LK$;KS;FE;PC;XS;".to_vec(),
                         4 => [b"BN;BN$;FT;LK;LK$;KS;" as &[u8], power_ask.as_bytes()].concat(),
                         _ => b"MD;MD$;FR;".to_vec(),
                     }
@@ -1389,7 +1399,7 @@ fn serial_worker(
                         c.extend_from_slice(power_ask.as_bytes());
                     }
                     if target.is_yaesu() {
-                        c.extend_from_slice(b"FE;");
+                        c.extend_from_slice(b"FE;XS;");
                     }
                     if lcd {
                         c.extend_from_slice(if idle_step == 0 { b"AN;PA;RA;VX;" as &[u8] } else { b"GT;BW;IS;CW;NB;IC;" });

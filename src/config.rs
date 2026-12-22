@@ -110,6 +110,16 @@ pub struct AppConfig {
     // Volume and Mute are the remote's (remote_volume, remote_mute).
     #[serde(default)]
     pub pc_speaker: String,
+    // App Audio Interface at the shack (programs.rs; per rig): the output that programs hear
+    // ("" = off, programs use the radio's sound devices themselves) and the input at which
+    // they are heard, usually the two ends of one virtual cable.
+    #[serde(default)]
+    pub app_sound_to: String,
+    #[serde(default)]
+    pub app_sound_from: String,
+    // FT-891: the programs' interface is on the mic jack, so MIC is right for them
+    #[serde(default)]
+    pub app_on_mic: bool,
     pub window_x: f32,
     pub window_y: f32,
     pub window_width: f32,
@@ -562,6 +572,9 @@ impl Default for AppConfig {
             share_watchdog_ms: default_watchdog_ms(),
             radio_sound_out: String::new(),
             pc_speaker: String::new(),
+            app_sound_to: String::new(),
+            app_sound_from: String::new(),
+            app_on_mic: false,
             window_x: 100.0,
             window_y: 100.0,
             window_width: 920.0,
@@ -744,11 +757,11 @@ pub struct Rig {
 
 /// The settings a rig keeps, with everything that starts "iq_", "rtl_" or "remote_". The rest (window,
 /// logger, spots, CW messages, rotator, amplifier, ...) is the same for every rig.
-const RIG_SETTINGS: [&str; 23] = [
+const RIG_SETTINGS: [&str; 26] = [
     "radio", "comm_port", "comm_rate", "cat_link", "rigctld_host", "rigctld_port", "video_source",
     "p3_present", "p3_deck", "bare_deck", "show_meters", "mic_line_in", "two_speakers", "has_2m",
     "scope_avg", "classic_meter", "cw_audio_in", "radio_sound_out", "kpa_port", "kpa_rate",
-    "pc_speaker", "kpa_used", "gpa_used",
+    "pc_speaker", "kpa_used", "gpa_used", "app_sound_to", "app_sound_from", "app_on_mic",
 ];
 
 /// What goes with a make of radio: its COM port and the way its spectrum is shown.
@@ -901,6 +914,9 @@ impl AppConfig {
         // (a rig saved before there was this setting has no KPA500)
         all.insert("kpa_port".into(), "".into());
         all.insert("pc_speaker".into(), "".into());
+        all.insert("app_sound_to".into(), "".into());
+        all.insert("app_sound_from".into(), "".into());
+        all.insert("app_on_mic".into(), false.into());
         all.insert("kpa_used".into(), false.into());
         all.insert("gpa_used".into(), false.into());
         all.insert("remote_spectrum".into(), default_remote_spectrum().into());
