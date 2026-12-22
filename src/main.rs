@@ -1563,13 +1563,13 @@ impl ElecraftP3App {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let text = egui::RichText::new(if v.on { "OFF" } else { "ON" }).size(14.0);
                             let b = egui::Button::new(text).min_size(egui::vec2(46.0, 32.0));
-                            let r = ui.add_enabled(v.on || (v.off && may), b);
+                            let r = ui.add_enabled(v.on || (v.may_on && may), b);
                             let r = r.on_hover_text(if v.on {
                                 "Turns the amplifier off: standby at once, then off when nothing is transmitted"
                             } else {
                                 "Turns the amplifier on"
                             });
-                            let r = r.on_disabled_hover_text(if v.off {
+                            let r = r.on_disabled_hover_text(if v.may_on {
                                 "The shack PC does not let the remote transmit (its Setup)"
                             } else {
                                 "The amplifier does not answer: its rear switch has to be on"
