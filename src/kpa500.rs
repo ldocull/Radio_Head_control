@@ -9,7 +9,9 @@
 //! the state shown is what the amplifier says when asked.
 //!
 //! Turned off, it is in its boot loader, where a single letter is a command: 'P' turns it on,
-//! 'I' is answered with "KPA500", and a stray 'D' can hang it until its rear switch is used. So
+//! 'I' is answered with "KPA500", and a stray 'D' can hang it until its rear switch is used.
+//! What else it gets it sends back as it came, the ';' too (not in Elecraft's reference, found
+//! by others on real amplifiers): `^ON;` is answered `^ON1;` when on, `^ON;` when off. So
 //! nothing asked here over and over has a P or D in it, and its rate is a setting: trying out
 //! rates would send it rubbish. The one P goes out for a click on ON, by itself, and only
 //! after the boot loader has said who it is.
@@ -34,7 +36,11 @@ const SLOW_ASKS: [&str; 4] = ["^FL;", "^TM;", "^VI;", "^BN;"];
 /// Nothing heard for this long: it is off, or the cable is out.
 const SILENT: Duration = Duration::from_millis(1500);
 /// After the P: nothing is sent for this long, and by then it should have come on
-const QUIET: Duration = Duration::from_millis(1000);
+const QUIET: Duration = Duration::from_millis(1500);
+/// It sent back what it got, or its name, this recently: it is off
+const ECHOED: Duration = Duration::from_millis(3500);
+/// Switched off here: it says so within this
+const LEAVES: Duration = Duration::from_secs(5);
 const STARTS: Duration = Duration::from_secs(12);
 const CONFIRMS: Duration = Duration::from_secs(2);
 /// The radio is asked afresh whether it transmits: the answer has this long to arrive.
@@ -354,6 +360,10 @@ impl Kpa {
         let mut next = 0;
         let mut text = String::new();
         let mut buf = [0u8; 256];
+        // Signs of the boot loader: when last, and how many since a real answer
+        let (mut echo_at, mut echoes) = (None::<Instant>, 0);
+        // Switched off from here, and not come on since
+        let mut left: Option<Instant> = None;
         while running.load(Ordering::SeqCst) {
             let (orders, on, wake) = {
                 let mut st = self.0.lock().unwrap();
@@ -362,12 +372,13 @@ impl Kpa {
                 }
                 if heard.elapsed() >= SILENT {
                     heard = Instant::now();
-                    // (its boot loader answers the I in ^VI; with its name)
-                    let off = text.contains("KPA500");
+                    let off = echo_at.is_some_and(|t| t.elapsed() < ECHOED) || left.is_some_and(|t| t.elapsed() >= LEAVES);
                     let status = if st.starting.is_some_and(|t| t.elapsed() < STARTS) {
                         "The amplifier is starting".to_string()
                     } else if off {
                         "The amplifier is off".to_string()
+                    } else if left.is_some() {
+                        "The amplifier is switching off".to_string()
                     } else {
                         format!("No answer on {} at {}: is the amplifier on, and the cable in its RS232 PC jack?", port, rate)
                     };
@@ -388,12 +399,21 @@ impl Kpa {
                     st.view.off = false;
                     st.view.status = "The amplifier is starting".into();
                 }
+                if st.view.off {
+                    st.queue.clear(); // (they would come back, and look like answers)
+                }
                 (std::mem::take(&mut st.queue), st.view.on, wake)
             };
+            if orders.contains(&"^ON0;") {
+                // Then nothing for a while: a stray byte may wake it again
+                left = Some(Instant::now());
+                (fast, slow) = (Instant::now() + QUIET, Instant::now() + QUIET);
+            }
             if wake {
                 // By itself, once, and then left alone while it checks its firmware
                 let sent = p.write_all(b"P").and_then(|_| p.flush());
                 text.clear();
+                (echo_at, left) = (None, None);
                 heard = Instant::now();
                 (fast, slow) = (heard + QUIET, heard + QUIET);
                 ctx.request_repaint();
@@ -402,15 +422,15 @@ impl Kpa {
                 }
             }
             let mut out: String = orders.concat();
-            if fast.elapsed() >= FAST || !orders.is_empty() {
+            if on && (fast.elapsed() >= FAST || (!orders.is_empty() && left.is_none())) {
                 fast = Instant::now();
                 // Volts and amps with the watts, or they show another moment than these
-                out.push_str(if on { "^OS;^WS;^VI;" } else { "^OS;" });
+                out.push_str("^OS;^WS;^VI;");
             }
             if slow.elapsed() >= SLOW {
                 slow = Instant::now();
-                // (off or silent: only who it is)
-                out.push_str(if on { SLOW_ASKS[next % SLOW_ASKS.len()] } else { "^VI;" });
+                // (off or silent: only whether it is on, and who it is)
+                out.push_str(if on { SLOW_ASKS[next % SLOW_ASKS.len()] } else { ["^ON;", "^VI;"][next % 2] });
                 next += 1;
             }
             let mut failed = !out.is_empty() && p.write_all(out.as_bytes()).is_err();
@@ -431,8 +451,19 @@ impl Kpa {
             let was = st.view.clone();
             while let Some(i) = text.find(';') {
                 // (at a wrong rate there is only rubbish: it must look like an answer)
-                if ["^OS0", "^OS1"].contains(&text[..i].trim()) || st.view.on {
+                let s = text[..i].trim();
+                let answer = s.starts_with('^') && s.as_bytes().get(3).is_some_and(|b| b.is_ascii_digit()) && s != "^ON0";
+                if s.contains("KPA500") || ["^ON", "^OS", "^WS", "^VI", "^FL", "^TM", "^BN"].contains(&s) {
+                    echo_at = Some(Instant::now());
+                    echoes += 1;
+                    if st.view.on && echoes >= 2 {
+                        // Off now, not only silent
+                        heard = Instant::now() - SILENT;
+                    }
+                } else if answer && (st.view.on || ["^OS0", "^OS1", "^ON1"].contains(&s)) {
                     heard = Instant::now();
+                    (echo_at, echoes) = (None, 0);
+                    left.take_if(|t| t.elapsed() >= QUIET);
                     st.view.on = true;
                     st.view.off = false;
                     st.starting = None;
@@ -440,6 +471,11 @@ impl Kpa {
                     st.line(&text[..i]);
                 }
                 text.drain(..=i);
+            }
+            // (its name need not end with a ';')
+            if text.contains("KPA500") {
+                echo_at = Some(Instant::now());
+                text.clear();
             }
             if text.len() > 200 {
                 text.clear();
@@ -582,6 +618,7 @@ mod tests {
                     let a = match c {
                         "^OS;" => if self.got.contains("^OS1;") { "^OS1;" } else { "^OS0;" },
                         "^WS;" => "^WS000 000;",
+                        "^ON;" => "^ON1;",
                         "^TM;" => {
                             self.off = true;
                             "^TM031;"
@@ -675,9 +712,12 @@ mod tests {
                     }
                     if !self.on {
                         match c {
-                            b'I' => self.out.extend(b"KPA500"),
                             b'P' => self.on = true,
-                            _ => {}
+                            // Sent back as it came
+                            _ => self.out.push_back(c),
+                        }
+                        if c == b'I' {
+                            self.out.extend(b"KPA500");
                         }
                         continue;
                     }
@@ -686,6 +726,7 @@ mod tests {
                         match std::mem::take(&mut self.line).as_str() {
                             "^OS;" => self.out.extend(b"^OS0;"),
                             "^WS;" => self.out.extend(b"^WS000 000;"),
+                            "^ON;" => self.out.extend(b"^ON1;"),
                             "^ON0;" => self.on = false,
                             _ => {}
                         }
@@ -741,9 +782,15 @@ mod tests {
         assert!(got.lock().unwrap().contains("^OS0;") && !got.lock().unwrap().contains("^ON0;"));
         k.serve(rx, || true);
         until(&k, &|v| v.off && !v.on);
-        thread::sleep(Duration::from_secs(2));
-        assert!(k.view().off, "it stays known as off, and stays off");
+        for _ in 0..60 {
+            thread::sleep(Duration::from_millis(50));
+            assert!(k.view().off, "it stays known as off, and stays off");
+        }
         assert_eq!(ps(), 1);
+        // ... and on again
+        k.ask(Ask::PowerOn, false);
+        until(&k, &|v| v.on);
+        assert_eq!(ps(), 2);
         assert!(!got.lock().unwrap().contains('D'));
         k.set_port(None);
         t.join().unwrap();
