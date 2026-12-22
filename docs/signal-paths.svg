@@ -1,0 +1,148 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1820 1150" width="1820" height="1150" font-family="Inter, 'Segoe UI', Arial, sans-serif"><title>Radio Head Control signal paths</title><defs><marker id="m1769c2" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="14" markerHeight="14" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#1769c2"/></marker><marker id="mc62828" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="14" markerHeight="14" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#c62828"/></marker><marker id="m1b7f4b" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="14" markerHeight="14" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#1b7f4b"/></marker><marker id="me07b00" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="14" markerHeight="14" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#e07b00"/></marker><marker id="m7b3fa8" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="14" markerHeight="14" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#7b3fa8"/></marker><marker id="m222222" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="20" markerHeight="20" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#222222"/></marker><marker id="m667380" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="14" markerHeight="14" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#667380"/></marker></defs><rect width="1820" height="1150" fill="#fff"/><text x="40" y="52" font-size="30" font-weight="700" text-anchor="start" fill="#17202a">Radio Head Control: sound, CAT, PTT, antenna and amplifier paths</text>
+<text x="40" y="82" font-size="16" font-weight="400" text-anchor="start" fill="#3d4852">At the shack PC, shown with the K3. The programs always use the same cable and Hamlib address, whichever rig is chosen.</text>
+<path d="M40 111 L86 111" fill="none" stroke="#1769c2" stroke-width="3.2" stroke-linejoin="round" marker-end="url(#m1769c2)"/>
+<text x="102" y="116" font-size="15" font-weight="600" text-anchor="start" fill="#17202a">Received sound</text>
+<path d="M258 111 L304 111" fill="none" stroke="#c62828" stroke-width="3.2" stroke-linejoin="round" marker-end="url(#mc62828)"/>
+<text x="320" y="116" font-size="15" font-weight="600" text-anchor="start" fill="#17202a">Transmit sound</text>
+<path d="M476 111 L522 111" fill="none" stroke="#1b7f4b" stroke-width="3.2" stroke-linejoin="round" marker-end="url(#m1b7f4b)"/>
+<text x="538" y="116" font-size="15" font-weight="600" text-anchor="start" fill="#17202a">CAT</text>
+<path d="M614 111 L660 111" fill="none" stroke="#e07b00" stroke-width="3.2" stroke-linejoin="round" marker-end="url(#me07b00)" stroke-dasharray="9 6"/>
+<text x="676" y="116" font-size="15" font-weight="600" text-anchor="start" fill="#17202a">PTT / key line</text>
+<path d="M827 111 L873 111" fill="none" stroke="#7b3fa8" stroke-width="3.2" stroke-linejoin="round" marker-end="url(#m7b3fa8)"/>
+<text x="889" y="116" font-size="15" font-weight="600" text-anchor="start" fill="#17202a">Antenna and amp control</text>
+<path d="M1110 111 L1156 111" fill="none" stroke="#222222" stroke-width="5" stroke-linejoin="round" marker-end="url(#m222222)"/>
+<text x="1172" y="116" font-size="15" font-weight="600" text-anchor="start" fill="#17202a">RF</text>
+<path d="M1238 111 L1284 111" fill="none" stroke="#667380" stroke-width="3.2" stroke-linejoin="round" marker-end="url(#m667380)"/>
+<text x="1300" y="116" font-size="15" font-weight="600" text-anchor="start" fill="#17202a">Log and remote link</text>
+<rect x="40" y="150" width="320" height="410" rx="10" fill="#fff6e6" stroke="#46525e" stroke-width="1.8"/>
+<text x="200.0" y="179" font-size="20" font-weight="700" text-anchor="middle" fill="#17202a">Radio</text>
+<text x="200.0" y="202" font-size="14" font-weight="400" text-anchor="middle" fill="#3d4852">K3, KX3, FT-710 or FT-891</text>
+<rect x="510" y="150" width="620" height="590" rx="10" fill="#eef4fb" stroke="#1f4e79" stroke-width="3"/>
+<text x="820.0" y="182" font-size="23" font-weight="700" text-anchor="middle" fill="#17202a">Radio Head Control</text>
+<rect x="1230" y="170" width="220" height="185" rx="10" fill="#f3f0fa" stroke="#46525e" stroke-width="1.8"/>
+<text x="1340.0" y="199" font-size="20" font-weight="700" text-anchor="middle" fill="#17202a">VB-CABLE</text>
+<rect x="1540" y="150" width="240" height="410" rx="10" fill="#eef8f0" stroke="#46525e" stroke-width="1.8"/>
+<text x="1660.0" y="179" font-size="20" font-weight="700" text-anchor="middle" fill="#17202a">Programs</text>
+<text x="1660.0" y="202" font-size="14" font-weight="400" text-anchor="middle" fill="#3d4852">WSJT-X, VARA / VarAC,</text>
+<text x="1660.0" y="221" font-size="14" font-weight="400" text-anchor="middle" fill="#3d4852">JS8Call, fldigi ...</text>
+<text x="345" y="243" font-size="15" font-weight="600" text-anchor="end" fill="#17202a">Sound out</text>
+<text x="345" y="261" font-size="13" font-weight="400" text-anchor="end" fill="#3d4852">LINE OUT / USB sound</text>
+<text x="345" y="318" font-size="15" font-weight="600" text-anchor="end" fill="#17202a">Sound in</text>
+<text x="345" y="336" font-size="13" font-weight="400" text-anchor="end" fill="#3d4852">LINE IN / REAR / USB sound</text>
+<text x="345" y="440" font-size="15" font-weight="600" text-anchor="end" fill="#17202a">CAT</text>
+<text x="345" y="458" font-size="13" font-weight="400" text-anchor="end" fill="#3d4852">COM port: control and PTT</text>
+<text x="56" y="512" font-size="13" font-weight="400" text-anchor="start" fill="#3d4852">The hand mic keeps its own PTT</text>
+<text x="56" y="531" font-size="13" font-weight="400" text-anchor="start" fill="#3d4852">when the radio is set to MIC.</text>
+<rect x="540" y="195" width="560" height="155" rx="10" fill="#ffffff" stroke="#46525e" stroke-width="1.8"/>
+<text x="820" y="221" font-size="19" font-weight="700" text-anchor="middle" fill="#17202a">App Audio Interface</text>
+<text x="556" y="250" font-size="14" font-weight="400" text-anchor="start" fill="#17202a">Radio sound in</text>
+<text x="1084" y="250" font-size="14" font-weight="400" text-anchor="end" fill="#17202a">to the programs</text>
+<text x="556" y="325" font-size="14" font-weight="400" text-anchor="start" fill="#17202a">to the radio</text>
+<text x="1084" y="325" font-size="14" font-weight="400" text-anchor="end" fill="#17202a">Program sound in</text>
+<path d="M660 245 L955 245" fill="none" stroke="#1769c2" stroke-width="3.2" stroke-linejoin="round" marker-end="url(#m1769c2)"/>
+<path d="M955 320 L652 320" fill="none" stroke="#c62828" stroke-width="3.2" stroke-linejoin="round" marker-end="url(#mc62828)"/>
+<text x="820" y="342" font-size="13" font-weight="400" text-anchor="middle" fill="#3d4852">open only while a program has PTT on</text>
+<text x="820" y="268" font-size="13" font-weight="400" text-anchor="middle" fill="#3d4852">silent into the cable while sending</text>
+<rect x="540" y="400" width="200" height="130" rx="10" fill="#ffffff" stroke="#46525e" stroke-width="1.8"/>
+<text x="640.0" y="427" font-size="18" font-weight="700" text-anchor="middle" fill="#17202a">Radio control</text>
+<text x="640.0" y="450" font-size="14" font-weight="400" text-anchor="middle" fill="#3d4852">one owner of the</text>
+<text x="640.0" y="469" font-size="14" font-weight="400" text-anchor="middle" fill="#3d4852">COM port; translates</text>
+<text x="640.0" y="488" font-size="14" font-weight="400" text-anchor="middle" fill="#3d4852">for the Yaesus</text>
+<rect x="900" y="400" width="200" height="130" rx="10" fill="#ffffff" stroke="#46525e" stroke-width="1.8"/>
+<text x="1000.0" y="427" font-size="18" font-weight="700" text-anchor="middle" fill="#17202a">Hamlib server</text>
+<text x="1000.0" y="450" font-size="14" font-weight="400" text-anchor="middle" fill="#3d4852">127.0.0.1:4532</text>
+<text x="1000.0" y="469" font-size="14" font-weight="400" text-anchor="middle" fill="#3d4852">refuses PTT when the</text>
+<text x="1000.0" y="488" font-size="14" font-weight="400" text-anchor="middle" fill="#3d4852">radio is set to MIC</text>
+<path d="M360 245 L536 245" fill="none" stroke="#1769c2" stroke-width="3.2" stroke-linejoin="round" marker-end="url(#m1769c2)"/>
+<text x="435" y="236" font-size="13" font-weight="600" text-anchor="middle" fill="#1769c2">sound card</text>
+<path d="M540 320 L366 320" fill="none" stroke="#c62828" stroke-width="3.2" stroke-linejoin="round" marker-end="url(#mc62828)"/>
+<text x="435" y="311" font-size="13" font-weight="600" text-anchor="middle" fill="#c62828">sound card</text>
+<path d="M1100 245 L1536 245" fill="none" stroke="#1769c2" stroke-width="3.2" stroke-linejoin="round" marker-end="url(#m1769c2)"/>
+<path d="M1540 320 L1106 320" fill="none" stroke="#c62828" stroke-width="3.2" stroke-linejoin="round" marker-end="url(#mc62828)"/>
+<text x="1340" y="236" font-size="12.5" font-weight="600" text-anchor="middle" fill="#1769c2">CABLE Input  >  CABLE Output</text>
+<text x="1340" y="311" font-size="12.5" font-weight="600" text-anchor="middle" fill="#c62828">CABLE Output  &lt;  CABLE Input</text>
+<text x="1340" y="280" font-size="12.5" font-weight="400" text-anchor="middle" fill="#3d4852">one cable, one way at a time</text>
+<text x="1660" y="250" font-size="13.5" font-weight="600" text-anchor="middle" fill="#1769c2">Input: CABLE Output</text>
+<text x="1660" y="326" font-size="13.5" font-weight="600" text-anchor="middle" fill="#c62828">Output: CABLE Input</text>
+<path d="M366 435 L534 435" fill="none" stroke="#1b7f4b" stroke-width="3.2" stroke-linejoin="round" marker-end="url(#m1b7f4b)" marker-start="url(#m1b7f4b)"/>
+<text x="436" y="426" font-size="13" font-weight="600" text-anchor="middle" fill="#1b7f4b">38400 baud</text>
+<path d="M746 435 L894 435" fill="none" stroke="#1b7f4b" stroke-width="3.2" stroke-linejoin="round" marker-end="url(#m1b7f4b)" marker-start="url(#m1b7f4b)"/>
+<text x="820" y="426" font-size="13" font-weight="600" text-anchor="middle" fill="#1b7f4b">frequency, mode</text>
+<path d="M1106 435 L1534 435" fill="none" stroke="#1b7f4b" stroke-width="3.2" stroke-linejoin="round" marker-end="url(#m1b7f4b)" marker-start="url(#m1b7f4b)"/>
+<text x="1320" y="426" font-size="13" font-weight="600" text-anchor="middle" fill="#1b7f4b">Hamlib NET rigctl (CAT)</text>
+<path d="M1540 500 L1106 500" fill="none" stroke="#e07b00" stroke-width="3.2" stroke-linejoin="round" marker-end="url(#me07b00)" stroke-dasharray="9 6"/>
+<text x="1320" y="491" font-size="13" font-weight="600" text-anchor="middle" fill="#e07b00">PTT Method: CAT</text>
+<path d="M900 500 L746 500" fill="none" stroke="#e07b00" stroke-width="3.2" stroke-linejoin="round" marker-end="url(#me07b00)" stroke-dasharray="9 6"/>
+<text x="820" y="491" font-size="13" font-weight="600" text-anchor="middle" fill="#e07b00">PTT if allowed</text>
+<path d="M540 500 L366 500" fill="none" stroke="#e07b00" stroke-width="3.2" stroke-linejoin="round" marker-end="url(#me07b00)" stroke-dasharray="9 6"/>
+<text x="450" y="491" font-size="13" font-weight="600" text-anchor="middle" fill="#e07b00">TX; / RX;</text>
+<path d="M1000 400 L1000 356" fill="none" stroke="#e07b00" stroke-width="3.2" stroke-linejoin="round" marker-end="url(#me07b00)" stroke-dasharray="9 6"/>
+<text x="988" y="383" font-size="13" font-weight="600" text-anchor="end" fill="#e07b00">opens the send path</text>
+<text x="1660" y="440" font-size="13.5" font-weight="600" text-anchor="middle" fill="#1b7f4b">Rig: Hamlib NET rigctl</text>
+<rect x="540" y="600" width="170" height="92" rx="10" fill="#ffffff" stroke="#46525e" stroke-width="1.8"/>
+<text x="625.0" y="626" font-size="17" font-weight="700" text-anchor="middle" fill="#17202a">Amplifier</text>
+<text x="625.0" y="649" font-size="14" font-weight="400" text-anchor="middle" fill="#3d4852">OPER / STBY,</text>
+<text x="625.0" y="668" font-size="14" font-weight="400" text-anchor="middle" fill="#3d4852">drive limit</text>
+<rect x="735" y="600" width="170" height="92" rx="10" fill="#ffffff" stroke="#46525e" stroke-width="1.8"/>
+<text x="820.0" y="626" font-size="17" font-weight="700" text-anchor="middle" fill="#17202a">Antennas</text>
+<text x="820.0" y="649" font-size="14" font-weight="400" text-anchor="middle" fill="#3d4852">port, mode, TUNE,</text>
+<text x="820.0" y="668" font-size="14" font-weight="400" text-anchor="middle" fill="#3d4852">band table</text>
+<rect x="930" y="600" width="170" height="92" rx="10" fill="#ffffff" stroke="#46525e" stroke-width="1.8"/>
+<text x="1015.0" y="626" font-size="17" font-weight="700" text-anchor="middle" fill="#17202a">Rotator</text>
+<text x="1015.0" y="649" font-size="14" font-weight="400" text-anchor="middle" fill="#3d4852">GO, STOP, AUTO</text>
+<text x="1015.0" y="668" font-size="14" font-weight="400" text-anchor="middle" fill="#3d4852">(compass)</text>
+<path d="M625 600 L625 536" fill="none" stroke="#7b3fa8" stroke-width="3.2" stroke-linejoin="round" marker-end="url(#m7b3fa8)"/>
+<text x="637" y="574" font-size="13" font-weight="600" text-anchor="start" fill="#7b3fa8">power held to the limit</text>
+<rect x="40" y="825" width="320" height="120" rx="10" fill="#fdeeee" stroke="#46525e" stroke-width="1.8"/>
+<text x="200.0" y="854" font-size="20" font-weight="700" text-anchor="middle" fill="#17202a">KPA500 amplifier</text>
+<text x="200.0" y="877" font-size="14" font-weight="400" text-anchor="middle" fill="#3d4852">With the KX3: the GPA100</text>
+<text x="200.0" y="896" font-size="14" font-weight="400" text-anchor="middle" fill="#3d4852">in its place, over Bluetooth</text>
+<rect x="460" y="825" width="240" height="120" rx="10" fill="#f6effb" stroke="#46525e" stroke-width="1.8"/>
+<text x="580.0" y="854" font-size="20" font-weight="700" text-anchor="middle" fill="#17202a">KAT500 tuner</text>
+<text x="580.0" y="877" font-size="14" font-weight="400" text-anchor="middle" fill="#3d4852">3 antenna ports</text>
+<text x="580.0" y="896" font-size="14" font-weight="400" text-anchor="middle" fill="#3d4852">AUTO / MAN / BYPASS</text>
+<rect x="770" y="825" width="240" height="120" rx="10" fill="#f6effb" stroke="#46525e" stroke-width="1.8"/>
+<text x="890.0" y="854" font-size="20" font-weight="700" text-anchor="middle" fill="#17202a">WR9R antenna switch</text>
+<text x="890.0" y="877" font-size="14" font-weight="400" text-anchor="middle" fill="#3d4852">5 outputs</text>
+<rect x="1080" y="825" width="160" height="120" rx="10" fill="#f3f4f6" stroke="#46525e" stroke-width="1.8"/>
+<text x="1160.0" y="854" font-size="20" font-weight="700" text-anchor="middle" fill="#17202a">Antennas</text>
+<text x="1160.0" y="877" font-size="14" font-weight="400" text-anchor="middle" fill="#3d4852">beam, wires ...</text>
+<rect x="1310" y="825" width="190" height="120" rx="10" fill="#f6effb" stroke="#46525e" stroke-width="1.8"/>
+<text x="1405.0" y="854" font-size="20" font-weight="700" text-anchor="middle" fill="#17202a">PstRotatorAz</text>
+<text x="1405.0" y="877" font-size="14" font-weight="400" text-anchor="middle" fill="#3d4852">and the rotator</text>
+<rect x="1540" y="825" width="240" height="120" rx="10" fill="#eef4fb" stroke="#46525e" stroke-width="1.8"/>
+<text x="1660.0" y="854" font-size="20" font-weight="700" text-anchor="middle" fill="#17202a">Laptop (remote)</text>
+<text x="1660.0" y="877" font-size="14" font-weight="400" text-anchor="middle" fill="#3d4852">Radio Head there, with its</text>
+<text x="1660.0" y="896" font-size="14" font-weight="400" text-anchor="middle" fill="#3d4852">own cable, Hamlib and log</text>
+<rect x="1540" y="610" width="240" height="82" rx="10" fill="#eef8f0" stroke="#46525e" stroke-width="1.8"/>
+<text x="1660.0" y="637" font-size="18" font-weight="700" text-anchor="middle" fill="#17202a">N3FJP logger</text>
+<text x="1660.0" y="660" font-size="14" font-weight="400" text-anchor="middle" fill="#3d4852">contacts and spots</text>
+<path d="M110 560 L110 819" fill="none" stroke="#222222" stroke-width="5" stroke-linejoin="round" marker-end="url(#m222222)"/>
+<text x="122" y="690" font-size="15" font-weight="700" text-anchor="start" fill="#17202a">RF</text>
+<path d="M195 560 L195 819" fill="none" stroke="#e07b00" stroke-width="3.2" stroke-linejoin="round" marker-end="url(#me07b00)" stroke-dasharray="9 6"/>
+<text x="207" y="612" font-size="13" font-weight="600" text-anchor="start" fill="#e07b00">Key line and</text>
+<text x="207" y="630" font-size="13" font-weight="600" text-anchor="start" fill="#e07b00">band (AUX)</text>
+<path d="M540 646 L320 646 L320 819" fill="none" stroke="#7b3fa8" stroke-width="3.2" stroke-linejoin="round" marker-end="url(#m7b3fa8)"/>
+<text x="332" y="672" font-size="13" font-weight="600" text-anchor="start" fill="#7b3fa8">serial, own COM port</text>
+<path d="M360 900 L454 900" fill="none" stroke="#222222" stroke-width="5" stroke-linejoin="round" marker-end="url(#m222222)"/>
+<path d="M700 900 L764 900" fill="none" stroke="#222222" stroke-width="5" stroke-linejoin="round" marker-end="url(#m222222)"/>
+<path d="M1010 900 L1074 900" fill="none" stroke="#222222" stroke-width="5" stroke-linejoin="round" marker-end="url(#m222222)"/>
+<path d="M780 692 L780 775 L580 775 L580 819" fill="none" stroke="#7b3fa8" stroke-width="3.2" stroke-linejoin="round" marker-end="url(#m7b3fa8)"/>
+<text x="596" y="767" font-size="13" font-weight="600" text-anchor="start" fill="#7b3fa8">TCP 4627 (or 4628)</text>
+<path d="M860 692 L860 819" fill="none" stroke="#7b3fa8" stroke-width="3.2" stroke-linejoin="round" marker-end="url(#m7b3fa8)"/>
+<text x="872" y="795" font-size="13" font-weight="600" text-anchor="start" fill="#7b3fa8">TCP 3628</text>
+<path d="M1015 692 L1015 775 L1405 775 L1405 819" fill="none" stroke="#7b3fa8" stroke-width="3.2" stroke-linejoin="round" marker-end="url(#m7b3fa8)"/>
+<text x="1150" y="767" font-size="13" font-weight="600" text-anchor="start" fill="#7b3fa8">UDP 12000 / 12001</text>
+<path d="M1310 900 L1246 900" fill="none" stroke="#7b3fa8" stroke-width="3.2" stroke-linejoin="round" marker-end="url(#m7b3fa8)"/>
+<text x="1278" y="889" font-size="12.5" font-weight="600" text-anchor="middle" fill="#7b3fa8">turns</text>
+<path d="M1136 650 L1534 650" fill="none" stroke="#667380" stroke-width="3.2" stroke-linejoin="round" marker-end="url(#m667380)" marker-start="url(#m667380)"/>
+<text x="1320" y="641" font-size="13" font-weight="600" text-anchor="middle" fill="#667380">TCP 1100</text>
+<path d="M1660 560 L1660 604" fill="none" stroke="#667380" stroke-width="3.2" stroke-linejoin="round" marker-end="url(#m667380)"/>
+<text x="1650" y="588" font-size="13" font-weight="600" text-anchor="end" fill="#667380">contacts</text>
+<path d="M1136 718 L1660 718 L1660 819" fill="none" stroke="#667380" stroke-width="3.2" stroke-linejoin="round" marker-end="url(#m667380)" marker-start="url(#m667380)"/>
+<text x="1320" y="709" font-size="13" font-weight="600" text-anchor="middle" fill="#667380">TCP + UDP 4540: sound, CAT, PTT</text>
+<rect x="40" y="1000" width="1740" height="120" rx="10" fill="#fafbfc" stroke="#c5ccd3" stroke-width="1.2"/>
+<text x="60" y="1028" font-size="15" fill="#17202a"><tspan font-weight="700">Receive:</tspan><tspan dx="6">radio sound goes through Radio Head into the cable, and the program hears it there. It goes quiet while a program sends.</tspan></text>
+<text x="60" y="1053" font-size="15" fill="#17202a"><tspan font-weight="700">Transmit:</tspan><tspan dx="6">the program asks for PTT through Hamlib. If the radio is not set to MIC, Radio Head keys it by CAT and lets the program's sound through.</tspan></text>
+<text x="60" y="1078" font-size="15" fill="#17202a"><tspan font-weight="700">Safety:</tspan><tspan dx="6">OPER is accepted only while the radio receives and the amp shows no fault, and the radio's power is held to the amp's drive limit.</tspan></text>
+<text x="60" y="1103" font-size="15" fill="#17202a"><tspan font-weight="700">Band changes:</tspan><tspan dx="6">the KPA500, KAT500 and antenna switch can follow the K3 by cable. Without that cable, Radio Head sets the tuner and switch over the network.</tspan></text></svg>

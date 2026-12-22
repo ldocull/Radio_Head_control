@@ -31,16 +31,23 @@ Every way, it also has:
 
 - the main front-panel buttons (each radio's own switch codes)
 - analog S / power / SWR meters
-- CW/data text decode (K3 and KX3)
+- CW decode from the received sound on any radio, or the K3's and KX3's own text decode
 - CW messages on F1-F10 and a CW keyboard, sent by the radio's own keyer, with contest serial
   numbers
 - DX spot flags on the panadapter from N3FJP, a DX cluster and POTA; click to tune
 - a lightning warning from NOAA's GOES lightning data
-- a pop-out window for the WR9R antenna switch and KAT500 tuner
+- a pop-out window for the WR9R antenna switch and KAT500 tuner, and one for the Elecraft
+  KPA500 amplifier, with the radio's drive held to a limit
+- [remote operation](#remote-the-radio-at-another-pc) from a laptop on your home network, with
+  sound, voice, CW and digital modes
+- an **App Audio Interface**: WSJT-X, VARA and the like keep one sound setting for every radio
 - an optional network link so WSJT-X, N3FJP and other programs can share the radio
 
 Written in Rust with [egui](https://github.com/emilk/egui).
-Author: Larry O'Cull, WR9R.
+Author: Larry O'Cull, WR9R. The full manual is in [docs](docs): *Radio Head Control User
+Guide*, as Word and PDF.
+
+[![How sound, CAT, PTT, antenna and amplifier control pass through the program](docs/signal-paths.svg)](docs/signal-paths.svg)
 
 ---
 
@@ -477,7 +484,7 @@ The **Rig** list at the top of **Setup** switches between saved rigs. Set up a r
 the radio, its connection, panadapter, deck and RTL-SDR or sound card settings together, and
 reconnects. The title bar and the taskbar start with the rig in use, with **(remote)** after
 it on a laptop. Each rig keeps what you change while it is in use. The window, logger, spots, CW
-messages, rotator and amplifier settings are shared.
+messages and rotator settings are shared; the sound devices and amplifiers belong to each rig.
 
 ### Remote: the radio at another PC
 
@@ -488,7 +495,9 @@ VARA and the like running on the laptop.**
 
 1. At the base, in **Setup** under **Remote**, type a password and tick **Share this radio**.
    The line below shows this PC's address. Windows may ask whether to let the program through
-   its firewall: allow private networks.
+   its firewall: allow private networks. If the laptop later says the base "does not
+   answer", see whether that PC's address has changed (reserve it in your router), and that
+   its firewall lets TCP and UDP port 4540 in on the kind of network Windows says you have.
 2. On the laptop, in **Setup**, set **The radio is** to **at another PC**, and type that address
    and the password. **Apply & Save**, then **Save as...** to keep it as a rig.
 
