@@ -730,6 +730,10 @@ near 20.6 MHz from folding onto the display.
 
 ### Other
 
+- **Amplifiers, per rig**: each amplifier's Setup section starts with **Use with this rig**
+  (kept per saved rig). Unticked, the program leaves that amp alone: no AMP button, no drive
+  limit, no connection (the GPA100's Bluetooth is let go when you switch to a rig without it).
+  Tick the GPA100 on a QRP rig (the KX3) and the KPA500 on the rig it is cabled to (the K3).
 - **KPA500 window**: its own window, like Antennas (the AMP button opens it). It can go to
   another screen and opens where it was last, unless that screen is gone.
 - **Gather windows** (Setup, beside Apply & Save): brings this window, Antennas and the

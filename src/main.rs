@@ -362,6 +362,8 @@ struct ElecraftP3App {
     speaker_is_cable: bool,
     /// The radio was asked whether it transmits, for a wish for OPER
     kpa_asked: bool,
+    /// The GPA100 was in use with the rig last frame
+    gpa_was_used: bool,
     /// RF power: the amplifier watch, the last wheel step (shown until the radio answers)
     /// and the text being typed in place of the readout
     power_watch: power::Watch,
@@ -644,6 +646,7 @@ impl ElecraftP3App {
             default_out: Default::default(),
             speaker_is_cable: false,
             kpa_asked: false,
+            gpa_was_used: false,
             power_watch: power::Watch::default(),
             power_pending: None,
             power_edit: None,
@@ -730,7 +733,8 @@ impl ElecraftP3App {
         };
         app.kpa.start(Arc::clone(&app.running), app.egui_ctx.clone());
         app.kpa_port();
-        if app.config.amp_enabled {
+        app.gpa_was_used = app.config.gpa_used;
+        if app.config.gpa_used && app.config.amp_enabled {
             if let Some(addr) = app.config.amp_address.clone() {
                 app.amp.connect(&addr);
             }
@@ -1136,7 +1140,10 @@ impl ElecraftP3App {
     /// The KPA500's COM port. It is never the radio's, and at a remote it is the base's.
     fn kpa_port(&self) {
         let c = &self.config;
-        let ours = !c.remote_on && !c.kpa_port.is_empty() && (c.kpa_port != c.comm_port || c.cat_link == config::CatLink::Hamlib);
+        let ours = !c.remote_on
+            && c.kpa_used
+            && !c.kpa_port.is_empty()
+            && (c.kpa_port != c.comm_port || c.cat_link == config::CatLink::Hamlib);
         self.kpa.set_port(ours.then_some((c.kpa_port.as_str(), c.kpa_rate)));
     }
 
@@ -1161,7 +1168,7 @@ impl ElecraftP3App {
                 return Some(power::Amp { name: "KPA500", most, lower_to: most, standby: true });
             }
         }
-        if self.config.amp_enabled {
+        if self.config.gpa_used && self.config.amp_enabled {
             let most = self.config.gpa_drive;
             return Some(power::Amp { name: "GPA100", most, lower_to: most / 2.0, standby: false });
         }
@@ -1178,6 +1185,16 @@ impl ElecraftP3App {
 
     /// Every frame: the shack holds the power to the amplifier's limit
     fn power_frame(&mut self) {
+        // The GPA100 only on a rig that has it: connected or let go as the rig changes
+        let gpa = self.config.gpa_used && !self.config.remote_on;
+        if gpa != self.gpa_was_used {
+            self.gpa_was_used = gpa;
+            match (gpa, self.config.amp_enabled, self.config.amp_address.clone()) {
+                (true, true, Some(addr)) => self.amp.connect(&addr),
+                (false, _, _) => self.amp.disconnect(),
+                _ => {}
+            }
+        }
         self.kpa.set_most(self.config.kpa_drive);
         let amp = self.power_amp();
         power::set_cap(amp.as_ref().map(|a| a.most));
@@ -1458,6 +1475,17 @@ impl ElecraftP3App {
         let weak = |s: &str| egui::RichText::new(s).small().weak();
         if self.config.remote_on {
             ui.label(weak("The amplifier is the shack PC's: the AMP button shows it when it has one."));
+            return;
+        }
+        if ui
+            .checkbox(&mut self.config.kpa_used, "Use with this rig")
+            .on_hover_text("Each saved rig has its own: tick it for the rig the KPA500 is connected to")
+            .changed()
+        {
+            self.config.save();
+        }
+        if !self.config.kpa_used {
+            ui.label(weak("Off: no AMP button, no drive limit, and its COM port is left alone."));
             return;
         }
         ui.label(weak(
@@ -2258,6 +2286,19 @@ impl ElecraftP3App {
     /// Setup: link the Xiegu GPA100 over Bluetooth, and choose PTT over Bluetooth
     fn amp_setup(&mut self, ui: &mut egui::Ui) {
         ui.label(egui::RichText::new("Amplifier: Xiegu GPA100 (Bluetooth, optional)").strong());
+        if ui
+            .checkbox(&mut self.config.gpa_used, "Use with this rig")
+            .on_hover_text("Each saved rig has its own: tick it for a QRP rig (the KX3) that drives the GPA100")
+            .changed()
+        {
+            self.config.save();
+        }
+        if !self.config.gpa_used {
+            ui.label(
+                egui::RichText::new("Off: no AMP button, no drive limit, and no Bluetooth connection.").small().weak(),
+            );
+            return;
+        }
         ui.label(
             egui::RichText::new(
                 "With AMP on (next to Antennas), the amp follows VFO A's band. On the amp: \
@@ -7473,7 +7514,12 @@ impl eframe::App for ElecraftP3App {
                         ),
                         Some(_) => "Xiegu GPA100: off. Click to follow VFO A's band".to_string(),
                     };
-                    if kpa.is_none() && ui.selectable_label(amp_on, amp_text).on_hover_text(amp_tip).clicked() {
+                    // (only on a rig that has the GPA100: Setup's "Use with this rig")
+                    if kpa.is_none()
+                        && self.config.gpa_used
+                        && !self.config.remote_on
+                        && ui.selectable_label(amp_on, amp_text).on_hover_text(amp_tip).clicked()
+                    {
                         match self.config.amp_address.clone() {
                             // Nothing linked yet: the amp is set up in Setup
                             None => self.setup_open = true,

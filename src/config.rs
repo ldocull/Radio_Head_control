@@ -135,6 +135,12 @@ pub struct AppConfig {
     /// Elecraft KPA500 amplifier: its COM port ("" = none). Kept per rig.
     #[serde(default)]
     pub kpa_port: String,
+    /// This rig has the KPA500 / the GPA100 (Setup's "Use with this rig"; kept per rig). Without
+    /// it the amp is left alone: no AMP button, no drive limit, no connection.
+    #[serde(default)]
+    pub kpa_used: bool,
+    #[serde(default)]
+    pub gpa_used: bool,
     #[serde(default = "default_kpa_rate")]
     pub kpa_rate: u32,
     // Xiegu GPA100 amplifier over Bluetooth: follows VFO A's band while amp_enabled (the
@@ -573,6 +579,8 @@ impl Default for AppConfig {
             kpa_port: String::new(),
             kpa_rate: 38400,
             amp_enabled: false,
+            kpa_used: false,
+            gpa_used: false,
             amp_address: None,
             amp_ptt_ble: false,
             kpa_window_pos: None,
@@ -736,11 +744,11 @@ pub struct Rig {
 
 /// The settings a rig keeps, with everything that starts "iq_", "rtl_" or "remote_". The rest (window,
 /// logger, spots, CW messages, rotator, amplifier, ...) is the same for every rig.
-const RIG_SETTINGS: [&str; 21] = [
+const RIG_SETTINGS: [&str; 23] = [
     "radio", "comm_port", "comm_rate", "cat_link", "rigctld_host", "rigctld_port", "video_source",
     "p3_present", "p3_deck", "bare_deck", "show_meters", "mic_line_in", "two_speakers", "has_2m",
     "scope_avg", "classic_meter", "cw_audio_in", "radio_sound_out", "kpa_port", "kpa_rate",
-    "pc_speaker",
+    "pc_speaker", "kpa_used", "gpa_used",
 ];
 
 /// What goes with a make of radio: its COM port and the way its spectrum is shown.
@@ -893,6 +901,8 @@ impl AppConfig {
         // (a rig saved before there was this setting has no KPA500)
         all.insert("kpa_port".into(), "".into());
         all.insert("pc_speaker".into(), "".into());
+        all.insert("kpa_used".into(), false.into());
+        all.insert("gpa_used".into(), false.into());
         all.insert("remote_spectrum".into(), default_remote_spectrum().into());
         all.insert("remote_sound_rate".into(), 0.into());
         all.extend(self.rigs[i].settings.clone());
