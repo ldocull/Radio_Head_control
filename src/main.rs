@@ -433,6 +433,8 @@ struct ElecraftP3App {
     setup_open: bool,
     /// The name being typed for a rig, and whether it is a new one (else a rename)
     rig_name: Option<(String, bool)>,
+    /// The window's title now
+    title: String,
     rigctl: rigctl::RigctlServer,
     // Optional client link to N3FJP's TCP API
     n3fjp: n3fjp::N3fjpLink,
@@ -705,6 +707,7 @@ impl ElecraftP3App {
             kpa_open: false,
             setup_open: false,
             rig_name: None,
+            title: String::new(),
             rigctl: rigctl::RigctlServer::new(),
             n3fjp: n3fjp::N3fjpLink::new(spot_list.clone()),
             log_line: logline::LogLine::default(),
@@ -7116,8 +7119,17 @@ impl ElecraftP3App {
     }
 }
 
+/// The window's title, after the rig in use
+const TITLE: &str = "Radio Head Control by WR9R";
+
 impl eframe::App for ElecraftP3App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // The rig comes first, so the taskbar shows it too
+        let title = format!("{}  -  {}  {}", self.config.rig_title(), TITLE, VERSION);
+        if title != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
         self.log_line_took_key = false;
         // Redraw cadence: the video thread wakes the UI for every new frame by itself.
         // Only the analog meters need smooth animation of their own; otherwise a slow
@@ -9161,7 +9173,7 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        &format!("Radio Head Control by WR9R  {}", VERSION),
+        TITLE,
         options,
         Box::new(|cc| Ok(Box::new(ElecraftP3App::new(cc, config)))),
     )

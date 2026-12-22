@@ -886,6 +886,18 @@ impl AppConfig {
         })
     }
 
+    /// What the title bar calls the radio in use: the saved rig's name, or the radio's own
+    /// (none saved, or another radio picked since).
+    pub fn rig_title(&self) -> String {
+        let saved = self.rig.and_then(|i| self.rigs.get(i)).filter(|_| !self.rig_radio_differs());
+        let name = saved.map(|r| r.name.trim()).filter(|n| !n.is_empty()).unwrap_or(self.radio.label());
+        if self.remote_on && !name.to_lowercase().contains("remote") {
+            format!("{} (remote)", name)
+        } else {
+            name.to_string()
+        }
+    }
+
     /// Keep the live settings as a new rig, and make it the one in use.
     pub fn save_rig_as(&mut self, name: &str) {
         self.rigs.push(Rig { name: name.trim().to_string(), settings: self.rig_settings() });
@@ -1305,13 +1317,16 @@ mod tests {
         c.cw_my_call = "WR9R".into();
         c.rtl_offsets.insert("CW".into(), 40);
         assert_eq!(c.next_rig_name(), "Rig-1 K3 / K3S");
+        assert_eq!(c.rig_title(), "K3 / K3S");
         c.save_rig_as("Rig-1 K3 / K3S");
         // Setting up the next radio does not touch the saved K3
         c.set_radio(Radio::FT891);
         c.comm_port = "COM20".into();
         assert!(c.rig_radio_differs());
+        assert_eq!(c.rig_title(), "Yaesu FT-891");
         assert_eq!(c.next_rig_name(), "Rig-2 Yaesu FT-891");
         c.save_rig_as("Shack 891");
+        assert_eq!(c.rig_title(), "Shack 891");
         assert!(!c.rig_radio_differs());
         assert!(c.use_rig(0));
         assert!(c.radio == Radio::K3 && c.comm_port == "COM4" && c.p3_present && c.rtl_if_hz == K3_IF_HZ);

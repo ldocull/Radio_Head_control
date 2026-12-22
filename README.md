@@ -474,7 +474,8 @@ under FT-710 applies except its scope, and:
 The **Rig** list at the top of **Setup** switches between saved rigs. Set up a radio, click
 **Save as...** and name it; then set up the next one and save that too. Picking a rig changes
 the radio, its connection, panadapter, deck and RTL-SDR or sound card settings together, and
-reconnects. Each rig keeps what you change while it is in use. The window, logger, spots, CW
+reconnects. The title bar and the taskbar start with the rig in use, with **(remote)** after
+it on a laptop. Each rig keeps what you change while it is in use. The window, logger, spots, CW
 messages, rotator and amplifier settings are shared.
 
 ### Remote: the radio at another PC
