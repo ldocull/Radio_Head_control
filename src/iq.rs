@@ -150,6 +150,30 @@ impl Levels {
     }
 }
 
+/// The finished spectrum, for the link between two PCs: the base reads it, the remote fills
+/// it in (see remote.rs).
+#[derive(Clone)]
+pub struct Tap(Arc<Mutex<Shared>>);
+
+impl Default for Tap {
+    fn default() -> Self {
+        Tap(Arc::new(Mutex::new(Shared::new())))
+    }
+}
+
+impl Tap {
+    pub fn spectrum(&self) -> Option<Arc<Spectrum>> {
+        self.0.lock().unwrap().spectrum.clone()
+    }
+
+    pub fn put(&self, spectrum: Option<Spectrum>, status: &str, ok: bool) {
+        let mut sh = self.0.lock().unwrap();
+        sh.spectrum = spectrum.map(Arc::new);
+        sh.status = status.to_string();
+        sh.ok = ok;
+    }
+}
+
 struct Shared {
     spectrum: Option<Arc<Spectrum>>,
     status: String,
@@ -251,6 +275,10 @@ impl IqMonitor {
 
     pub fn is_running(&self) -> bool {
         self.handle.is_some()
+    }
+
+    pub fn tap(&self) -> Tap {
+        Tap(Arc::clone(&self.shared))
     }
 
     pub fn set_trims(&self, trims: Trims) {
@@ -914,6 +942,8 @@ pub enum Source {
     /// The FT-710's own scope over USB (the radio's state says when it is transmitting)
     /// and how many frames to average
     Ft710(Arc<Mutex<crate::comms::RigState>>, Arc<AtomicU32>),
+    /// The base's spectrum, put in through `Tap` by the link to it
+    Remote,
 }
 
 /// The FT-710's scope: its spectra are shown as they come, with no I/Q to process.
@@ -960,6 +990,13 @@ fn run(
     if let Source::Ft710(rig, avg) = &source {
         return run_ft710(rig, avg, shared, running, ctx);
     }
+    if let Source::Remote = &source {
+        shared.lock().unwrap().status = "Waiting for the base".into();
+        while running.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(50));
+        }
+        return Ok(());
+    }
     let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(64);
     // Keeps the capture alive (the sound-card stream, or the rtl_tcp reader thread)
     let _keep: Box<dyn std::any::Any>;
@@ -978,7 +1015,7 @@ fn run(
             _keep = Box::new(reader);
             (rtl::OUT_RATE, format!("RTL-SDR {}", p.addr), false)
         }
-        Source::Ft710(..) => unreachable!("handled above"),
+        Source::Ft710(..) | Source::Remote => unreachable!("handled above"),
     };
     let image = if is_sound { image } else { None };
 

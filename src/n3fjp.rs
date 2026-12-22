@@ -237,6 +237,17 @@ impl N3fjpLink {
         }
     }
 
+    /// Add a contact to the log from one ADIF record (N3FJP's API 2.0 and later), and have
+    /// N3FJP show it.
+    pub fn add_adif(&self, record: &str) {
+        if record.is_empty() || !self.is_connected() {
+            return;
+        }
+        let mut q = self.outbox.lock().unwrap();
+        q.push_back(format!("<CMD><ADDADIFRECORD><VALUE>{}</VALUE></CMD>\r\n", record));
+        q.push_back("<CMD><CHECKLOG></CMD>\r\n".to_string());
+    }
+
     /// Have N3FJP report F-key presses made in its window (see `take_keys`).
     pub fn set_fkeys(&self, on: bool) {
         self.n3.fkeys.store(on, Ordering::SeqCst);
@@ -464,6 +475,9 @@ fn sleep_while_running(sh: &Shared, d: Duration) {
     }
 }
 
+/// The port at this end of our own connection, to tell it from other programs' at the remote
+pub static OWN_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
 fn connect(target: &str) -> io::Result<TcpStream> {
     let mut last = io::Error::new(io::ErrorKind::NotFound, "host not found");
     for addr in target.to_socket_addrs()? {
@@ -482,6 +496,7 @@ fn worker(target: String, sh: Shared) {
         match connect(&target) {
             Ok(stream) => {
                 last_err.clear();
+                OWN_PORT.store(stream.local_addr().map_or(0, |a| a.port()), Ordering::SeqCst);
                 sh.connected.store(true, Ordering::SeqCst);
                 set_status(&sh, format!("Connected to N3FJP at {}", target));
                 push_log(&sh.log, format!("connected to {}", target));

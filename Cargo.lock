@@ -4,13 +4,14 @@ version = 4
 
 [[package]]
 name = "Radio_Head"
-version = "2.3.0"
+version = "2.4.0"
 dependencies = [
  "btleplug",
  "cpal",
  "eframe",
  "egui",
  "futures",
+ "getrandom 0.2.17",
  "image",
  "libloading",
  "netcdf-reader",
@@ -21,6 +22,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serialport",
+ "sha2",
  "tokio",
  "uuid",
  "winres",
@@ -4127,6 +4129,17 @@ name = "sha1"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
+dependencies = [
+ "cfg-if 1.0.5",
+ "cpufeatures",
+ "digest",
+]
+
+[[package]]
+name = "sha2"
+version = "0.10.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
 dependencies = [
  "cfg-if 1.0.5",
  "cpufeatures",

@@ -1,6 +1,7 @@
 //! Serial CAT communications with the K3 / P3 and shared rig state.
 
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serialport::SerialPort;
 use std::{
     io::{Read, Write},
@@ -45,6 +46,8 @@ pub enum CatTarget {
     /// `yaesu`: which Yaesu radio, if one, behind the translator in yaesu.rs
     Serial { port: String, rate: u32, yaesu: Option<crate::yaesu::Model> },
     Hamlib { host: String, port: u16 },
+    /// Another PC running this program has the radio (see remote.rs)
+    Remote { host: String, port: u16, password: String },
 }
 
 impl CatTarget {
@@ -57,6 +60,7 @@ impl CatTarget {
         match self {
             CatTarget::Serial { port, .. } => port.clone(),
             CatTarget::Hamlib { host, port } => format!("Hamlib {}:{}", host, port),
+            CatTarget::Remote { host, .. } => host.clone(),
         }
     }
 }
@@ -277,6 +281,7 @@ fn open_link(target: &CatTarget) -> Option<Box<dyn CatPort>> {
         CatTarget::Hamlib { host, port } => {
             HamlibLink::connect(host, *port).map(|l| Box::new(l) as Box<dyn CatPort>)
         }
+        CatTarget::Remote { .. } => None, // (cat_worker never gets here with one)
     }
 }
 
@@ -337,7 +342,8 @@ fn is_band_change(cmd: &str, fa_hz: i64, fb_hz: i64) -> bool {
     })
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RigState {
     pub frequency: i64,
     pub frequency_b: i64,
@@ -363,10 +369,15 @@ pub struct RigState {
     // these stay put so other threads (the rigctl server) can read them.
     pub band_a: Option<u8>,
     pub mode_a: Option<u8>,
+    #[serde(skip)]
     pub band_id: Option<u8>,
+    #[serde(skip)]
     pub mode_id: Option<u8>,
+    #[serde(skip)]
     pub span_val: Option<u32>,
+    #[serde(skip)]
     pub scale_val: Option<f32>,
+    #[serde(skip)]
     pub ref_val: Option<f32>,
     pub connected: bool,
     pub status_msg: String,
@@ -390,6 +401,11 @@ pub struct RigState {
     pub front_end: Option<(u8, u8)>, // FE; Yaesu preamp and attenuator steps (yaesu.rs)
     pub bw_hz: Option<u32>,     // BW; (10 Hz units on the wire)
     pub vox: Option<bool>,      // VX;
+    /// Yaesu: where the transmit sound comes from in this mode (XS; see yaesu.rs): 0 the mic,
+    /// 1 the input programs use, 2 another jack, 9 none (CW, RTTY)
+    pub tx_sound: Option<u8>,
+    /// RF power the radio is set to, watts (PC; see power.rs)
+    pub power: Option<f32>,
     pub nb: Option<bool>,       // NB; (main receiver)
     pub dual_pb: Option<bool>,  // IC; byte c bit 5: CW dual passband (K3) or APF on
     pub full_qsk: Option<bool>, // IC; byte c bit 6: full QSK (1) or semi break-in (0)
@@ -459,6 +475,8 @@ impl Default for RigState {
             front_end: None,
             bw_hz: None,
             vox: None,
+            tx_sound: None,
+            power: None,
             nb: None,
             dual_pb: None,
             full_qsk: None,
@@ -615,10 +633,51 @@ pub fn band_default_hz(band_id: u8) -> i64 {
     }
 }
 
+/// The CAT thread: the radio on this PC, or the link to the PC that has it.
 #[allow(clippy::too_many_arguments)]
-pub fn serial_worker(
-    mut target: CatTarget,
+pub fn cat_worker(
+    target: CatTarget,
     rx: Receiver<SerialCmd>,
+    rig_state: Arc<Mutex<RigState>>,
+    cw_decode_active: Arc<AtomicBool>,
+    meter_poll_active: Arc<AtomicBool>,
+    p3_active: Arc<AtomicBool>,
+    lcd_active: Arc<AtomicBool>,
+    passband_active: Arc<AtomicBool>,
+    kx3_active: Arc<AtomicBool>,
+    link: crate::remote::Link,
+    running: Arc<AtomicBool>,
+) {
+    let mut next = Some(target);
+    while let Some(target) = next {
+        next = if let CatTarget::Remote { host, port, password } = &target {
+            let next = link.run(host, *port, password, &rx, &rig_state, &running);
+            // Nothing of the other radio stays behind
+            let mut st = rig_state.lock().unwrap();
+            *st = RigState { has_2m: st.has_2m, ..RigState::default() };
+            next
+        } else {
+            serial_worker(
+                target,
+                &rx,
+                Arc::clone(&rig_state),
+                Arc::clone(&cw_decode_active),
+                Arc::clone(&meter_poll_active),
+                Arc::clone(&p3_active),
+                Arc::clone(&lcd_active),
+                Arc::clone(&passband_active),
+                Arc::clone(&kx3_active),
+                Arc::clone(&running),
+            )
+        };
+    }
+}
+
+/// Work with the radio until told to end, or to connect to another PC instead (returned).
+#[allow(clippy::too_many_arguments)]
+fn serial_worker(
+    mut target: CatTarget,
+    rx: &Receiver<SerialCmd>,
     rig_state: Arc<Mutex<RigState>>,
     cw_decode_active: Arc<AtomicBool>,
     meter_poll_active: Arc<AtomicBool>,
@@ -631,7 +690,7 @@ pub fn serial_worker(
     // The radio is a KX3: no TM, no R/T flag in BG (TX from TQ), power from PO
     kx3_active: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
-) {
+) -> Option<CatTarget> {
     let re_fa = Regex::new(r"FA0[^;]*;").unwrap();
     let re_fb = Regex::new(r"FB0[^;]*;").unwrap();
     let re_ft = Regex::new(r"FT[01];").unwrap();
@@ -653,11 +712,13 @@ pub fn serial_worker(
     let re_gt = Regex::new(r"GT\d{3}[^;]*;").unwrap();
     let re_pa = Regex::new(r"PA[01];").unwrap();
     let re_ra = Regex::new(r"RA\d{2};").unwrap();
+    let re_xs = Regex::new(r"^XS\d;").unwrap();
     let re_fe = Regex::new(r"^FE\d\d;").unwrap();
     let re_bw = Regex::new(r"BW\d{4};").unwrap();
     // VFO B's filter width (BW$), 10 Hz units
     let re_bw_b = Regex::new(r"^BW\$(\d{4});").unwrap();
     let re_vx = Regex::new(r"VX[01];").unwrap();
+    let re_pc = Regex::new(r"^PC\d{3}[01]?;").unwrap();
     let re_nb = Regex::new(r"NB[01];").unwrap();
     // IC: five flag bytes, each with bit 7 set (so never ';'), read as Latin-1 chars
     let re_ic = Regex::new(r"^IC(.{5});").unwrap();
@@ -736,6 +797,8 @@ pub fn serial_worker(
     let mut ptt_hold_until = Instant::now();
     let mut ptt_confirm = false;
     let mut last_status_log = Instant::now();
+    // A command that came while the loop rested
+    let mut early: Option<SerialCmd> = None;
     // VFO A's band as last read back from the radio (FA;). When it changes, VFO B is moved
     // onto the same band: the KX3 cannot work cross-band, and A / B on different bands
     // confuses band follow and A>B. Kept here (not in RigState) so a change a client has
@@ -745,7 +808,7 @@ pub fn serial_worker(
     while running.load(Ordering::SeqCst) {
         // PTT goes straight out, ahead of anything queued (even while settling after a band
         // change); everything else joins the queue
-        while let Ok(cmd) = rx.try_recv() {
+        while let Some(cmd) = early.take().or_else(|| rx.try_recv().ok()) {
             if let SerialCmd::Ptt(on) = cmd {
                 if let Some(p) = port.as_mut() {
                     cat_log("->", if on { "TX;" } else { "RX;" });
@@ -773,6 +836,8 @@ pub fn serial_worker(
                 SerialCmd::Ptt(_) => {} // handled above
                 SerialCmd::Write(s) => {
                     active_until = Instant::now() + ACTIVE_HOLD;
+                    // An amplifier in use: no power above its limit, whoever asks
+                    let s = crate::power::hold(&s, crate::power::cap()).unwrap_or(s);
                     let (fa, fb) = {
                         let st = rig_state.lock().unwrap();
                         (st.frequency, st.frequency_b)
@@ -792,6 +857,7 @@ pub fn serial_worker(
                 SerialCmd::Wake => {
                     active_until = Instant::now() + ACTIVE_HOLD;
                 }
+                SerialCmd::Reconnect(new_target @ CatTarget::Remote { .. }) => return Some(new_target),
                 SerialCmd::Reconnect(new_target) => {
                     target = new_target;
                     read_buf.clear();
@@ -804,6 +870,7 @@ pub fn serial_worker(
                     let mut st = rig_state.lock().unwrap();
                     st.b_follows_a = !target.is_yaesu();
                     st.front_end = None;
+                    st.tx_sound = None;
                     st.connected = port.is_some();
                     st.status_msg = if port.is_some() {
                         format!("CAT: {}", target.label())
@@ -1058,6 +1125,14 @@ pub fn serial_worker(
                             let v = (b[2] - b'0', b[3] - b'0');
                             changed |= st.front_end != Some(v);
                             st.front_end = Some(v);
+                        } else if let Some(m) = re_xs.find(&msg) {
+                            let v = Some(m.as_str().as_bytes()[2] - b'0');
+                            changed |= st.tx_sound != v;
+                            st.tx_sound = v;
+                        } else if let Some(m) = re_pc.find(&msg) {
+                            let v = crate::power::parse(m.as_str().trim_end_matches(';'));
+                            changed |= st.power != v;
+                            st.power = v;
                         } else if let Some(m) = re_vx.find(&msg) {
                             let v = m.as_str().as_bytes()[2] == b'1';
                             changed |= st.vox != Some(v);
@@ -1157,6 +1232,8 @@ pub fn serial_worker(
             }
 
             let meters_active = meter_poll_active.load(Ordering::Relaxed);
+            // RF power, with tenths where the radio has them (a Yaesu link drops the K22 / K20)
+            let power_ask = crate::power::ask(crate::config::Radio::KX3);
             let p3 = p3_active.load(Ordering::Relaxed);
             let lcd = lcd_active.load(Ordering::Relaxed);
             // The LCD poll already carries BW / IS / CW
@@ -1293,6 +1370,8 @@ pub fn serial_worker(
                             }
                             if lcd {
                                 c.extend_from_slice(if slow_step == 1 { b"AN;PA;RA;VX;" as &[u8] } else { b"GT;BW;IS;CW;NB;IC;" });
+                            } else if slow_step == 1 && !target.is_yaesu() {
+                                c.extend_from_slice(b"PA;RA;"); // the PRE and ATT buttons
                             }
                             if slow_step == 2 {
                                 if passband {
@@ -1305,8 +1384,8 @@ pub fn serial_worker(
                             }
                             c
                         }
-                        4 if target.is_yaesu() => b"BN;BN$;FT;LK;LK$;KS;FE;".to_vec(),
-                        4 => b"BN;BN$;FT;LK;LK$;KS;".to_vec(),
+                        4 if target.is_yaesu() => b"BN;BN$;FT;LK;LK$;KS;FE;PC;XS;".to_vec(),
+                        4 => [b"BN;BN$;FT;LK;LK$;KS;" as &[u8], power_ask.as_bytes()].concat(),
                         _ => b"MD;MD$;FR;".to_vec(),
                     }
                 } else {
@@ -1316,13 +1395,19 @@ pub fn serial_worker(
                         c.extend_from_slice(b"TQ;");
                     }
                     c.extend_from_slice(if idle_step == 0 { b"BN$;MD$;" as &[u8] } else { b"FT;FR;SB;" });
+                    if idle_step == 1 {
+                        c.extend_from_slice(power_ask.as_bytes());
+                    }
                     if target.is_yaesu() {
-                        c.extend_from_slice(b"FE;");
+                        c.extend_from_slice(b"FE;XS;");
                     }
                     if lcd {
                         c.extend_from_slice(if idle_step == 0 { b"AN;PA;RA;VX;" as &[u8] } else { b"GT;BW;IS;CW;NB;IC;" });
                     } else if passband && idle_step == 1 {
                         c.extend_from_slice(PASSBAND_QUERY.as_bytes());
+                    }
+                    if !lcd && !target.is_yaesu() && idle_step == 0 {
+                        c.extend_from_slice(b"PA;RA;"); // the PRE and ATT buttons
                     }
                     c
                 };
@@ -1340,8 +1425,14 @@ pub fn serial_worker(
             port_was_open = false;
         }
 
-        thread::sleep(Duration::from_millis(8));
+        // (a command ends the wait: PTT must not lose time here)
+        let since = Instant::now();
+        early = rx.recv_timeout(Duration::from_millis(8)).ok();
+        if early.is_none() {
+            thread::sleep(Duration::from_millis(8).saturating_sub(since.elapsed()));
+        }
     }
+    None
 }
 
 #[cfg(test)]

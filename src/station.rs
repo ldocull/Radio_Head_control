@@ -56,6 +56,139 @@ const KAT_PORTS: [(&str, u8); 3] = [("One", 1), ("Two", 2), ("Three", 3)];
 /// KAT500 tuner modes: (name the KAT500 uses, label shown here)
 const KAT_MODES: [(&str, &str); 3] = [("Auto", "AUTO"), ("Manual", "MAN"), ("Bypass", "BYPASS")];
 
+// =====================================================================
+// FROM ANOTHER PC
+// =====================================================================
+
+/// What a remote may ask of the station at the base. It only asks: the base carries it out
+/// when the radio is receiving and a band change has settled, and shows what came of it.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Ask {
+    /// Switch output, 0-4
+    Antenna(u8),
+    /// KAT500 port (index in KAT_PORTS)
+    KatAnt(u8),
+    /// KAT500 mode (index in KAT_MODES)
+    KatMode(u8),
+}
+
+impl Ask {
+    fn is_real(self) -> bool {
+        match self {
+            Ask::Antenna(n) => (n as usize) < ANTENNA_ENDPOINTS.len(),
+            Ask::KatAnt(n) => (n as usize) < KAT_PORTS.len(),
+            Ask::KatMode(n) => (n as usize) < KAT_MODES.len(),
+        }
+    }
+
+    fn same_thing(self, other: Ask) -> bool {
+        std::mem::discriminant(&self) == std::mem::discriminant(&other)
+    }
+}
+
+/// What the window shows of the station: at a remote it comes from the base.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+pub struct StationView {
+    switch_title: String,
+    /// Button names, outputs 1-5
+    labels: Vec<String>,
+    active: Option<u8>,
+    switch_status: String,
+    kat_title: String,
+    vswr: String,
+    vswr_num: Option<f64>,
+    mode: String,
+    antenna: String,
+    is_tuning: bool,
+    kat_status: String,
+    kat_khz: Option<i64>,
+    kat_fault: Option<String>,
+    /// What has become of the remote's requests
+    note: String,
+    /// How the band is followed
+    follow: String,
+}
+
+/// The radio as the base sees it, for deciding when a request may be carried out
+#[derive(Clone, Copy, Default)]
+pub struct RigNow {
+    pub connected: bool,
+    pub tx: bool,
+    pub band: Option<u8>,
+}
+
+/// After a band change the K3's band lines (or the band table) set the switch and KAT500: a
+/// request waits for that, or it would be undone.
+const BAND_SETTLES: Duration = Duration::from_millis(2000);
+/// The radio is asked whether it transmits when a request comes (with the meters hidden it may
+/// not have been read for a while): the answer has this long to arrive.
+const LOOK: Duration = Duration::from_millis(400);
+/// A request held back longer than this is dropped: nobody expects it any more.
+const ASK_LASTS: Duration = Duration::from_secs(30);
+/// The switch and KAT500 report a change well within this.
+const CONFIRMS: Duration = Duration::from_secs(3);
+const NOTE_LASTS: Duration = Duration::from_secs(10);
+
+/// The base's dealings with the remote's requests
+#[derive(Default)]
+struct Served {
+    held: Vec<(Ask, Instant)>,
+    /// Sent, and not yet seen in what the switch or KAT500 reports
+    sent: Vec<(Ask, Instant)>,
+    band: Option<u8>,
+    band_at: Option<Instant>,
+    note: Option<(String, Instant)>,
+}
+
+/// The remote's end
+#[derive(Default)]
+struct Far {
+    view: Option<StationView>,
+    connected: bool,
+    may_tx: bool,
+    asks: Vec<Ask>,
+    /// TUNE (true) or stop (false) was clicked
+    tune: Option<bool>,
+}
+
+/// The KAT500's TUNE, for the base's transmit watchdog
+#[derive(Clone)]
+pub struct Tuner(Arc<Mutex<SharedState>>);
+
+impl Default for Tuner {
+    fn default() -> Self {
+        Tuner(Arc::new(Mutex::new(SharedState::new(&StationConfig::default()))))
+    }
+}
+
+impl Tuner {
+    pub fn tune(&self, on: bool) {
+        let mut st = self.0.lock().unwrap();
+        st.kat_tx_queue.retain(|c| !c.starts_with("tuner::button::Tune::"));
+        st.kat_tx_queue.push(format!("tuner::button::Tune::{}", on as u8));
+        if on {
+            st.is_tuning = true;
+            st.tune_started_at = Some(Instant::now());
+        }
+    }
+
+    pub fn is_tuning(&self) -> bool {
+        self.0.lock().unwrap().is_tuning
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.0.lock().unwrap().kat_connected
+    }
+
+    #[cfg(test)]
+    pub fn pretend(&self, connected: bool, tuning: bool) -> Vec<String> {
+        let mut st = self.0.lock().unwrap();
+        st.kat_connected = connected;
+        st.is_tuning = tuning;
+        std::mem::take(&mut st.kat_tx_queue)
+    }
+}
+
 /// What one WR9R switch output is used for when following the band (IP connected only).
 #[derive(Serialize, Deserialize, Clone)]
 struct SwitchPlan {
@@ -215,6 +348,7 @@ struct SharedState {
     is_tuning: bool,
     tune_started_at: Option<Instant>,
     kat_conn_status: String,
+    kat_connected: bool,
     /// Last VFO A frequency (kHz) sent to the KAT500; cleared on each new connection
     /// so it is sent again.
     kat_freq_khz: Option<i64>,
@@ -303,6 +437,7 @@ impl SharedState {
             is_tuning: false,
             tune_started_at: None,
             kat_conn_status: "KAT500 Link: Connecting...".to_string(),
+            kat_connected: false,
             kat_freq_khz: None,
             kat_band: None,
             kat_fault: None,
@@ -621,6 +756,9 @@ fn spawn_kat500_worker(state: Arc<Mutex<SharedState>>, running: Arc<AtomicBool>)
                         let mut st = state.lock().unwrap();
                         st.kat_conn_status =
                             format!("WR9R V1.0 -- KAT500 Link: Connected ({})", addr_str);
+                        st.kat_connected = true;
+                        // A TUNE clicked while the link was down must not start by itself now
+                        st.kat_tx_queue.retain(|c| c != "tuner::button::Tune::1");
                         st.kat_fault = None;
                         st.kat_custom_server = false;
                         // New session: send the VFO A frequency again
@@ -765,6 +903,7 @@ fn spawn_kat500_worker(state: Arc<Mutex<SharedState>>, running: Arc<AtomicBool>)
             }
             {
                 let mut st = state.lock().unwrap();
+                st.kat_connected = false;
                 st.kat_conn_status = format!("KAT500 Link: Reconnecting to {}...", kat_addr(&host, port));
             }
             thread::sleep(Duration::from_secs(2));
@@ -917,6 +1056,9 @@ pub struct StationPanel {
     freq_pending: Option<(i64, Instant)>,
     /// The K3's current band (VFO A), as last given to follow_band.
     cur_band: Option<u8>,
+    served: Served,
+    /// Some at a remote: the switch and KAT500 are the base's
+    far: Option<Far>,
 }
 
 impl StationPanel {
@@ -937,6 +1079,200 @@ impl StationPanel {
             follow_status: "Band follow: waiting for the K3 band".to_string(),
             freq_pending: None,
             cur_band: None,
+            served: Served::default(),
+            far: None,
+        }
+    }
+
+    pub fn tuner(&self) -> Tuner {
+        Tuner(Arc::clone(&self.state))
+    }
+
+    /// At a remote, every frame: what the base last said. Returns what was clicked: requests,
+    /// and the KAT500's TUNE (true) or its end (false).
+    pub fn at_remote(&mut self, view: Option<StationView>, connected: bool, may_tx: bool) -> (Vec<Ask>, Option<bool>) {
+        let far = self.far.get_or_insert_with(Far::default);
+        (far.view, far.connected, far.may_tx) = (view, connected, may_tx);
+        (std::mem::take(&mut far.asks), far.tune.take())
+    }
+
+    /// The radio is at this PC
+    pub fn at_home(&mut self) {
+        self.far = None;
+    }
+
+    /// At the base, every frame while a remote is connected: carry out what it asks for, and
+    /// say how things stand. `may_switch` is asked last, and from then on nothing is keyed by
+    /// the remote for a moment.
+    pub fn serve(&mut self, shown: bool, asks: Vec<Ask>, rig: RigNow, may_switch: impl Fn() -> bool) -> Option<StationView> {
+        let now = Instant::now();
+        if rig.band != self.served.band {
+            if self.served.band.is_some() && rig.band.is_some() {
+                self.served.band_at = Some(now);
+                if !self.served.held.is_empty() {
+                    self.served.held.clear();
+                    self.served.note = Some(("The band changed: the request was dropped".into(), now));
+                }
+            }
+            self.served.band = rig.band;
+        }
+        if !shown && asks.is_empty() && self.served.held.is_empty() {
+            return None;
+        }
+        self.ensure_started();
+        for ask in asks.into_iter().filter(|a| a.is_real()) {
+            self.served.held.retain(|h| !h.0.same_thing(ask));
+            self.served.sent.retain(|s| !s.0.same_thing(ask));
+            self.served.held.push((ask, now));
+            self.served.note = None;
+        }
+        let mut waits = String::new();
+        for (ask, at) in std::mem::take(&mut self.served.held) {
+            let (switch_up, kat_up, tuning) = {
+                let st = self.state.lock().unwrap();
+                (st.switch_connected, st.kat_connected, st.is_tuning)
+            };
+            let what = self.ask_name(ask);
+            let up = if matches!(ask, Ask::Antenna(_)) { switch_up } else { kat_up };
+            let settling = self.served.band_at.is_some_and(|t| t.elapsed() < BAND_SETTLES);
+            let drop_it = if !up {
+                Some("no connection to it at the base")
+            } else if !rig.connected {
+                Some("the radio does not answer the base")
+            } else if at.elapsed() >= ASK_LASTS {
+                Some("the radio kept transmitting")
+            } else {
+                None
+            };
+            if let Some(why) = drop_it {
+                self.served.note = Some((format!("{} not done: {}", what, why), now));
+            } else if settling {
+                waits = format!("{}: waits for the band change to settle", what);
+                self.served.held.push((ask, at));
+            } else if at.elapsed() < LOOK {
+                waits = format!("{}: asked for", what);
+                self.served.held.push((ask, at));
+            } else if rig.tx || tuning || !may_switch() {
+                waits = format!("{}: waits for the end of the transmission", what);
+                self.served.held.push((ask, at));
+            } else {
+                self.send_ask(ask);
+                self.served.sent.push((ask, now));
+            }
+        }
+        let mut view = self.view();
+        for (ask, at) in std::mem::take(&mut self.served.sent) {
+            let done = match ask {
+                Ask::Antenna(n) => view.active == Some(n),
+                Ask::KatAnt(n) => {
+                    let (name, num) = KAT_PORTS[n as usize];
+                    let cur = view.antenna.trim();
+                    cur.eq_ignore_ascii_case(name) || cur == num.to_string()
+                }
+                Ask::KatMode(n) => view.mode.trim().eq_ignore_ascii_case(KAT_MODES[n as usize].0),
+            };
+            if done {
+                continue;
+            }
+            if at.elapsed() < CONFIRMS {
+                waits = format!("{}: asked for", self.ask_name(ask));
+                self.served.sent.push((ask, at));
+            } else {
+                let who = if matches!(ask, Ask::Antenna(_)) { "switch" } else { "KAT500" };
+                self.served.note = Some((format!("{}: the {} has not confirmed it", self.ask_name(ask), who), now));
+            }
+        }
+        self.served.note.take_if(|n| n.1.elapsed() >= NOTE_LASTS);
+        view.note = if waits.is_empty() {
+            self.served.note.as_ref().map_or(String::new(), |n| n.0.clone())
+        } else {
+            waits
+        };
+        Some(view)
+    }
+
+    /// A request waits for the radio to be in receive: its state must be read afresh
+    pub fn is_holding(&self) -> bool {
+        !self.served.held.is_empty()
+    }
+
+    /// Something a remote asked for is still under way
+    pub fn is_serving(&self) -> bool {
+        !self.served.held.is_empty() || !self.served.sent.is_empty() || self.served.note.is_some()
+    }
+
+    fn ask_name(&self, ask: Ask) -> String {
+        match ask {
+            Ask::Antenna(n) => {
+                let ep = ANTENNA_ENDPOINTS[n as usize];
+                self.state.lock().unwrap().button_labels.get(ep).cloned().unwrap_or(ep.into())
+            }
+            Ask::KatAnt(n) => format!("KAT500 port {}", KAT_PORTS[n as usize].1),
+            Ask::KatMode(n) => format!("KAT500 {}", KAT_MODES[n as usize].1),
+        }
+    }
+
+    /// Give it to the switch or KAT500. What is shown changes when they report it.
+    fn send_ask(&self, ask: Ask) {
+        let cmd = match ask {
+            Ask::Antenna(n) => return self.select_antenna_switch(ANTENNA_ENDPOINTS[n as usize]),
+            Ask::KatAnt(n) => format!("tuner::dropdown::Antenna::{}", KAT_PORTS[n as usize].0),
+            Ask::KatMode(n) => format!("tuner::dropdown::Mode::{}", KAT_MODES[n as usize].0),
+        };
+        let mut st = self.state.lock().unwrap();
+        st.kat_delayed.clear();
+        st.kat_tx_queue.push(cmd);
+    }
+
+    /// A click in the window: carried out here, or asked of the base
+    fn click(&mut self, ask: Ask) {
+        if let Some(far) = &mut self.far {
+            far.asks.push(ask);
+            return;
+        }
+        self.send_ask(ask);
+        let mut st = self.state.lock().unwrap();
+        match ask {
+            Ask::Antenna(_) => {}
+            Ask::KatAnt(n) => st.antenna = KAT_PORTS[n as usize].0.to_string(),
+            Ask::KatMode(n) => st.mode = KAT_MODES[n as usize].0.to_string(),
+        }
+    }
+
+    /// What there is to show here
+    fn view(&self) -> StationView {
+        let st = self.state.lock().unwrap();
+        StationView {
+            switch_title: match &st.switch_name {
+                Some(n) => format!("WR9R Antenna Selector: {} ({})", n, st.switch_addr()),
+                None => format!("WR9R Antenna Selector ({})", st.switch_addr()),
+            },
+            labels: ANTENNA_ENDPOINTS.iter().map(|&ep| st.button_labels.get(ep).cloned().unwrap_or(ep.into())).collect(),
+            active: st
+                .active_endpoint
+                .as_deref()
+                .and_then(|a| ANTENNA_ENDPOINTS.iter().position(|&ep| ep == a))
+                .map(|i| i as u8),
+            switch_status: st.switch_status.clone(),
+            kat_title: format!(
+                "{} ({})",
+                if st.kat_custom_server { "KAT500 Server" } else { "Elecraft KAT500 Remote" },
+                kat_addr(&st.kat500_ip, st.kat500_port)
+            ),
+            vswr: st.vswr.clone(),
+            vswr_num: st.vswr_num,
+            mode: st.mode.clone(),
+            antenna: st.antenna.clone(),
+            is_tuning: st.is_tuning,
+            kat_status: st.kat_conn_status.clone(),
+            kat_khz: st.kat_freq_khz.filter(|_| !self.config.direct_connect),
+            kat_fault: st.kat_fault.clone(),
+            note: String::new(),
+            follow: if self.config.direct_connect {
+                "Band changes: the radio sets the switch and KAT500 itself (direct connect)".into()
+            } else {
+                self.follow_status.clone()
+            },
         }
     }
 
@@ -1085,7 +1421,7 @@ impl StationPanel {
 
     pub fn toggle(&mut self) {
         self.open = !self.open;
-        if self.open {
+        if self.open && self.far.is_none() {
             self.ensure_started();
         }
     }
@@ -1104,10 +1440,15 @@ impl StationPanel {
         if !self.open {
             return;
         }
+        if self.far.is_none() {
+            self.ensure_started();
+        }
         let mut close = false;
 
         // Taller when the band table is shown (IP connected only)
-        let size = if self.config.direct_connect {
+        let size = if self.far.is_some() {
+            [640.0, 500.0]
+        } else if self.config.direct_connect {
             [640.0, 460.0]
         } else {
             [720.0, 700.0]
@@ -1178,132 +1519,128 @@ impl StationPanel {
         // ---------------------------------------------------------
         // TOP BAR: NETWORK ADDRESSES
         // ---------------------------------------------------------
-        section_frame(ui).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Switch IP:").strong())
-                    .on_hover_text(SWITCH_ADDR_HELP);
-                ui.add(egui::TextEdit::singleline(&mut self.switch_ip_input).desired_width(110.0))
-                    .on_hover_text(SWITCH_ADDR_HELP);
-
-                ui.add_space(4.0);
-                ui.label(egui::RichText::new("KAT500:").strong())
-                    .on_hover_text(KAT_ADDR_HELP);
-                ui.add(egui::TextEdit::singleline(&mut self.kat500_ip_input).desired_width(110.0))
-                    .on_hover_text(KAT_ADDR_HELP);
-                ui.label(egui::RichText::new("Port:").strong())
-                    .on_hover_text(KAT_ADDR_HELP);
-                ui.add(egui::TextEdit::singleline(&mut self.kat500_port_input).desired_width(40.0))
-                    .on_hover_text(KAT_ADDR_HELP);
-
-                ui.add_space(4.0);
-                if ui.button("Save").clicked() {
-                    let new_sw = self.switch_ip_input.trim().to_string();
-                    let new_kat = self.kat500_ip_input.trim().to_string();
-
-                    if !new_sw.is_empty() {
-                        self.config.switch_ip = new_sw.clone();
-                        let mut st = self.state.lock().unwrap();
-                        if st.switch_ip != new_sw {
-                            st.switch_ip = new_sw;
-                            st.switch_reconnect_flag = true;
-                        }
-                    }
-                    let new_port = match self.kat500_port_input.trim().parse::<u16>() {
-                        Ok(p) if p > 0 => p,
-                        _ => self.config.kat500_port,
-                    };
-                    self.kat500_port_input = new_port.to_string();
-                    if !new_kat.is_empty() {
-                        self.config.kat500_ip = new_kat.clone();
-                        self.config.kat500_port = new_port;
-                        let mut st = self.state.lock().unwrap();
-                        if st.kat500_ip != new_kat || st.kat500_port != new_port {
-                            st.kat500_ip = new_kat;
-                            st.kat500_port = new_port;
-                            st.kat_reconnect_flag = true;
-                        }
-                    }
-                    self.config.save();
-                }
-            });
-
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let mut direct = self.config.direct_connect;
-                if ui
-                    .checkbox(&mut direct, "Direct connect to the K3")
-                    .on_hover_text(
-                        "Ticked: the switch and KAT500 are wired to the K3 and follow its band \
-                         on their own.\nUnticked: they are IP connected only, so this app sets \
-                         them from the band table whenever the band changes.",
-                    )
-                    .changed()
-                {
-                    self.config.direct_connect = direct;
-                    self.config.save();
-                    // Going to IP connected: set the switch / KAT500 for the current band
-                    self.last_band = None;
-                    self.follow_status = "Band follow: waiting for the K3 band".to_string();
-                }
-
-                ui.add_space(16.0);
+        if let Some((connected, has_view)) = self.far.as_ref().map(|f| (f.connected, f.view.is_some())) {
+            let weak = |s: &str| egui::RichText::new(s).small().weak();
+            section_frame(ui).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(egui::RichText::new("At the shack PC").strong());
+                ui.label(weak(
+                    "What you click is a request. The shack PC carries it out while the radio is receiving. \
+                     It lasts until the band changes: then the radio there has its say again. (The KAT500 \
+                     keeps its port and mode for each band.)",
+                ));
                 let mut on_top = self.config.stay_on_top;
-                if ui
-                    .checkbox(&mut on_top, "Stay on top")
-                    .on_hover_text("Keep this window above other windows while it is open")
-                    .changed()
-                {
+                if ui.checkbox(&mut on_top, "Stay on top").changed() {
                     self.config.stay_on_top = on_top;
                     self.config.save();
-                    ui.ctx()
-                        .send_viewport_cmd(egui::ViewportCommand::WindowLevel(self.window_level()));
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::WindowLevel(self.window_level()));
                 }
             });
-        });
+            if !connected || !has_view {
+                ui.add_space(8.0);
+                ui.label(if connected { "Waiting for the shack PC..." } else { "Not connected to the shack PC" });
+                return;
+            }
+        } else {
+            section_frame(ui).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Switch IP:").strong())
+                        .on_hover_text(SWITCH_ADDR_HELP);
+                    ui.add(egui::TextEdit::singleline(&mut self.switch_ip_input).desired_width(110.0))
+                        .on_hover_text(SWITCH_ADDR_HELP);
+
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("KAT500:").strong())
+                        .on_hover_text(KAT_ADDR_HELP);
+                    ui.add(egui::TextEdit::singleline(&mut self.kat500_ip_input).desired_width(110.0))
+                        .on_hover_text(KAT_ADDR_HELP);
+                    ui.label(egui::RichText::new("Port:").strong())
+                        .on_hover_text(KAT_ADDR_HELP);
+                    ui.add(egui::TextEdit::singleline(&mut self.kat500_port_input).desired_width(40.0))
+                        .on_hover_text(KAT_ADDR_HELP);
+
+                    ui.add_space(4.0);
+                    if ui.button("Save").clicked() {
+                        let new_sw = self.switch_ip_input.trim().to_string();
+                        let new_kat = self.kat500_ip_input.trim().to_string();
+
+                        if !new_sw.is_empty() {
+                            self.config.switch_ip = new_sw.clone();
+                            let mut st = self.state.lock().unwrap();
+                            if st.switch_ip != new_sw {
+                                st.switch_ip = new_sw;
+                                st.switch_reconnect_flag = true;
+                            }
+                        }
+                        let new_port = match self.kat500_port_input.trim().parse::<u16>() {
+                            Ok(p) if p > 0 => p,
+                            _ => self.config.kat500_port,
+                        };
+                        self.kat500_port_input = new_port.to_string();
+                        if !new_kat.is_empty() {
+                            self.config.kat500_ip = new_kat.clone();
+                            self.config.kat500_port = new_port;
+                            let mut st = self.state.lock().unwrap();
+                            if st.kat500_ip != new_kat || st.kat500_port != new_port {
+                                st.kat500_ip = new_kat;
+                                st.kat500_port = new_port;
+                                st.kat_reconnect_flag = true;
+                            }
+                        }
+                        self.config.save();
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let mut direct = self.config.direct_connect;
+                    if ui
+                        .checkbox(&mut direct, "Direct connect to the K3")
+                        .on_hover_text(
+                            "Ticked: the switch and KAT500 are wired to the K3 and follow its band \
+                             on their own.\nUnticked: they are IP connected only, so this app sets \
+                             them from the band table whenever the band changes.",
+                        )
+                        .changed()
+                    {
+                        self.config.direct_connect = direct;
+                        self.config.save();
+                        // Going to IP connected: set the switch / KAT500 for the current band
+                        self.last_band = None;
+                        self.follow_status = "Band follow: waiting for the K3 band".to_string();
+                    }
+
+                    ui.add_space(16.0);
+                    let mut on_top = self.config.stay_on_top;
+                    if ui
+                        .checkbox(&mut on_top, "Stay on top")
+                        .on_hover_text("Keep this window above other windows while it is open")
+                        .changed()
+                    {
+                        self.config.stay_on_top = on_top;
+                        self.config.save();
+                        ui.ctx()
+                            .send_viewport_cmd(egui::ViewportCommand::WindowLevel(self.window_level()));
+                    }
+                });
+            });
+
+        }
 
         ui.add_space(8.0);
 
-        // Snapshot shared state for rendering
-        let (
-            switch_title,
-            labels,
-            active_ep,
-            switch_status,
-            kat_ip,
-            kat_custom,
-            vswr,
-            vswr_num,
-            mode,
-            antenna,
-            is_tuning,
-            kat_conn_status,
-            kat_freq_khz,
-            kat_logging,
-            kat_fault,
-        ) = {
-            let st = self.state.lock().unwrap();
-            (
-                match &st.switch_name {
-                    Some(n) => format!("WR9R Antenna Selector: {} ({})", n, st.switch_addr()),
-                    None => format!("WR9R Antenna Selector ({})", st.switch_addr()),
-                },
-                st.button_labels.clone(),
-                st.active_endpoint.clone(),
-                st.switch_status.clone(),
-                kat_addr(&st.kat500_ip, st.kat500_port),
-                st.kat_custom_server,
-                st.vswr.clone(),
-                st.vswr_num,
-                st.mode.clone(),
-                st.antenna.clone(),
-                st.is_tuning,
-                st.kat_conn_status.clone(),
-                st.kat_freq_khz,
-                st.kat_log_start.is_some(),
-                st.kat_fault.clone(),
-            )
+        // What to show: ours, or the base's
+        let view = match &self.far {
+            Some(far) => far.view.clone().unwrap_or_default(),
+            None => self.view(),
         };
+        let (labels, kat_logging) = {
+            let st = self.state.lock().unwrap();
+            (st.button_labels.clone(), st.kat_log_start.is_some())
+        };
+        let StationView { switch_title, switch_status, vswr, vswr_num, mode, antenna, is_tuning, kat_fault, .. } =
+            view.clone();
 
         // ---------------------------------------------------------
         // SECTION 1: WR9R REMOTE ANTENNA SELECTOR
@@ -1316,11 +1653,10 @@ impl StationPanel {
             let spacing = ui.spacing().item_spacing.x;
             let btn_width = ((ui.available_width() - (4.0 * spacing)) / 5.0).max(40.0);
             ui.horizontal(|ui| {
-                for ep in ANTENNA_ENDPOINTS {
-                    let label = labels.get(ep).map(|s| s.as_str()).unwrap_or(ep);
-                    let is_active = active_ep.as_deref() == Some(ep);
+                for (i, label) in view.labels.iter().enumerate() {
+                    let is_active = view.active == Some(i as u8);
                     if styled_toggle_button(ui, label, is_active, is_dark, btn_width).clicked() {
-                        self.select_antenna_switch(ep);
+                        self.click(Ask::Antenna(i as u8));
                     }
                 }
             });
@@ -1341,12 +1677,7 @@ impl StationPanel {
         section_frame(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
-                egui::RichText::new(format!(
-                    "{} ({})",
-                    if kat_custom { "KAT500 Server" } else { "Elecraft KAT500 Remote" },
-                    kat_ip
-                ))
-                .strong(),
+                egui::RichText::new(&view.kat_title).strong(),
             );
             ui.add_space(6.0);
 
@@ -1355,7 +1686,7 @@ impl StationPanel {
             let spacing = ui.spacing().item_spacing.x;
             let mode_btn_width = ((ui.available_width() - (2.0 * spacing)) / 3.0).max(60.0);
             ui.horizontal(|ui| {
-                for m in ["Auto", "Manual", "Bypass"] {
+                for (i, (m, _)) in KAT_MODES.iter().enumerate() {
                     let is_active = mode.trim().eq_ignore_ascii_case(m);
                     if styled_toggle_button(
                         ui,
@@ -1366,11 +1697,7 @@ impl StationPanel {
                     )
                     .clicked()
                     {
-                        let mut st = self.state.lock().unwrap();
-                        st.mode = m.to_string();
-                        st.kat_delayed.clear();
-                        st.kat_tx_queue
-                            .push(format!("tuner::dropdown::Mode::{}", m));
+                        self.click(Ask::KatMode(i as u8));
                     }
                 }
             });
@@ -1381,18 +1708,14 @@ impl StationPanel {
             ui.label(egui::RichText::new("KAT500 Antenna Port:").strong());
             ui.horizontal(|ui| {
                 let ports = [("One", "1"), ("Two", "2"), ("Three", "3")];
-                for (name, num) in ports {
+                for (i, (name, num)) in ports.into_iter().enumerate() {
                     let cur = antenna.trim();
                     let is_active = cur.eq_ignore_ascii_case(name) || cur == num;
                     let label = format!("PORT {}", name.to_uppercase());
                     if styled_toggle_button(ui, &label, is_active, is_dark, mode_btn_width)
                         .clicked()
                     {
-                        let mut st = self.state.lock().unwrap();
-                        st.antenna = name.to_string();
-                        st.kat_delayed.clear();
-                        st.kat_tx_queue
-                            .push(format!("tuner::dropdown::Antenna::{}", name));
+                        self.click(Ask::KatAnt(i as u8));
                     }
                 }
             });
@@ -1415,7 +1738,17 @@ impl StationPanel {
 
                         ui.add_space(10.0);
 
-                        if styled_tune_button(ui, is_tuning, is_dark).clicked() {
+                        let may_tune = self.far.as_ref().is_none_or(|f| f.may_tx);
+                        let tune = ui.add_enabled_ui(may_tune, |ui| styled_tune_button(ui, is_tuning, is_dark)).inner;
+                        let tune = match &self.far {
+                            None => tune,
+                            Some(_) => tune
+                                .on_hover_text("Click again to stop. The shack PC stops it if it hears nothing from here")
+                                .on_disabled_hover_text("The shack PC does not let the remote transmit (its Setup)"),
+                        };
+                        if let Some(far) = self.far.as_mut().filter(|_| tune.clicked()) {
+                            far.tune = Some(!is_tuning);
+                        } else if tune.clicked() {
                             // A frequency still settling goes out before the tune
                             if let Some((khz, _)) = self.freq_pending {
                                 self.send_freq(khz);
@@ -1427,12 +1760,7 @@ impl StationPanel {
                         }
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let freq = match kat_freq_khz {
-                                Some(k) if !self.config.direct_connect => {
-                                    format!("  |  Freq: {} kHz", k)
-                                }
-                                _ => String::new(),
-                            };
+                            let freq = view.kat_khz.map_or(String::new(), |k| format!("  |  Freq: {} kHz", k));
                             ui.label(format!("Mode: {}  |  Ant: {}{}", mode, antenna, freq));
                         });
                     });
@@ -1447,7 +1775,10 @@ impl StationPanel {
                 );
             }
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(kat_conn_status).small().weak());
+                ui.label(egui::RichText::new(&view.kat_status).small().weak());
+                if self.far.is_some() {
+                    return;
+                }
                 let mut logging = kat_logging;
                 if ui
                     .checkbox(&mut logging, egui::RichText::new("Log KAT500 traffic").small())
@@ -1475,7 +1806,14 @@ impl StationPanel {
         // ---------------------------------------------------------
         // SECTION 3: BAND FOLLOW TABLE (IP connected only)
         // ---------------------------------------------------------
-        if !self.config.direct_connect {
+        if self.far.is_some() {
+            ui.add_space(8.0);
+            if !view.note.is_empty() {
+                let amber = if is_dark { egui::Color32::from_rgb(229, 169, 59) } else { egui::Color32::from_rgb(180, 83, 9) };
+                ui.label(egui::RichText::new(&view.note).color(amber).strong());
+            }
+            ui.label(egui::RichText::new(&view.follow).small().weak());
+        } else if !self.config.direct_connect {
             ui.add_space(8.0);
             section_frame(ui).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1805,6 +2143,83 @@ mod tests {
             .unwrap();
         assert!(wait(&|st| st.switch_status == "Active Antenna: Loop (FOUR), set by Tcp"));
         running.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn a_remotes_requests() {
+        let running = Arc::new(AtomicBool::new(true));
+        let mut p = StationPanel::new(running);
+        p.started = true; // (no links)
+        p.config.direct_connect = true;
+        let rx = RigNow { connected: true, tx: false, band: Some(5) };
+        let tx = RigNow { tx: true, ..rx };
+        let sent = |p: &StationPanel| {
+            let mut st = p.state.lock().unwrap();
+            let mut v = std::mem::take(&mut st.switch_tx_queue);
+            v.append(&mut st.kat_tx_queue);
+            v
+        };
+        let later = |p: &mut StationPanel| p.served.held.iter_mut().for_each(|h| h.1 -= LOOK);
+        // Nothing is open at the remote: the links are not even looked at
+        assert!(p.serve(false, vec![], rx, || true).is_none());
+        // No switch there
+        let v = p.serve(true, vec![Ask::Antenna(2)], rx, || true).unwrap();
+        assert!(v.note.contains("not done") && sent(&p).is_empty());
+        {
+            let mut st = p.state.lock().unwrap();
+            (st.switch_connected, st.kat_connected) = (true, true);
+            st.handle_switch_line("switch::dropdown::Antenna::1");
+        }
+        // Not while transmitting, nor when the remote has something keyed; the newest one counts
+        let v = p.serve(true, vec![Ask::Antenna(2), Ask::KatAnt(1), Ask::Antenna(99)], tx, || true).unwrap();
+        assert!(!v.note.is_empty() && v.active == Some(0) && sent(&p).is_empty() && p.is_holding());
+        later(&mut p);
+        assert!(p.serve(true, vec![], tx, || true).unwrap().note.contains("waits") && sent(&p).is_empty());
+        p.serve(true, vec![Ask::Antenna(3)], rx, || true).unwrap();
+        assert!(!sent(&p).contains(&"switch::dropdown::Antenna::4".to_string()), "asked the radio first");
+        later(&mut p);
+        p.serve(true, vec![], rx, || false).unwrap();
+        assert!(sent(&p).is_empty());
+        let v = p.serve(true, vec![], rx, || true).unwrap();
+        assert_eq!(sent(&p), ["switch::dropdown::Antenna::4"]);
+        // Shown only once reported
+        assert!(v.active == Some(0) && v.antenna != "Three" && v.note.contains("asked for"));
+        {
+            let mut st = p.state.lock().unwrap();
+            st.handle_switch_line("switch::dropdown::Antenna::4");
+            st.antenna = "Two".into();
+        }
+        let v = p.serve(true, vec![], rx, || true).unwrap();
+        assert!(v.active == Some(3) && v.note.is_empty() && !p.is_serving());
+        // The KAT500 says nothing
+        p.serve(true, vec![Ask::KatMode(2)], rx, || true).unwrap();
+        later(&mut p);
+        p.serve(true, vec![], rx, || true).unwrap();
+        assert!(!p.is_holding());
+        p.served.sent[0].1 -= CONFIRMS;
+        assert!(p.serve(true, vec![], rx, || true).unwrap().note.contains("not confirmed"));
+        sent(&p);
+        // A band change: what was held back for the old band is dropped, and the K3 goes first
+        p.serve(true, vec![Ask::Antenna(0)], tx, || true);
+        let b40 = RigNow { band: Some(3), ..rx };
+        assert!(p.serve(true, vec![], b40, || true).unwrap().note.contains("dropped"));
+        let v = p.serve(true, vec![Ask::Antenna(1)], b40, || true).unwrap();
+        assert!(v.note.contains("band change") && sent(&p).is_empty());
+        p.served.band_at = Some(Instant::now() - BAND_SETTLES);
+        later(&mut p);
+        p.serve(true, vec![], b40, || true);
+        assert_eq!(sent(&p), ["switch::dropdown::Antenna::2"]);
+        p.state.lock().unwrap().handle_switch_line("switch::dropdown::Antenna::2");
+        // It transmits on and on
+        p.serve(true, vec![Ask::KatMode(0)], RigNow { tx: true, ..b40 }, || true);
+        p.served.held[0].1 -= ASK_LASTS;
+        assert!(p.serve(true, vec![], RigNow { tx: true, ..b40 }, || true).unwrap().note.contains("kept transmitting"));
+        // At the remote itself a click only asks
+        let mut far = StationPanel::new(Arc::new(AtomicBool::new(true)));
+        far.at_remote(None, true, true);
+        far.click(Ask::KatAnt(2));
+        assert_eq!(far.at_remote(None, true, true).0, [Ask::KatAnt(2)]);
+        assert!(sent(&far).is_empty());
     }
 
     #[test]

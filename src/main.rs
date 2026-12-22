@@ -18,12 +18,16 @@ mod dxcc;
 mod feeds;
 mod ft710;
 mod iq;
+mod kpa500;
 mod lcd;
 mod lightning;
 mod meters;
 mod logline;
 mod n3fjp;
 mod platform;
+mod power;
+mod programs;
+mod remote;
 mod rigctl;
 mod rotator;
 mod spotparse;
@@ -31,9 +35,10 @@ mod spots;
 mod station;
 mod video;
 mod widgets;
+mod wsjtx;
 mod yaesu;
 
-use comms::{serial_worker, RigState, SerialCmd};
+use comms::{cat_worker, RigState, SerialCmd};
 use config::{AppConfig, CatLink, ClassicMeter, DeckView, IqSource, Radio, VERSION};
 use eframe::egui;
 use meters::MeterBallistics;
@@ -211,6 +216,69 @@ fn spot_mode(spot: &spots::Spot) -> String {
 
 /// A coloured status dot and its text, wrapped to the column: a long error (such as a
 /// port already in use) must not widen the window.
+/// The KPA500 window's inner width, and in how many frames it finds its place as it opens
+const KPA_W: f32 = 340.0;
+const KPA_SETTLE: u8 = 5;
+
+/// The KPA500's power, in the same colours on the dark and the light theme: mid gray, filled
+/// green to 500 W, yellow to 600 and red above, with bold black figures in the middle.
+/// `None`: the amplifier does not answer.
+fn kpa_power_bar(ui: &mut egui::Ui, watts: Option<f32>) {
+    const FULL: f32 = 700.0; // (as the amplifier's own bar)
+    let zones = [
+        (0.0, 500.0, egui::Color32::from_rgb(70, 200, 110)),
+        (500.0, 600.0, egui::Color32::from_rgb(245, 205, 60)),
+        (600.0, FULL, egui::Color32::from_rgb(240, 95, 80)),
+    ];
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 4.0, egui::Color32::from_gray(150));
+    let x = |w: f32| rect.left() + rect.width() * (w / FULL).clamp(0.0, 1.0);
+    let now = watts.unwrap_or(0.0);
+    for (from, to, color) in zones {
+        if now > from {
+            let part = egui::Rect::from_x_y_ranges(x(from)..=x(now.min(to)), rect.y_range());
+            // (round only where the bar's own ends are)
+            let mut r = egui::Rounding::ZERO;
+            if from == 0.0 {
+                (r.nw, r.sw) = (4.0, 4.0);
+            }
+            if now >= FULL && to == FULL {
+                (r.ne, r.se) = (4.0, 4.0);
+            }
+            p.rect_filled(part, r, color);
+        }
+    }
+    let text = watts.map_or("--".into(), |w| format!("{:.0} W", w));
+    // The font has no bold: drawn twice, a little apart
+    for dx in [-0.5, 0.5] {
+        p.text(rect.center() + egui::vec2(dx, 0.0), egui::Align2::CENTER_CENTER, &text, egui::FontId::proportional(24.0), egui::Color32::BLACK);
+    }
+}
+
+/// Setup's left column: text in it wraps at this width, and so cannot widen the window
+const SETUP_COL_W: f32 = 345.0;
+
+/// A name (a sound device's) cut to what fits a drop-down list in Setup
+fn fit_name(ui: &egui::Ui, name: &str) -> String {
+    const MOST: f32 = 240.0;
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let mut w = 0.0;
+    let fits = ui.fonts(|f| {
+        name.chars()
+            .take_while(|c| {
+                w += f.glyph_width(&font, *c);
+                w <= MOST
+            })
+            .count()
+    });
+    if fits == name.chars().count() {
+        name.to_string()
+    } else {
+        format!("{}\u{2026}", name.chars().take(fits.saturating_sub(1)).collect::<String>().trim_end())
+    }
+}
+
 fn status_line(ui: &mut egui::Ui, color: egui::Color32, text: &str) {
     ui.horizontal_top(|ui| {
         ui.colored_label(color, "●");
@@ -283,6 +351,8 @@ struct Live {
 /// Smallest window (inner size, points). In the LCD-only view the height minimum shrinks to
 /// what the LCD needs at MIN_WIN_W (see `draw_k3_display`).
 const MIN_WIN_W: f32 = 840.0;
+/// pc_speaker's word for "this PC's default output" ("" there means none)
+const DEFAULT_SPEAKER: &str = "(default)";
 const MIN_WIN_H: f32 = 580.0;
 /// Absolute floor for a remembered window height; the per-view minimum is applied at runtime.
 const MIN_WIN_H_FLOOR: f32 = 300.0;
@@ -325,6 +395,64 @@ struct ElecraftP3App {
     active_span_label: String,
     // I/Q panadapter (sound card): capture / FFT worker, waterfall, input names for Setup
     iq: iq::IqMonitor,
+    // Two PCs (remote.rs): the link to the base when this is the remote; sharing this PC's
+    // radio when this is the base, and what its remote last wanted read from the radio
+    link: remote::Link,
+    /// The window is minimized
+    minimized: bool,
+    /// The link's sound counts a second apart, for the last 30 s
+    link_history: std::collections::VecDeque<(Instant, remote::SoundStats, Option<remote::SoundStats>)>,
+    // The base's sound at the remote: on the speaker, and to programs such as WSJT-X
+    speaker: audio::Output,
+    feed: audio::Output,
+    // ...and on the speaker, what such a program sends
+    monitor: audio::Output,
+    // At the base: the remote's sound, into the radio
+    radio_out: audio::Output,
+    /// App Audio Interface at the shack: the output into the cable, what reads the radio and
+    /// the cable's other end, and what joins them (programs.rs)
+    app_out: audio::Output,
+    app_radio_in: Option<(String, remote::SoundJob)>,
+    app_in: Option<(String, remote::SoundJob)>,
+    programs: programs::Programs,
+    /// Since when nothing has come out of the apps' cable
+    app_silent: Option<Instant>,
+    /// At the shack: the radio's sound on this PC's speaker (pc_speaker), and what reads it
+    pc_out: audio::Output,
+    pc_in: Option<(String, remote::SoundJob)>,
+    // The PTT button at the remote is on; the space bar must be let go first (the base ended
+    // what it keyed)
+    ptt_click: bool,
+    space_dead: std::cell::Cell<bool>,
+    out_devices: Vec<String>,
+    base: remote::Base,
+    base_wants: remote::Wants,
+    /// At the remote: when the KAT500's TUNE was clicked
+    kat_asked: Option<Instant>,
+    /// At the remote: Windows' default sound output, and when it was looked up
+    default_out: (String, Option<Instant>),
+    speaker_is_cable: bool,
+    /// The radio was asked whether it transmits, for a wish for OPER
+    kpa_asked: bool,
+    /// The GPA100 was in use with the rig last frame
+    gpa_was_used: bool,
+    /// RF power: the amplifier watch, the last wheel step (shown until the radio answers)
+    /// and the text being typed in place of the readout
+    power_watch: power::Watch,
+    power_kept: power::Kept,
+    kpa_was_oper: bool,
+    power_pending: Option<(f32, Instant)>,
+    power_edit: Option<String>,
+    power_note: Option<(String, Instant)>,
+    // At the remote: how often the base had unkeyed us when last looked, and when the radio
+    // was last seen sending our CW
+    base_trips: u32,
+    // ...what WSJT-X here is set to, (mode, call), and what became of its last contact
+    wsjtx_now: (String, String),
+    wsjtx_logged: Option<String>,
+    cw_seen_tx: Option<Instant>,
+    // ...and was last seen transmitting at all (for the sidetone)
+    side_at: Option<Instant>,
     iq_view: iq::IqView,
     iq_devices: Vec<String>,
     // CW decoded from the radio's audio (see sync_cw_decode)
@@ -363,10 +491,18 @@ struct ElecraftP3App {
     station: station::StationPanel,
     // Xiegu GPA100 amplifier over Bluetooth (AMP button; set up in Setup)
     amp: amp::Amp,
+    kpa: kpa500::Kpa,
+    /// The KPA500's window
+    kpa_open: bool,
+    /// Its window's inner height, and frames left in which it is put to its place
+    kpa_height: f32,
+    kpa_settle: u8,
     // Setup window (serial / video settings + optional Hamlib server)
     setup_open: bool,
     /// The name being typed for a rig, and whether it is a new one (else a rename)
     rig_name: Option<(String, bool)>,
+    /// The window's title now
+    title: String,
     rigctl: rigctl::RigctlServer,
     // Optional client link to N3FJP's TCP API
     n3fjp: n3fjp::N3fjpLink,
@@ -495,9 +631,15 @@ impl ElecraftP3App {
         let passband_serial = Arc::clone(&passband_active);
         let kx3_serial = Arc::clone(&kx3_active);
         let init_target = config.cat_target();
+        let iq = iq::IqMonitor::new();
+        let (speaker, feed) = (audio::Output::default(), audio::Output::default());
+        let monitor = audio::Output::default();
+        let players = [Arc::clone(&speaker.player), Arc::clone(&feed.player)];
+        let link = remote::Link::new(iq.tap(), players, Arc::clone(&monitor.player), cc.egui_ctx.clone());
+        let link_serial = link.clone();
 
         thread::spawn(move || {
-            serial_worker(
+            cat_worker(
                 init_target,
                 serial_rx,
                 rig_clone,
@@ -507,6 +649,7 @@ impl ElecraftP3App {
                 lcd_serial,
                 passband_serial,
                 kx3_serial,
+                link_serial,
                 run_serial,
             );
         });
@@ -541,6 +684,14 @@ impl ElecraftP3App {
         let spot_list = spots::SpotList::default();
         spot_list.restore(config.spot_max_age());
 
+        let (radio_out, app_out) = (audio::Output::default(), audio::Output::default());
+        let programs = programs::Programs::new(
+            serial_tx.clone(),
+            Arc::clone(&rig_state),
+            Arc::clone(&radio_out.player),
+            Arc::clone(&app_out.player),
+        );
+        let power_kept = power::Kept::new(config.kpa_power_before.clone(), config.kpa_drive);
         let mut app = Self {
             config,
             rig_state,
@@ -563,7 +714,42 @@ impl ElecraftP3App {
             available_cameras,
             span_hz: 50_000,
             active_span_label: "100K".to_string(),
-            iq: iq::IqMonitor::new(),
+            iq,
+            link,
+            minimized: false,
+            link_history: Default::default(),
+            speaker,
+            feed,
+            monitor,
+            radio_out,
+            app_out,
+            app_radio_in: None,
+            app_in: None,
+            programs,
+            app_silent: None,
+            pc_out: Default::default(),
+            pc_in: None,
+            ptt_click: false,
+            space_dead: Default::default(),
+            out_devices: Vec::new(),
+            base: Default::default(),
+            base_wants: Default::default(),
+            kat_asked: None,
+            default_out: Default::default(),
+            speaker_is_cable: false,
+            kpa_asked: false,
+            gpa_was_used: false,
+            power_watch: power::Watch::default(),
+            power_kept,
+            kpa_was_oper: false,
+            power_pending: None,
+            power_edit: None,
+            power_note: None,
+            base_trips: 0,
+            wsjtx_now: Default::default(),
+            wsjtx_logged: None,
+            cw_seen_tx: None,
+            side_at: None,
             iq_view: iq::IqView::new(),
             iq_devices: Vec::new(),
             cw_listener: Default::default(),
@@ -588,8 +774,13 @@ impl ElecraftP3App {
             lock_b: false,
             station: station::StationPanel::new(Arc::clone(&running)),
             amp: amp::Amp::new(amp_ptt_ble),
+            kpa: Default::default(),
+            kpa_open: false,
+            kpa_height: 140.0,
+            kpa_settle: KPA_SETTLE,
             setup_open: false,
             rig_name: None,
+            title: String::new(),
             rigctl: rigctl::RigctlServer::new(),
             n3fjp: n3fjp::N3fjpLink::new(spot_list.clone()),
             log_line: logline::LogLine::default(),
@@ -637,7 +828,10 @@ impl ElecraftP3App {
             min_win_h_sent: 0.0,
             running,
         };
-        if app.config.amp_enabled {
+        app.kpa.start(Arc::clone(&app.running), app.egui_ctx.clone());
+        app.kpa_port();
+        app.gpa_was_used = app.config.gpa_used;
+        if app.config.gpa_used && app.config.amp_enabled {
             if let Some(addr) = app.config.amp_address.clone() {
                 app.amp.connect(&addr);
             }
@@ -660,10 +854,1042 @@ impl ElecraftP3App {
         if app.config.lightning_enabled {
             app.start_lightning();
         }
+        if app.config.share_enabled {
+            app.start_sharing();
+        }
         if app.config.iq_active() {
             app.start_iq();
         }
         app
+    }
+
+    /// Let a remote in (see remote.rs), with the current settings.
+    fn start_sharing(&mut self) {
+        self.base.start(
+            self.config.share_port,
+            &self.config.share_password,
+            Arc::clone(&self.rig_state),
+            self.serial_tx.clone(),
+            self.iq.tap(),
+            Arc::clone(&self.radio_out.player),
+            self.station.tuner(),
+            self.kpa.clone(),
+            self.egui_ctx.clone(),
+        );
+    }
+
+    /// Every frame, with two PCs. The remote takes over what radio the base has and tells it
+    /// what is on this screen; the base says what it has, and reads for the remote too.
+    /// At the remote: the base is there and lets us transmit. Says why not, if asked to.
+    fn remote_may_tx(&self, say: bool) -> bool {
+        let ok = self.link.is_connected() && self.link.info().is_some_and(|i| i.may_tx);
+        if !ok && say {
+            self.link.set_note("The base does not let the remote transmit (its Setup)");
+        }
+        ok
+    }
+
+    /// VFO A is in a voice mode
+    fn voice_mode(&self) -> bool {
+        matches!(self.rig_state.lock().unwrap().mode_a, Some(1) | Some(2) | Some(4) | Some(5))
+    }
+
+    /// At the remote: PTT is on, by the button or the space bar. (Not the space bar while any
+    /// box is being typed in, nor with the window in the background.)
+    fn talks(&self) -> bool {
+        let down = self.egui_ctx.input(|i| i.key_down(egui::Key::Space));
+        if !down {
+            self.space_dead.set(false);
+        }
+        let space = self.config.remote_space_ptt
+            && down
+            && !self.space_dead.get()
+            && !self.egui_ctx.wants_keyboard_input()
+            && self.egui_ctx.input(|i| i.focused);
+        (self.ptt_click || space)
+            && !self.tune_on
+            && self.voice_mode()
+            && self.remote_may_tx(false)
+            && self.link.info().is_some_and(|i| i.tx_problem.is_empty())
+    }
+
+    /// A level bar: -50 dB to full scale
+    fn level_bar(ui: &mut egui::Ui, level: f32, width: f32) {
+        let part = (1.0 + 20.0 * level.max(1e-5).log10() / 50.0).clamp(0.0, 1.0);
+        let color = if level >= 0.98 { widgets::TX_COLOR } else { egui::Color32::from_rgb(60, 190, 110) };
+        // (drawn here: a ProgressBar shows a stub even at nothing)
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 10.0), egui::Sense::hover());
+        ui.painter().rect_filled(rect, 2.0, ui.visuals().extreme_bg_color);
+        if part > 0.0 {
+            let full = egui::Rect::from_min_size(rect.min, egui::vec2(width * part, 10.0));
+            ui.painter().rect_filled(full, 2.0, color);
+        }
+        resp.on_hover_text(if part > 0.0 {
+            format!("{:.0} dB", 20.0 * level.max(1e-5).log10())
+        } else {
+            "no sound".to_string()
+        });
+    }
+
+    /// At the remote: a call picked in WSJT-X goes in the log line, as if typed there, so that
+    /// N3FJP looks it up and the earlier contacts show. A contact logged in WSJT-X is logged by
+    /// N3FJP itself when it listens to WSJT-X; when nobody does, by way of its API.
+    fn wsjtx_frame(&mut self) {
+        for r in self.link.wsjtx_said() {
+            match r {
+                wsjtx::Report::Status { mode, dx_call } => {
+                    let new = !dx_call.is_empty() && dx_call != self.wsjtx_now.1;
+                    if new && self.n3fjp.is_connected() {
+                        let radio_mode = self.rig_state.lock().unwrap().mode_a;
+                        self.n3fjp.send_call(&dx_call, &mode, radio_mode);
+                        self.cw_last_call = dx_call.clone();
+                    }
+                    // (kept for later while N3FJP is not there yet)
+                    if !new || self.n3fjp.is_connected() {
+                        self.wsjtx_now = (mode, dx_call);
+                    }
+                }
+                wsjtx::Report::Logged { adif } => {
+                    let unheard = self.link.info().is_some_and(|i| !i.wsjtx_problem.is_empty());
+                    self.wsjtx_logged = Some(if !unheard {
+                        "last contact left to N3FJP's own WSJT-X listener".into()
+                    } else if self.n3fjp.is_connected() {
+                        self.n3fjp.add_adif(&adif);
+                        "last contact logged through Radio Head".into()
+                    } else {
+                        "\u{26a0} last contact NOT logged: the N3FJP link is off".into()
+                    });
+                }
+                wsjtx::Report::Other => {}
+            }
+        }
+    }
+
+    /// At the remote: how WSJT-X, VARA and the like are connected here, piece by piece.
+    /// The laptop: how the sound fares over the link, both ways, in the last 30 s
+    fn link_row(&mut self, ui: &mut egui::Ui) {
+        let (now_in, now_out) = self.link.sound_stats();
+        let h = &mut self.link_history;
+        if h.back().is_none_or(|b| b.0.elapsed() >= Duration::from_secs(1)) {
+            h.push_back((Instant::now(), now_in, now_out));
+            while h.len() > 31 {
+                h.pop_front();
+            }
+        }
+        let Some((_, then_in, then_out)) = h.front().copied() else { return };
+        let amber = egui::Color32::from_rgb(230, 170, 40);
+        let small = |t: String| egui::RichText::new(t).small();
+        // One way's text, and whether it shows trouble
+        let part = |now: remote::SoundStats, then: remote::SoundStats| -> Option<(String, bool)> {
+            let slots = now.slots.checked_sub(then.slots)?;
+            if slots == 0 {
+                return None;
+            }
+            let pc = |n: u64, t: u64| 100.0 * n.saturating_sub(t) as f64 / slots as f64;
+            let (lost, late, copy) = (pc(now.lost, then.lost), pc(now.late, then.late), pc(now.from_copy, then.from_copy));
+            let dry = now.underruns.saturating_sub(then.underruns);
+            Some((
+                format!("lost {:.1}%  late {:.1}%  saved by copy {:.1}%  ran dry {}  buffer {} ms", lost, late, copy, dry, now.wait_ms),
+                lost > 0.0 || dry > 0,
+            ))
+        };
+        ui.horizontal(|ui| {
+            ui.label(small("Link, last 30 s:".into()).strong()).on_hover_text(
+                "How the sound fares on the network. Lost: 5 ms pieces that never came in time and were \
+                 played as silence. Late: pieces that came after that. Saved by copy: lost pieces whose \
+                 copy, sent a moment later, filled in. Ran dry: the player had nothing to play in the \
+                 middle of a sound. Buffer: what is kept waiting, grown as the network needs.",
+            );
+            for (name, now, then) in [("receive", Some(now_in), Some(then_in)), ("transmit", now_out, then_out)] {
+                let (Some(now), Some(then)) = (now, then) else { continue };
+                if let Some((text, bad)) = part(now, then) {
+                    let t = small(format!("{}: {}", name, text));
+                    ui.label(if bad { t.color(amber) } else { t });
+                    ui.separator();
+                }
+            }
+        });
+    }
+
+    fn programs_row(&mut self, ui: &mut egui::Ui) {
+        let clients = self.rigctl.client_count();
+        let (to, from) = (self.config.remote_feed.clone(), self.config.remote_programs.clone());
+        let reports = self.link.logger_counts();
+        if clients == 0 && to.is_empty() && from.is_empty() && reports.0 == 0 {
+            return;
+        }
+        let amber = egui::Color32::from_rgb(230, 170, 40);
+        let green = egui::Color32::from_rgb(60, 190, 110);
+        let short = |d: &str| d.split('(').next().unwrap_or(d).trim().chars().take(18).collect::<String>();
+        let small = |t: String| egui::RichText::new(t).small();
+        ui.horizontal(|ui| {
+            ui.label(small("WSJT-X / VARA:".into()).strong());
+            // 1. Rig control
+            if !self.rigctl.is_running() {
+                ui.label(small("Hamlib server is off (Setup)".into()).color(amber));
+            } else if clients == 0 {
+                ui.label(small(format!("no program on Hamlib :{}", self.config.hamlib_port)).color(amber));
+            } else {
+                ui.label(small(format!("{} on Hamlib", clients)).color(green));
+            }
+            ui.separator();
+            // 2. Received sound to it
+            if to.is_empty() {
+                ui.label(small("receive: choose \"Sound to WSJT-X\" in Setup".into()).color(amber));
+            } else {
+                let problem = self.feed.problem();
+                let peak = self.feed.player.lock().unwrap().peak;
+                ui.label(small(format!("receive to {}", short(&to)))).on_hover_text(
+                    "The radio's sound going into the cable. In the program choose the cable's other end \
+                     (CABLE Output) as its sound input.",
+                );
+                Self::level_bar(ui, peak, 70.0);
+                if !problem.is_empty() {
+                    ui.label(small(format!("\u{26a0} {}", problem)).color(amber));
+                }
+            }
+            ui.separator();
+            // 3. Its sound back, and PTT
+            if from.is_empty() {
+                ui.label(small("send: choose \"Sound from WSJT-X\" in Setup".into()).color(amber));
+            } else if !self.remote_may_tx(false) {
+                ui.label(small("send: not allowed by the base (its Setup)".into()).color(amber));
+            } else {
+                ui.label(small(format!("send from {}", short(&from)))).on_hover_text(
+                    "What this program hears at the cable's end. In receive that is the radio's sound \
+                     coming round: it shows that the cable works. While the program has PTT on it is \
+                     the program's own sound, going to the radio.",
+                );
+                Self::level_bar(ui, self.link.program_level(), 70.0);
+                let keyed = self.link.info().is_some_and(|i| i.keyed == Some(remote::Key::Data));
+                if keyed {
+                    ui.label(small("PTT on, sending".into()).color(widgets::TX_COLOR));
+                } else {
+                    ui.label(small("PTT off".into()).weak());
+                }
+                ui.separator();
+                ui.label(small("monitor".into()));
+                ui.scope(|ui| {
+                    ui.spacing_mut().slider_width = 80.0;
+                    let r = ui
+                        .add(egui::Slider::new(&mut self.config.remote_monitor, 0.0..=1.0).show_value(false))
+                        .on_hover_text(
+                            "Hear on this PC's speaker what the program is sending. All the way left is \
+                             off. Volume and Mute do not change it, and it does not change what is sent.",
+                        );
+                    if r.drag_stopped() || r.lost_focus() {
+                        self.config.save();
+                    }
+                });
+                let problem = self.link.out_problem();
+                let base = self.link.info().map_or(String::new(), |i| i.tx_problem);
+                if let Some(p) = [problem, base].into_iter().find(|p| !p.is_empty()) {
+                    ui.label(small(format!("\u{26a0} {}", p)).color(amber));
+                }
+            }
+        });
+        if self.config.remote_logger {
+            // 4. WSJT-X's reports, and the log
+            let problem = self.link.logger_problem();
+            ui.horizontal(|ui| {
+                ui.label(small("WSJT-X to N3FJP:".into()).strong());
+                if !problem.is_empty() {
+                    ui.label(small(format!("\u{26a0} {}", problem)).color(amber));
+                } else if reports.0 == 0 {
+                    ui.label(
+                        small("nothing heard from WSJT-X yet (its Settings > Reporting: UDP Server 127.0.0.1, port 2237)".into())
+                            .color(amber),
+                    );
+                } else {
+                    let (mode, call) = &self.wsjtx_now;
+                    let call = if call.is_empty() { "no call picked" } else { call.as_str() };
+                    ui.label(small(format!("heard: {} {}", mode, call)).color(green)).on_hover_text(format!(
+                        "{} reports passed on to the shack PC, {} answers from N3FJP",
+                        reports.0, reports.1
+                    ));
+                    ui.separator();
+                    if !self.n3fjp.is_connected() {
+                        ui.label(small("turn on the N3FJP link in Setup to see earlier contacts".into()).color(amber));
+                    } else {
+                        ui.label(small("picked calls go in the log line".into()).weak());
+                    }
+                    if let Some(l) = &self.wsjtx_logged {
+                        ui.separator();
+                        ui.label(small(l.clone()));
+                    }
+                }
+            });
+            // 5. Programs that talk to N3FJP themselves
+            ui.horizontal(|ui| {
+                ui.label(small("VarAC, JS8Call to N3FJP:".into()).strong());
+                match self.link.logger_talk() {
+                    None => {
+                        ui.label(small("nothing sent yet (N3FJP, TCP, 127.0.0.1, port 1100)".into()).weak());
+                    }
+                    Some(t) => {
+                        let start: String = t.sent.chars().filter(|c| !c.is_control()).take(50).collect();
+                        let answered = if t.answer.is_empty() { "no answer" } else { "N3FJP answered" };
+                        ui.label(small(format!("sent {}\u{2026}, {}", start, answered)).color(green)).on_hover_text(
+                            format!("Sent:\n{}\n\nN3FJP's answer:\n{}", t.sent.trim(), if t.answer.is_empty() { "(none)" } else { t.answer.trim() }),
+                        );
+                    }
+                }
+            });
+        }
+        ui.add_space(2.0);
+    }
+
+    /// At the remote, in a voice mode: PTT, the space bar for it, and the microphone.
+    fn ptt_row(&mut self, ui: &mut egui::Ui) {
+        let amber = egui::Color32::from_rgb(230, 170, 40);
+        let on = self.talks();
+        ui.horizontal(|ui| {
+            let text = egui::RichText::new(if on { "  TALKING  " } else { "     PTT     " }).size(20.0).strong();
+            let mut b = egui::Button::new(if on { text.color(egui::Color32::WHITE) } else { text });
+            if on {
+                b = b.fill(widgets::TX_COLOR);
+            }
+            if ui.add(b).on_hover_text("Click to talk, click again to stop").clicked() {
+                self.ptt_click = !self.ptt_click;
+                if self.ptt_click {
+                    let problem = self.link.info().map_or(String::new(), |i| i.tx_problem);
+                    if !self.remote_may_tx(true) || !problem.is_empty() {
+                        self.ptt_click = false;
+                        if !problem.is_empty() {
+                            self.link.set_note(&format!("No voice: {}", problem));
+                        }
+                    }
+                }
+            }
+            if ui
+                .checkbox(&mut self.config.remote_space_ptt, "SPACE talks")
+                .on_hover_text(
+                    "Hold the space bar to talk. It does nothing while a box (the log line, Setup) is \
+                     being typed in, or while another window is in front.",
+                )
+                .changed()
+            {
+                self.config.save();
+            }
+            ui.separator();
+            ui.label("Mic");
+            ui.scope(|ui| {
+                ui.spacing_mut().slider_width = 130.0;
+                let r = ui
+                    .add(egui::Slider::new(&mut self.config.remote_mic_gain, 0.0..=4.0).show_value(false))
+                    .on_hover_text("Microphone gain. Aim for the middle of the bar, and watch the radio's ALC.");
+                if r.drag_stopped() || r.lost_focus() {
+                    self.config.save();
+                }
+            });
+            // The level sent, in dB: -50 to 0
+            Self::level_bar(ui, self.link.level(), 160.0);
+            let problem = self.link.out_problem();
+            if !problem.is_empty() {
+                ui.label(egui::RichText::new(format!("⚠ {}", problem)).color(amber));
+            }
+        });
+        ui.add_space(2.0);
+    }
+
+    /// At the remote: tell the base what is keyed here, every frame (see remote::Guard), and
+    /// let go when the base has unkeyed us.
+    fn remote_key(&mut self) {
+        let info = self.link.info().filter(|_| self.link.is_connected());
+        let trips = info.as_ref().map_or(0, |i| i.trips);
+        if info.is_none() || trips > self.base_trips {
+            if let Some(i) = info.as_ref() {
+                self.link.set_note(&format!("Back to receive: {}", i.trip_why));
+            }
+            self.tune_on = false;
+            self.ptt_click = false;
+            self.space_dead.set(true);
+            if self.cw.active_within(Duration::from_secs(30)) || self.cw_seen_tx.is_some() {
+                self.cw_stop();
+            }
+            self.cw_seen_tx = None;
+        }
+        self.base_trips = trips;
+        // CW is keyed until the radio has sent what it was given, not just until it has it
+        let sending = self.rig_state.lock().unwrap().is_tx;
+        if self.cw.active_within(Duration::from_secs(2)) || (sending && self.cw_seen_tx.is_some()) {
+            self.cw_seen_tx = Some(Instant::now());
+        } else if self.cw_seen_tx.is_some_and(|t| t.elapsed() > Duration::from_millis(1500)) {
+            self.cw_seen_tx = None;
+        }
+        {
+            let st = self.rig_state.lock().unwrap();
+            let (pitch, wpm) = (st.cw_pitch_hz.unwrap_or(600), st.keyer_wpm.unwrap_or(20));
+            drop(st);
+            if sending {
+                self.side_at = Some(Instant::now());
+            }
+            let mut p = self.speaker.player.lock().unwrap();
+            (p.side.pitch, p.side.wpm) = (pitch as f32, wpm as f32);
+            // (with full break-in the radio drops to receive between the dits)
+            p.side.going = self.side_at.is_some_and(|t| t.elapsed() < Duration::from_millis(800));
+            p.side.carrier = self.config.remote_sidetone && self.tune_on && sending;
+            if self.cw_seen_tx.is_none() {
+                p.side.clear();
+            }
+        }
+        if !self.voice_mode() {
+            self.ptt_click = false;
+        }
+        self.link.set_key(if self.tune_on {
+            Some(remote::Key::Tune)
+        } else if self.talks() {
+            Some(remote::Key::Voice)
+        } else {
+            self.cw_seen_tx.map(|_| remote::Key::Cw)
+        });
+    }
+
+    /// The KPA500's COM port. It is never the radio's, and at a remote it is the base's.
+    fn kpa_port(&self) {
+        let c = &self.config;
+        let ours = !c.remote_on
+            && c.kpa_used
+            && !c.kpa_port.is_empty()
+            && (c.kpa_port != c.comm_port || c.cat_link == config::CatLink::Hamlib);
+        self.kpa.set_port(ours.then_some((c.kpa_port.as_str(), c.kpa_rate)));
+    }
+
+    /// The KPA500 to show: ours, or the base's
+    fn kpa_view(&self) -> Option<kpa500::AmpView> {
+        if self.config.remote_on {
+            return self.link.amp().filter(|_| self.link.is_connected());
+        }
+        self.kpa.is_set_up().then(|| self.kpa.view())
+    }
+
+    /// The amplifier in use here, and the drive it allows (None: none, or this is the laptop,
+    /// where the shack holds it)
+    fn power_amp(&self) -> Option<power::Amp> {
+        if self.config.remote_on {
+            return None;
+        }
+        if self.kpa.is_set_up() {
+            let v = self.kpa.view();
+            if v.on && (v.operate || self.kpa.wants_operate()) {
+                let most = self.config.kpa_drive;
+                return Some(power::Amp { name: "KPA500", most, lower_to: most, standby: true });
+            }
+        }
+        if self.config.gpa_used && self.config.amp_enabled {
+            let most = self.config.gpa_drive;
+            return Some(power::Amp { name: "GPA100", most, lower_to: most / 2.0, standby: false });
+        }
+        None
+    }
+
+    /// The drive limit as the readout shows it: here, or the shack's KPA500 at the laptop
+    fn power_limit(&self) -> Option<(f32, &'static str)> {
+        if self.config.remote_on {
+            return self.kpa_view().filter(|v| v.on && v.operate && v.most > 0.0).map(|v| (v.most, "KPA500"));
+        }
+        self.power_amp().map(|a| (a.most, a.name))
+    }
+
+    /// Every frame: the shack holds the power to the amplifier's limit
+    fn power_frame(&mut self) {
+        // The GPA100 only on a rig that has it: connected or let go as the rig changes
+        let gpa = self.config.gpa_used && !self.config.remote_on;
+        if gpa != self.gpa_was_used {
+            self.gpa_was_used = gpa;
+            match (gpa, self.config.amp_enabled, self.config.amp_address.clone()) {
+                (true, true, Some(addr)) => self.amp.connect(&addr),
+                (false, _, _) => self.amp.disconnect(),
+                _ => {}
+            }
+        }
+        self.kpa.set_most(self.config.kpa_drive);
+        let amp = self.power_amp();
+        power::set_cap(amp.as_ref().map(|a| a.most));
+        let (watts, band, receives) = {
+            let st = self.rig_state.lock().unwrap();
+            (st.power.filter(|_| st.connected), st.band_a, st.connected && !st.is_tx)
+        };
+        let vhf = comms::is_vhf(band);
+        let oper = amp.is_some() && self.kpa.view().operate;
+        if oper && !std::mem::replace(&mut self.kpa_was_oper, oper) {
+            self.power_watch.in_operate(Instant::now());
+        }
+        self.kpa_was_oper = oper;
+        match self.power_watch.step(amp.as_ref(), watts, band, Instant::now()) {
+            Some(power::Act::Set(w)) => {
+                let name = amp.as_ref().map_or("", |a| a.name);
+                // (not for the GPA100: with the AMP button off it may still be amplifying)
+                if let Some(from) = watts.filter(|_| name == "KPA500") {
+                    self.power_kept.lowered(band, from, w);
+                }
+                self.send_cat(&power::set(self.config.radio, w, vhf));
+                self.power_note = Some((format!("Power lowered to {} for the {}", power::text(w), name), Instant::now()));
+            }
+            Some(power::Act::Standby) => {
+                let most = self.config.kpa_drive;
+                self.kpa.standby(&format!("STBY: the radio's power went above {}", power::text(most)));
+                self.power_note = Some((format!("KPA500 to STBY: power above {}", power::text(most)), Instant::now()));
+            }
+            None => {}
+        }
+        if !self.config.remote_on {
+            let v = self.kpa.view();
+            let bypassed = receives && !v.operate && (v.on || v.off);
+            match self.power_kept.step(amp.is_some(), bypassed, watts, band, Instant::now()) {
+                Some(power::Back::Ask) => self.send_cat(power::ask(self.config.radio)),
+                Some(power::Back::Set(w)) => {
+                    self.send_cat(&power::set(self.config.radio, w, vhf));
+                    self.power_note = Some((format!("Power back to {}: the KPA500 is out of OPER", power::text(w)), Instant::now()));
+                }
+                None => {}
+            }
+            if self.config.kpa_power_before != self.power_kept.before() {
+                self.config.kpa_power_before = self.power_kept.before().to_vec();
+                self.config.save();
+            }
+        }
+        self.power_note.take_if(|n| n.1.elapsed() >= Duration::from_secs(10));
+    }
+
+    /// The RF power readout: the wheel steps it like a VFO, a click types a value
+    fn power_readout(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let radio = self.config.radio;
+        let (reported, vhf, connected) = {
+            let st = self.rig_state.lock().unwrap();
+            (st.power, comms::is_vhf(st.band_a), st.connected)
+        };
+        let range = power::range(radio, vhf);
+        let limit = self.power_limit();
+        let top = limit.map_or(range.max, |(m, _)| m.min(range.max));
+        let size = egui::vec2(widgets::PILL_W, widgets::PILL_H);
+        // Typing a value
+        if let Some(mut text) = self.power_edit.take() {
+            let r = ui.add_sized(size, egui::TextEdit::singleline(&mut text).horizontal_align(egui::Align::Center));
+            r.request_focus();
+            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                if let Ok(w) = text.trim().trim_end_matches(['W', 'w']).trim().parse::<f32>() {
+                    let w = power::snap(radio, w.min(top), vhf);
+                    self.send_cat(&power::set(radio, w, vhf));
+                    self.power_pending = Some((w, Instant::now()));
+                }
+            } else if !ui.input(|i| i.key_pressed(egui::Key::Escape)) && !r.lost_focus() {
+                self.power_edit = Some(text);
+            }
+            return;
+        }
+        let pending = self.power_pending.filter(|p| p.1.elapsed() < Duration::from_millis(1500)).map(|p| p.0);
+        let shown = pending.or(reported.filter(|_| connected));
+        let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+        let dark = ui.visuals().dark_mode;
+        let amber = egui::Color32::from_rgb(230, 170, 40);
+        let held = limit.is_some();
+        let p = ui.painter();
+        p.rect_filled(rect, 6.0, if dark { egui::Color32::from_gray(22) } else { egui::Color32::from_gray(235) });
+        p.rect_stroke(
+            rect,
+            6.0,
+            egui::Stroke::new(1.0_f32, if held { amber } else if resp.hovered() { ui.visuals().widgets.hovered.fg_stroke.color } else { egui::Color32::from_gray(if dark { 70 } else { 170 }) }),
+        );
+        // (100 W and over without its tenth: it would not fit)
+        let digits = shown.map_or("--.-".to_string(), |w| if w >= 99.95 { format!("{:.0}", w) } else { format!("{:4.1}", w) });
+        let color = if shown.is_none() {
+            ui.visuals().weak_text_color()
+        } else if held {
+            amber
+        } else if dark {
+            egui::Color32::from_rgb(110, 220, 140)
+        } else {
+            egui::Color32::from_rgb(20, 130, 60)
+        };
+        let unit = p.text(rect.right_center() - egui::vec2(5.0, -1.0), egui::Align2::RIGHT_CENTER, "W", egui::FontId::proportional(10.0), ui.visuals().weak_text_color());
+        p.text(egui::pos2(unit.left() - 2.0, rect.center().y), egui::Align2::RIGHT_CENTER, digits, egui::FontId::monospace(15.0), color);
+        if let Some((_, name)) = limit {
+            let tag = if name == "KPA500" { "KPA" } else { "GPA" };
+            p.text(rect.left_top() + egui::vec2(4.0, 1.0), egui::Align2::LEFT_TOP, tag, egui::FontId::proportional(8.0), amber);
+        }
+        let mut tip = format!(
+            "RF power{}. Scroll to step it, click to type a value.\n{}",
+            if radio == Radio::K3 { " (the K3 keeps one for each band)" } else { "" },
+            match shown {
+                Some(_) => format!("The radio can be set from {} to {}.", power::text(range.min), power::text(range.max)),
+                None => "Not read from the radio yet.".into(),
+            }
+        );
+        if let Some((most, name)) = limit {
+            tip += &format!("\n{} in use: no more than {}{}.", name, power::text(most), if self.config.remote_on { ", held by the shack" } else { "" });
+        }
+        if let Some((n, _)) = &self.power_note {
+            tip += &format!("\n{}", n);
+        }
+        let resp = resp.on_hover_text(tip);
+        if !connected {
+            return;
+        }
+        if resp.clicked() {
+            self.power_edit = Some(shown.map_or(String::new(), |w| format!("{:.1}", w)));
+        }
+        if resp.hovered() {
+            let notches = wheel_notches(ctx);
+            if let (true, Some(base)) = (notches != 0, shown) {
+                let st = power::step(radio, base);
+                let new = power::snap(radio, (base + notches as f32 * st).min(top), vhf);
+                if new != base {
+                    self.send_cat(&power::set(radio, new, vhf));
+                }
+                self.power_pending = Some((new, Instant::now()));
+                ctx.request_repaint_after(Duration::from_millis(1600));
+            }
+        }
+    }
+
+    /// OPER, STBY or clearing a fault was clicked
+    fn kpa_ask(&self, ask: kpa500::Ask) {
+        if self.config.remote_on {
+            if !matches!(ask, kpa500::Ask::Operate | kpa500::Ask::PowerOn) || self.remote_may_tx(true) {
+                self.link.ask_amp(ask);
+            }
+        } else {
+            self.kpa.ask(ask, false);
+        }
+    }
+
+    /// Every frame with the radio here: a wish for OPER is carried out once the radio receives.
+    fn kpa_frame(&mut self) {
+        self.kpa_port();
+        if self.config.remote_on || !self.kpa.is_set_up() {
+            return;
+        }
+        let rig = {
+            let st = self.rig_state.lock().unwrap();
+            station::RigNow { connected: st.connected, tx: st.is_tx, band: st.band_a }
+        };
+        if self.kpa.is_holding() {
+            if !self.kpa_asked {
+                self.send_cat("TQ;");
+            }
+            let _ = self.serial_tx.send(SerialCmd::Wake);
+            self.egui_ctx.request_repaint_after(Duration::from_millis(50));
+        }
+        self.kpa_asked = self.kpa.is_holding();
+        // OPER waits until the radio's power is at or under the limit (lowered by
+        // power_frame); then, with a laptop connected, until it is not sending
+        let most = self.config.kpa_drive;
+        let power = self.rig_state.lock().unwrap().power;
+        let drive_ok = power.is_none_or(|w| w <= most + 0.01);
+        self.kpa.serve(rig, || drive_ok && (!self.base.is_running() || self.base.may_switch()));
+        if self.kpa_open || !self.kpa.view().note.is_empty() {
+            self.egui_ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+
+    /// The KPA500's window
+    fn kpa_window(&mut self, ctx: &egui::Context) {
+        let Some(v) = self.kpa_view().filter(|_| self.kpa_open) else { return };
+        let (green, amber, red) = (
+            egui::Color32::from_rgb(60, 190, 110),
+            egui::Color32::from_rgb(230, 170, 40),
+            egui::Color32::from_rgb(230, 70, 70),
+        );
+        let mut open = true;
+        let mut ask = None;
+        // Its own window, like Antennas: it can go to another screen, and opens where it was
+        let title = if self.config.remote_on { "KPA500 in the shack" } else { "KPA500" };
+        let mut builder = egui::ViewportBuilder::default()
+            .with_title(title)
+            .with_inner_size([KPA_W, self.kpa_height])
+            .with_resizable(false)
+            .with_window_level(if self.config.stay_on_top || self.config.kpa_on_top {
+                egui::WindowLevel::AlwaysOnTop
+            } else {
+                egui::WindowLevel::Normal
+            });
+        // Put there while it opens only, or it would pull against a drag. The place is in
+        // pixels: points differ between monitors of different scaling, and which scaling the
+        // window has is known only once it is on its monitor.
+        // (not if that is off the screen now: a monitor unplugged)
+        let put = self.config.kpa_window_px.filter(|p| self.kpa_settle > 0 && platform::window_place_visible(p[0], p[1]));
+        if let Some([x, y]) = put {
+            let k = ctx.pixels_per_point();
+            builder = builder.with_position([x / k, y / k]);
+        }
+        let mut place: Option<[f32; 2]> = None;
+        let mut height = self.kpa_height;
+        let mut on_top = self.config.kpa_on_top;
+        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("kpa500_window"), builder, |ctx, class| {
+            if ctx.input(|i| i.viewport().close_requested()) {
+                open = false;
+            }
+            let k = ctx.pixels_per_point();
+            place = ctx.input(|i| {
+                let v = i.viewport();
+                (v.minimized != Some(true)).then_some(v.outer_rect).flatten().map(|r| [(r.min.x * k).round(), (r.min.y * k).round()])
+            });
+            if let (Some(want), Some(is)) = (put, place) {
+                if want != is {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(want[0] / k, want[1] / k)));
+                }
+            }
+            let body = |ui: &mut egui::Ui| {
+                ui.set_width(KPA_W - 16.0);
+                ui.horizontal(|ui| {
+                    let button = |text: &str, lit: bool, color: egui::Color32| {
+                        let t = egui::RichText::new(text).size(16.0).strong();
+                        let b = egui::Button::new(if lit { t.color(egui::Color32::BLACK) } else { t });
+                        (if lit { b.fill(color) } else { b }).min_size(egui::vec2(80.0, 32.0))
+                    };
+                    let may = !self.config.remote_on || self.remote_may_tx(false);
+                    if ui
+                        .add_enabled(v.on && v.fault == 0 && may, button("OPER", v.on && v.operate, green))
+                        .on_hover_text("Goes to operate once the radio is receiving")
+                        .on_disabled_hover_text(if !may {
+                            "The shack PC does not let the remote transmit (its Setup)"
+                        } else if v.fault != 0 {
+                            "Clear the fault first"
+                        } else {
+                            "The amplifier does not answer"
+                        })
+                        .clicked()
+                    {
+                        ask = Some(kpa500::Ask::Operate);
+                    }
+                    if ui.add_enabled(v.on, button("STBY", v.on && !v.operate, amber)).on_hover_text("At once").clicked() {
+                        ask = Some(kpa500::Ask::Standby);
+                    }
+                    if v.fault != 0 && ui.add(button("CLEAR", false, red)).on_hover_text("Clear the fault").clicked() {
+                        ask = Some(kpa500::Ask::ClearFault);
+                    }
+                    if v.can_power {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let text = egui::RichText::new(if v.on { "OFF" } else { "ON" }).size(14.0);
+                            let b = egui::Button::new(text).min_size(egui::vec2(46.0, 32.0));
+                            let r = ui.add_enabled(v.on || (v.may_on && may), b);
+                            let r = r.on_hover_text(if v.on {
+                                "Turns the amplifier off: standby at once, then off when nothing is transmitted"
+                            } else {
+                                "Turns the amplifier on"
+                            });
+                            let r = r.on_disabled_hover_text(if v.may_on {
+                                "The shack PC does not let the remote transmit (its Setup)"
+                            } else {
+                                "The amplifier does not answer: its rear switch has to be on"
+                            });
+                            if r.clicked() {
+                                ask = Some(if v.on { kpa500::Ask::PowerOff } else { kpa500::Ask::PowerOn });
+                            }
+                        });
+                    }
+                });
+                ui.add_space(6.0);
+                if v.fault != 0 {
+                    ui.label(
+                        egui::RichText::new(format!("FAULT {:02}: the amplifier's own display says what it is", v.fault))
+                            .color(red)
+                            .strong(),
+                    );
+                }
+                kpa_power_bar(ui, v.on.then_some(v.watts as f32));
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    let swr = if v.swr >= 1.0 { format!("{:.1}", v.swr) } else { "--".into() };
+                    let swr = egui::RichText::new(format!("SWR {}", swr)).strong();
+                    ui.label(if v.swr >= 2.0 { swr.color(red) } else { swr });
+                    ui.separator();
+                    ui.label(v.temp_c.map_or("-- \u{b0}C".into(), |t| format!("{} \u{b0}C", t)));
+                    ui.separator();
+                    ui.label(if v.on { format!("{:.1} V  {:.1} A", v.volts, v.amps) } else { "-- V  -- A".into() });
+                    ui.separator();
+                    ui.label(comms::band_name_of(v.band).unwrap_or("--"));
+                });
+                if !v.note.is_empty() {
+                    ui.label(egui::RichText::new(&v.note).color(amber));
+                }
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(KPA_W - 120.0);
+                        ui.add(egui::Label::new(egui::RichText::new(&v.status).small().weak()).wrap());
+                    });
+                    {
+                        // (over a main window that stays on top it has to as well)
+                        let forced = self.config.stay_on_top;
+                        let mut shown = on_top || forced;
+                        let r = ui.add_enabled(!forced, egui::Checkbox::new(&mut shown, egui::RichText::new("Stay on top").small()));
+                        if r.on_disabled_hover_text("The main window's Stay on Top is on, so this one is too").changed() {
+                            on_top = shown;
+                        }
+                    }
+                });
+                height = ui.cursor().top() - ui.max_rect().top() - ui.spacing().item_spacing.y;
+            };
+            if class == egui::ViewportClass::Immediate {
+                egui::CentralPanel::default().show(ctx, body);
+            } else {
+                // Backend without multi-window support: a panel in the main window
+                egui::Window::new(title).id(egui::Id::new("kpa500_window")).open(&mut open).collapsible(false).resizable(false).show(ctx, body);
+            }
+        });
+        // As tall as what is in it (a fault or a note adds a line)
+        let height = (height + 16.0).ceil();
+        if (height - self.kpa_height).abs() > 1.0 {
+            self.kpa_height = height;
+            ctx.request_repaint();
+        }
+        if self.kpa_settle > 0 {
+            self.kpa_settle -= 1;
+            ctx.request_repaint();
+        } else if place.is_some() {
+            self.config.kpa_window_px = place;
+        }
+        if !open || on_top != self.config.kpa_on_top {
+            self.config.kpa_on_top = on_top;
+            self.config.save();
+        }
+        if !open {
+            self.kpa_settle = KPA_SETTLE;
+        }
+        if let Some(a) = ask {
+            self.kpa_ask(a);
+        }
+        self.kpa_open &= open;
+    }
+
+    /// Every window of this program to the top left of the main screen, a little apart
+    fn gather_windows(&mut self, ctx: &egui::Context) {
+        let at = |x: f32, y: f32| egui::ViewportCommand::OuterPosition(egui::pos2(x, y));
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, at(40.0, 40.0));
+        ctx.send_viewport_cmd_to(egui::ViewportId::from_hash_of("wr9r_station_window"), at(120.0, 120.0));
+        ctx.send_viewport_cmd_to(egui::ViewportId::from_hash_of("kpa500_window"), at(200.0, 200.0));
+        (self.config.window_x, self.config.window_y) = (40.0, 40.0);
+        let k = ctx.pixels_per_point();
+        self.config.kpa_window_px = Some([200.0 * k, 200.0 * k]);
+        self.config.save();
+    }
+
+    /// Setup: the KPA500's COM port
+    fn kpa_setup(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("Amplifier: Elecraft KPA500 (serial, optional)").strong());
+        let weak = |s: &str| egui::RichText::new(s).small().weak();
+        if self.config.remote_on {
+            ui.label(weak("The amplifier is the shack PC's: the AMP button shows it when it has one."));
+            return;
+        }
+        if ui
+            .checkbox(&mut self.config.kpa_used, "Use with this rig")
+            .on_hover_text("Each saved rig has its own: tick it for the rig the KPA500 is connected to")
+            .changed()
+        {
+            self.config.save();
+        }
+        if !self.config.kpa_used {
+            ui.label(weak("Off: no AMP button, no drive limit, and its COM port is left alone."));
+            return;
+        }
+        ui.label(weak(
+            "A USB serial cable from this PC to the amplifier's RS232 PC jack (not XCVR). The radio keys it \
+             and sets its band as before. Each saved rig has its own setting.",
+        ));
+        ui.horizontal(|ui| {
+            ui.label("COM port:");
+            let was = self.config.kpa_port.clone();
+            egui::ComboBox::from_id_salt("kpa_port_combo")
+                .selected_text(if was.is_empty() { "None" } else { &was })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.config.kpa_port, String::new(), "None");
+                    for p in self.available_ports.iter().filter(|p| **p != self.config.comm_port) {
+                        ui.selectable_value(&mut self.config.kpa_port, p.clone(), p);
+                    }
+                });
+            if ui.button("Rescan").clicked() {
+                self.available_ports =
+                    serialport::available_ports().unwrap_or_default().into_iter().map(|p| p.port_name).collect();
+            }
+            let was_rate = self.config.kpa_rate;
+            egui::ComboBox::from_id_salt("kpa_rate_combo")
+                .width(64.0)
+                .selected_text(was_rate.to_string())
+                .show_ui(ui, |ui| {
+                    for r in kpa500::RATES {
+                        ui.selectable_value(&mut self.config.kpa_rate, r, r.to_string());
+                    }
+                })
+                .response
+                .on_hover_text("As its menu has it for the PC port: 38400 unless it was changed");
+            if was != self.config.kpa_port || was_rate != self.config.kpa_rate {
+                self.config.save();
+                self.kpa_port();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Most drive in OPER:");
+            let r = ui.add(egui::DragValue::new(&mut self.config.kpa_drive).range(1.0..=60.0).speed(0.2).suffix(" W"));
+            if r.changed() {
+                self.config.save();
+            }
+            r.on_hover_text(
+                "While the KPA500 is in OPER, or about to go there, no power above this reaches the \
+                 radio from anywhere (this PC, Hamlib, the laptop). A higher power is lowered to it \
+                 before OPER. Turned above it at the radio's own knob: the amplifier goes to STBY.",
+            );
+        });
+        if self.kpa.is_set_up() {
+            let v = self.kpa.view();
+            let color = if v.on { egui::Color32::from_rgb(60, 190, 110) } else { egui::Color32::from_rgb(230, 170, 40) };
+            status_line(ui, color, if v.status.is_empty() { "Looking for it..." } else { &v.status });
+        } else if !self.config.kpa_port.is_empty() {
+            ui.label(weak("That is the radio's COM port: pick the amplifier's."));
+        }
+    }
+
+    /// At the remote: the station window shows the base's antenna switch and KAT500, and what
+    /// is clicked there goes to the base as a request.
+    fn station_at_remote(&mut self) {
+        let connected = self.link.is_connected();
+        let may_tx = self.remote_may_tx(false);
+        let (asks, tune) = self.station.at_remote(self.link.station(), connected, may_tx);
+        match tune {
+            Some(true) if may_tx => self.kat_asked = Some(Instant::now()),
+            Some(_) => self.kat_asked = None,
+            None => {}
+        }
+        self.link.ask(asks, tune.filter(|on| !on || may_tx));
+        // The base stops the KAT500 unless it keeps hearing that we are here
+        let asked = self.kat_asked.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+        if connected && (asked || self.link.info().is_some_and(|i| i.kat_tune)) {
+            self.link.kat_going();
+            self.egui_ctx.request_repaint_after(Duration::from_millis(200));
+        }
+    }
+
+    fn remote_frame(&mut self) {
+        // The feed goes on while the speaker is muted
+        // Never the speaker into the cable: VARA and WSJT-X would hear everything twice. Windows
+        // may have made the cable its default output, so that is looked up now and then.
+        if (self.config.remote_on || self.app_audio_on()) && self.default_out.1.is_none_or(|t| t.elapsed() > Duration::from_secs(3)) {
+            self.default_out = (audio::default_output(), Some(Instant::now()));
+        }
+        let c = &self.config;
+        let plays_on = if c.remote_speaker.is_empty() { &self.default_out.0 } else { &c.remote_speaker };
+        self.speaker_is_cable = !c.remote_feed.is_empty() && audio::into_cable(plays_on, &c.remote_feed, &c.remote_programs);
+        let monitor_is_cable = audio::into_cable(plays_on, &c.remote_feed, &c.remote_programs);
+        self.speaker.set((c.remote_on && !c.remote_mute && !self.speaker_is_cable).then_some(c.remote_speaker.as_str()));
+        self.feed.set(Some(c.remote_feed.as_str()).filter(|d| c.remote_on && !d.is_empty()));
+        // (the ear hears loudness in steps of ratio, not of amount)
+        // (silent while talking: the microphone would hear it)
+        let talking = self.talks();
+        let c = &self.config;
+        self.speaker.player.lock().unwrap().volume =
+            if c.remote_on && talking { 0.0 } else { c.remote_volume * c.remote_volume };
+        // (its own level: neither the volume nor Mute touches it)
+        let monitors = c.remote_on && c.remote_monitor > 0.0 && !c.remote_programs.is_empty() && !monitor_is_cable;
+        self.monitor.set(monitors.then_some(c.remote_speaker.as_str()));
+        self.monitor.player.lock().unwrap().volume = c.remote_monitor * c.remote_monitor;
+        let out = Some(c.radio_sound_out.as_str())
+            .filter(|d| !c.remote_on && !d.is_empty() && ((c.share_tx && self.base.peer().is_some()) || self.app_audio_on()));
+        self.radio_out.set(out);
+        self.app_audio_frame();
+        if self.config.remote_on {
+            self.remote_key();
+            self.station_at_remote();
+            self.wsjtx_frame();
+            self.link.set_logger(self.config.remote_logger.then_some(self.config.n3fjp_port));
+            self.link.set_sound_out(remote::SoundOut {
+                mic: self.config.remote_mic.clone(),
+                mic_gain: self.config.remote_mic_gain,
+                mic_ready: self.voice_mode() && self.remote_may_tx(false) && self.link.info().is_some_and(|i| i.tx_problem.is_empty()),
+                programs: self.config.remote_programs.clone(),
+            });
+            if self.link.is_connected() && self.link.info().is_some_and(|i| self.config.follow_base(&i)) {
+                self.apply_p3_present();
+            }
+            // Minimized, nothing is drawn: no spectrum, meters or LCD over the network, so the
+            // sound has it to itself (they come back with the window)
+            let shown = !self.minimized;
+            self.link.set_wants(remote::Wants {
+                meters: shown && self.config.meters_polled(),
+                lcd: shown && self.config.lcd_shown(),
+                passband: shown && self.config.iq_active(),
+                cw_decode: self.config.cw_decode_enabled,
+                sound: !self.config.remote_mute || !self.config.remote_feed.is_empty(),
+                station: self.station.is_open(),
+                half_span: self.span_hz,
+                on_b: self.tune_target == TuneTarget::B,
+                no_spectrum: !shown || self.config.remote_spectrum == 0,
+                spectrum_ms: 1000 / self.config.remote_spectrum.max(1),
+                sound_rate: self.config.remote_sound_rate,
+            });
+            return;
+        }
+        self.station.at_home();
+        if !self.base.is_running() {
+            return;
+        }
+        let wants = self.base.wants();
+        // The antenna switch and KAT500, for the remote
+        {
+            let st = self.rig_state.lock().unwrap();
+            let rig = station::RigNow {
+                connected: st.connected,
+                tx: st.is_tx,
+                band: rigctl::band_of_hz(st.frequency).or(st.band_a),
+            };
+            drop(st);
+            let asks = self.base.take_asks();
+            if !asks.is_empty() {
+                self.send_cat("TQ;");
+            }
+            let view = self.station.serve(wants.station, asks, rig, || self.base.may_switch());
+            if self.station.is_holding() {
+                let _ = self.serial_tx.send(SerialCmd::Wake);
+            }
+            self.base.set_station(view);
+            if wants.station || self.station.is_serving() {
+                self.egui_ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        }
+        if wants != self.base_wants {
+            self.base_wants = wants;
+            self.sync_display_flags();
+        }
+        let (pan_status, pan_ok) = self.iq.status();
+        let scope = self.config.iq_source == IqSource::Scope;
+        let cw = self.cw_listener.status();
+        self.base.set_info(remote::BaseInfo {
+            radio: self.config.radio,
+            has_2m: self.config.has_2m,
+            pan: match (self.config.iq_active(), scope) {
+                (false, _) => remote::Pan::None,
+                (true, true) => remote::Pan::Scope,
+                (true, false) => remote::Pan::Iq,
+            },
+            pan_rate: 0, // (remote.rs knows it)
+            pan_problem: if self.config.iq_active() && !pan_ok { pan_status } else { String::new() },
+            cw_problem: if !self.cw_from_audio() {
+                String::new()
+            } else if self.config.cw_audio_in.is_empty() {
+                "Choose the radio's sound input in Setup at the base".into()
+            } else if !cw.ok {
+                cw.text
+            } else {
+                String::new()
+            },
+            cw_wpm: cw.heard.wpm.map(|w| w.round() as u32),
+            sound_problem: String::new(), // (remote.rs knows it)
+            sound_in: self.config.cw_audio_in.clone(),
+            may_tx: self.config.share_tx,
+            tx_problem: if self.config.radio_sound_out.is_empty() {
+                "choose \"Sound to the radio\" in Setup at the base".into()
+            } else {
+                self.radio_out.problem()
+            },
+            watchdog_ms: self.config.share_watchdog_ms,
+            logger: (self.config.n3fjp_host.trim().to_string(), self.config.n3fjp_port),
+            keyed: None,
+            trips: 0,
+            trip_why: String::new(), // (these too)
+            wsjtx_problem: String::new(),
+            kat_tune: false,
+            offsets: comms::mode_list().iter().map(|&(name, id)| (id, self.config.iq_offset_in(name))).collect(),
+        });
     }
 
     fn iq_trims(&self) -> iq::Trims {
@@ -682,6 +1908,7 @@ impl ElecraftP3App {
     /// (Re)start the I/Q panadapter with the Setup choices, and show its span.
     fn start_iq(&mut self) {
         let source = match self.config.iq_source {
+            _ if self.config.remote_on => iq::Source::Remote,
             IqSource::Sound => iq::Source::Sound {
                 device: self.config.iq_device.clone(),
                 rate: self.config.iq_rate,
@@ -764,6 +1991,7 @@ impl ElecraftP3App {
             Arc::clone(&self.rig_state),
             self.serial_tx.clone(),
             Arc::clone(&self.running),
+            self.programs.clone(),
         );
     }
 
@@ -772,9 +2000,15 @@ impl ElecraftP3App {
         self.rigctl.stop();
     }
 
+    /// At the remote, N3FJP is the base's. F-keys pressed in it are for the base then: both
+    /// would send the message.
+    fn logger_is_base(&self) -> bool {
+        self.config.remote_on && self.config.remote_logger
+    }
+
     /// (Re)connect the N3FJP API link with the current settings.
     fn start_n3fjp(&mut self) {
-        self.n3fjp.set_fkeys(self.config.cw_n3fjp_fkeys);
+        self.n3fjp.set_fkeys(self.config.cw_n3fjp_fkeys && !self.logger_is_base());
         let host = self.config.n3fjp_host.clone();
         self.n3fjp.start(
             &host,
@@ -1250,6 +2484,19 @@ impl ElecraftP3App {
     /// Setup: link the Xiegu GPA100 over Bluetooth, and choose PTT over Bluetooth
     fn amp_setup(&mut self, ui: &mut egui::Ui) {
         ui.label(egui::RichText::new("Amplifier: Xiegu GPA100 (Bluetooth, optional)").strong());
+        if ui
+            .checkbox(&mut self.config.gpa_used, "Use with this rig")
+            .on_hover_text("Each saved rig has its own: tick it for a QRP rig (the KX3) that drives the GPA100")
+            .changed()
+        {
+            self.config.save();
+        }
+        if !self.config.gpa_used {
+            ui.label(
+                egui::RichText::new("Off: no AMP button, no drive limit, and no Bluetooth connection.").small().weak(),
+            );
+            return;
+        }
         ui.label(
             egui::RichText::new(
                 "With AMP on (next to Antennas), the amp follows VFO A's band. On the amp: \
@@ -1339,6 +2586,17 @@ impl ElecraftP3App {
         }
 
         ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label("Most drive while on:");
+            let r = ui.add(egui::DragValue::new(&mut self.config.gpa_drive).range(0.5..=10.0).speed(0.1).suffix(" W"));
+            if r.changed() {
+                self.config.save();
+            }
+            r.on_hover_text(
+                "While the AMP button is on, no power above this reaches the radio. A higher power \
+                 is lowered to half of it (5 W: 2.5 W).",
+            );
+        });
         if ui
             .checkbox(&mut self.config.amp_ptt_ble, "PTT over Bluetooth (amp keys with TX)")
             .changed()
@@ -1375,6 +2633,704 @@ impl ElecraftP3App {
             });
     }
 
+    /// Setup's rows for a radio at another PC. Returns whether that was turned on or off.
+    fn remote_setup(&mut self, ui: &mut egui::Ui) -> bool {
+        ui.label("The radio is:");
+        let mut on = self.config.remote_on;
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut on, false, "at this PC");
+            ui.radio_value(&mut on, true, "at another PC").on_hover_text(
+                "On your home network, with this program running there and sharing turned on in \
+                 its Setup. Save it as a rig to switch between the two.",
+            );
+        });
+        ui.end_row();
+        let changed = on != self.config.remote_on;
+        if changed {
+            self.cw_stop();
+            self.stop_tune_if_active();
+            self.config.set_remote(on);
+            if on {
+                self.base.stop();
+            } else if self.config.share_enabled {
+                self.start_sharing();
+            }
+            let _ = self.serial_tx.send(SerialCmd::Reconnect(self.config.cat_target()));
+        }
+        if !self.config.remote_on {
+            return changed;
+        }
+        let mut reconnect = false;
+        ui.label("Its address:");
+        ui.horizontal(|ui| {
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut self.config.remote_host).hint_text("192.168.1.20").desired_width(130.0),
+            );
+            r.clone().on_hover_text("As the Setup window there shows it, or that PC's name");
+            reconnect |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            ui.label("Port:");
+            ui.add(egui::DragValue::new(&mut self.config.remote_port).range(1024..=65535));
+        });
+        ui.end_row();
+        ui.label("Password:");
+        let r = ui.add(
+            egui::TextEdit::singleline(&mut self.config.remote_password).password(true).desired_width(130.0),
+        );
+        reconnect |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        ui.end_row();
+        if reconnect {
+            self.config.save();
+            let _ = self.serial_tx.send(SerialCmd::Reconnect(self.config.cat_target()));
+        }
+        if self.out_devices.is_empty() {
+            self.out_devices = audio::output_devices();
+        }
+        let was = (self.config.remote_speaker.clone(), self.config.remote_feed.clone());
+        for (label, none, tip, feed) in [
+            ("Speaker:", "Default output", "Where you hear the radio. Volume and Mute are at the bottom of the window.", false),
+            (
+                "Sound to WSJT-X:",
+                "None",
+                "A second copy at full level for a program on this PC, through a virtual audio cable: \
+                 pick \"CABLE Input\" here, and \"CABLE Output\" as the program's sound input.",
+                true,
+            ),
+        ] {
+            ui.label(label);
+            ui.horizontal(|ui| {
+                let pick = if feed { &mut self.config.remote_feed } else { &mut self.config.remote_speaker };
+                let shown = if pick.is_empty() { none.to_string() } else { pick.clone() };
+                egui::ComboBox::from_id_salt(label)
+                    .width(190.0)
+                    .selected_text(fit_name(ui, &shown))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(pick, String::new(), none);
+                        for d in &self.out_devices {
+                            ui.selectable_value(pick, d.clone(), d);
+                        }
+                    })
+                    .response
+                    .on_hover_text(tip);
+                if !feed && ui.button("Rescan").clicked() {
+                    self.out_devices = audio::output_devices();
+                    self.iq_devices = iq::input_devices();
+                }
+            });
+            ui.end_row();
+        }
+        if self.iq_devices.is_empty() {
+            self.iq_devices = iq::input_devices();
+        }
+        let had = (self.config.remote_mic.clone(), self.config.remote_programs.clone());
+        for (label, none, tip, programs) in [
+            ("Microphone:", "Default input", "For SSB, AM and FM. It is open in those modes, so the bar beside PTT shows its level, but \
+                 nothing is sent unless PTT is on.", false),
+            (
+                "Sound from WSJT-X:",
+                "None",
+                "What a program on this PC sends while it has PTT on. The same virtual cable does: \
+                 pick \"CABLE Output\" here, and \"CABLE Input\" as the program's sound output.",
+                true,
+            ),
+        ] {
+            ui.label(label);
+            let pick = if programs { &mut self.config.remote_programs } else { &mut self.config.remote_mic };
+            let shown = if pick.is_empty() { none.to_string() } else { pick.clone() };
+            egui::ComboBox::from_id_salt(label)
+                .width(190.0)
+                .selected_text(shown)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(pick, String::new(), none);
+                    for d in &self.iq_devices {
+                        ui.selectable_value(pick, d.clone(), d);
+                    }
+                })
+                .response
+                .on_hover_text(tip);
+            ui.end_row();
+        }
+        if had != (self.config.remote_mic.clone(), self.config.remote_programs.clone()) {
+            self.config.save();
+        }
+        if cfg!(windows) {
+            ui.label("");
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("WSJT-X and VARA need a virtual cable:").small().weak());
+                ui.hyperlink_to(egui::RichText::new("get VB-CABLE").small(), "https://vb-audio.com/Cable/");
+            });
+            ui.end_row();
+        }
+        ui.label("N3FJP:");
+        ui.vertical(|ui| {
+            if ui
+                .checkbox(&mut self.config.remote_logger, "The one at the shack PC")
+                .on_hover_text(
+                    "It then answers at 127.0.0.1 on this PC, for this program's N3FJP link and for \
+                     WSJT-X (UDP 2237), as if it ran here. Turn it off to use an N3FJP on this PC.",
+                )
+                .changed()
+            {
+                self.config.save();
+            }
+            let p = self.link.logger_problem();
+            if !p.is_empty() && self.config.remote_logger {
+                ui.label(egui::RichText::new(p).small().color(egui::Color32::from_rgb(230, 170, 40)));
+            }
+        });
+        ui.end_row();
+        ui.label("Spectrum:");
+        let was_spectrum = self.config.remote_spectrum;
+        let name = |n: u32| match n {
+            0 => "Off: sound and control only",
+            1..=3 => "Slow: 2 a second",
+            4..=99 => "Less: 8 a second",
+            _ => "All the shack PC makes",
+        };
+        egui::ComboBox::from_id_salt("remote_spectrum_combo")
+            .width(220.0)
+            .selected_text(name(was_spectrum))
+            .show_ui(ui, |ui| {
+                for n in [100, 8, 2, 0] {
+                    ui.selectable_value(&mut self.config.remote_spectrum, n, name(n));
+                }
+            })
+            .response
+            .on_hover_text(
+                "On a slow or crowded network, fewer pictures leave more room for the sound. With Off, \
+                 the deck shows in place of the panadapter. The sound is the same in every case.",
+            );
+        if was_spectrum != self.config.remote_spectrum {
+            self.config.save();
+        }
+        ui.end_row();
+        ui.label("Sound:");
+        let was_rate = self.config.remote_sound_rate;
+        let rate_name = |n: u32| match n {
+            0 => "Full: as the sound cards run",
+            16_000 => "16 kHz: about a third",
+            _ => "8 kHz: about a sixth, up to 3.6 kHz",
+        };
+        egui::ComboBox::from_id_salt("remote_sound_rate_combo")
+            .width(220.0)
+            .selected_text(rate_name(was_rate))
+            .show_ui(ui, |ui| {
+                for n in [0, 16_000, 8_000] {
+                    ui.selectable_value(&mut self.config.remote_sound_rate, n, rate_name(n));
+                }
+            })
+            .response
+            .on_hover_text(
+                "Both ways. 16 kHz keeps everything up to 7 kHz: voice, CW and the digital modes sound \
+                 the same. 8 kHz keeps up to 3.6 kHz: SSB and digital modes fit, but music and AM sound \
+                 thin. Try your digital program before relying on 8 kHz.",
+            );
+        if was_rate != self.config.remote_sound_rate {
+            self.config.save();
+        }
+        ui.end_row();
+        ui.label("Sidetone:");
+        if ui
+            .checkbox(&mut self.config.remote_sidetone, "Made here, for CW and TUNE")
+            .on_hover_text(
+                "A tone at the radio's pitch and keyer speed, once the radio transmits. Turn it off if \
+                 the radio's own sidetone comes with its sound.",
+            )
+            .changed()
+        {
+            self.config.save();
+        }
+        ui.end_row();
+        if was != (self.config.remote_speaker.clone(), self.config.remote_feed.clone()) {
+            self.config.save();
+        }
+        ui.label("");
+        ui.vertical(|ui| {
+            ui.set_max_width(280.0);
+            let (text, color) = if self.link.is_connected() {
+                let radio = self.link.info().map_or("", |i| i.radio.label());
+                (format!("Connected: {}", radio), egui::Color32::from_rgb(60, 190, 110))
+            } else {
+                (self.rig_state.lock().unwrap().status_msg.clone(), egui::Color32::from_rgb(230, 170, 40))
+            };
+            status_line(ui, color, &text);
+            ui.label(
+                egui::RichText::new(
+                    "WSJT-X and VARA here: rig Hamlib NET rigctl at 127.0.0.1, port and switch at the \
+                     right; PTT by CAT.",
+                )
+                .small()
+                .weak(),
+            );
+        });
+        ui.end_row();
+        changed
+    }
+
+    /// The remote's volume and mute, in the status row.
+    fn sound_controls(&mut self, ui: &mut egui::Ui) {
+        ui.separator();
+        let r = ui.add(egui::Button::new(egui::RichText::new("Mute").small()).selected(self.config.remote_mute).small());
+        let tip = if self.config.remote_on {
+            "The radio's sound on this PC's speaker. WSJT-X still gets it while muted."
+        } else {
+            "The radio's sound on this PC (Setup: Sound to this PC)"
+        };
+        if r.on_hover_text(tip).clicked() {
+            self.config.remote_mute = !self.config.remote_mute;
+            self.config.save();
+        }
+        ui.scope(|ui| {
+            ui.spacing_mut().slider_width = 110.0;
+            let r = ui
+                .add(egui::Slider::new(&mut self.config.remote_volume, 0.0..=1.0).show_value(false))
+                .on_hover_text("Volume of the radio's sound on this PC");
+            if r.drag_stopped() || r.lost_focus() {
+                self.config.save();
+            }
+        });
+        // (one thing at a time: the row is full)
+        if let Some(p) = self.sound_problem().filter(|_| self.link.note().is_none()) {
+            ui.label(egui::RichText::new(format!("⚠ {}", p)).small().color(egui::Color32::from_rgb(230, 170, 40)));
+        }
+    }
+
+    /// Why the remote has no sound, when it should have.
+    fn sound_problem(&self) -> Option<String> {
+        if !self.link.is_connected() {
+            return None; // (the status says so already)
+        }
+        let base = self.link.info()?.sound_problem;
+        let wanted = !self.config.remote_mute || !self.config.remote_feed.is_empty();
+        if self.speaker_is_cable && !self.config.remote_mute {
+            return Some(
+                if self.config.remote_speaker.is_empty() {
+                    "Windows' default speaker is the cable: pick your own Speaker in Setup"
+                } else {
+                    "Speaker is set to the cable: pick your own in Setup"
+                }
+                .to_string(),
+            );
+        }
+        [base, self.speaker.problem(), self.feed.problem()]
+            .into_iter()
+            .find(|p| !p.is_empty())
+            .or_else(|| (!self.link.hears()).then(|| "waiting for sound".to_string()))
+            .filter(|_| wanted)
+    }
+
+    /// Setup: share this PC's radio with a remote.
+    fn share_setup(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("Remote: use this radio from another PC (optional)").strong());
+        ui.label(
+            egui::RichText::new(
+                "For a laptop on your home network running this program, with \"at another PC\" \
+                 chosen in its Setup. One at a time.",
+            )
+            .small()
+            .weak(),
+        );
+        ui.add_space(4.0);
+        let mut on = self.base.is_running();
+        let mut restart = false;
+        ui.horizontal(|ui| {
+            ui.label("Password:");
+            ui.add(egui::TextEdit::singleline(&mut self.config.share_password).password(true).desired_width(120.0))
+                .on_hover_text("Any words you like; the same at both ends. It is kept in the settings file.");
+            ui.label("Port:");
+            ui.add(egui::DragValue::new(&mut self.config.share_port).range(1024..=65535));
+            if on && ui.button("Apply").clicked() {
+                restart = true;
+            }
+        });
+        if ui.checkbox(&mut on, "Share this radio").changed() || restart {
+            if on {
+                self.start_sharing();
+            } else {
+                self.base.stop();
+            }
+            self.config.share_enabled = self.base.is_running();
+            self.config.save();
+        }
+        ui.horizontal(|ui| {
+            if ui
+                .checkbox(&mut self.config.share_tx, "The remote may transmit")
+                .on_hover_text("Off: it can tune and listen only")
+                .changed()
+            {
+                self.config.save();
+            }
+            let r = ui
+                .add_enabled(
+                    self.config.share_tx,
+                    egui::DragValue::new(&mut self.config.share_watchdog_ms).range(300..=1000).speed(10).suffix(" ms"),
+                )
+                .on_hover_text(
+                    "Watchdog: when nothing is heard from the remote for this long while it transmits, \
+                     the radio goes back to receive and stays there until it is keyed again. Longer \
+                     for a poor Wi-Fi.",
+                );
+            if r.drag_stopped() || r.lost_focus() {
+                self.config.save();
+            }
+        });
+        ui.label(
+            egui::RichText::new("The remote hears \"Sound from the radio\" and talks through \"Sound to the radio\", both under Radio and video, at left.")
+                .small()
+                .weak(),
+        );
+        if self.base.is_running() {
+            let c = &self.config;
+            let missing = match (c.cw_audio_in.is_empty(), c.share_tx && c.radio_sound_out.is_empty()) {
+                (true, true) => "No sound is picked: the remote hears nothing, and sends only TUNE and CW",
+                (true, false) => "No sound from the radio is picked: the remote hears nothing",
+                (false, true) => "No sound to the radio is picked: the remote sends only TUNE and CW",
+                (false, false) => "",
+            };
+            if !missing.is_empty() {
+                ui.label(egui::RichText::new(format!("\u{26a0} {}", missing)).small().color(egui::Color32::from_rgb(230, 150, 40)));
+            }
+        }
+        let (status, ok) = self.base.status();
+        let color = if ok { egui::Color32::from_rgb(60, 190, 110) } else { egui::Color32::from_rgb(230, 70, 70) };
+        if self.base.is_running() {
+            let at = remote::my_address().map_or(String::new(), |ip| format!("   |   this PC is {}", ip));
+            status_line(ui, color, &format!("{}{}", status, at));
+        } else if !status.is_empty() {
+            status_line(ui, color, &status);
+        }
+    }
+
+    /// The App Audio Interface is in use here (at the shack)
+    fn app_audio_on(&self) -> bool {
+        !self.config.remote_on && !self.config.app_sound_to.is_empty()
+    }
+
+    /// What is wrong with the App Audio Interface's settings ("" = nothing)
+    fn app_audio_problem(&self) -> String {
+        let c = &self.config;
+        if c.app_sound_to == c.radio_sound_out || c.app_sound_from == c.cw_audio_in {
+            "the apps and the radio have the same sound device in Setup: apps get the cable".into()
+        } else if c.cw_audio_in.is_empty() {
+            "choose \"Sound from the radio\" in Setup".into()
+        } else if c.radio_sound_out.is_empty() {
+            "choose \"Sound to the radio\" in Setup".into()
+        } else if c.app_sound_from.is_empty() {
+            "choose \"Sound from apps\" in Setup".into()
+        } else {
+            let job = |j: &Option<(String, remote::SoundJob)>| j.as_ref().map_or(String::new(), |j| j.1.problem());
+            [self.radio_out.problem(), self.app_out.problem(), job(&self.app_radio_in), job(&self.app_in)]
+                .into_iter()
+                .find(|p| !p.is_empty())
+                .unwrap_or_default()
+        }
+    }
+
+    /// Why the radio would not send a program's sound now ("" = it would). PTT goes with the
+    /// radio's input: the line or rear input is for programs, the mic for its own PTT.
+    fn app_tx_refused(&self) -> String {
+        let source = self.rig_state.lock().unwrap().tx_sound;
+        match (self.config.radio, source) {
+            (Radio::K3 | Radio::KX3, _) if self.config.mic_line_in == Some(false) => {
+                format!("the {} is in MIC, click it to LINE", self.config.radio.label())
+            }
+            (Radio::FT891, Some(0)) if !self.config.app_on_mic => "the FT-891 is in MIC, click it to REAR".into(),
+            (Radio::FT710, Some(0)) => "the FT-710's MOD SOURCE is MIC, set it to AUTO".into(),
+            (Radio::FT710, Some(2)) => "the FT-710's MOD SOURCE is REAR, set it to AUTO".into(),
+            _ => String::new(),
+        }
+    }
+
+    /// At the shack: carry the sound between the radio and the apps' cable
+    fn app_audio_frame(&mut self) {
+        if !self.app_audio_on() {
+            self.programs.set(false, "");
+            self.app_out.set(None);
+            self.app_radio_in = None;
+            self.app_in = None;
+            return;
+        }
+        let c = &self.config;
+        // (never a loop: the cable is not the radio)
+        let loops = c.app_sound_to == c.radio_sound_out || c.app_sound_from == c.cw_audio_in;
+        self.app_out.set((!loops).then_some(c.app_sound_to.as_str()));
+        let reads = |was: &mut Option<(String, remote::SoundJob)>, device: &str, start: &dyn Fn(&str) -> remote::SoundJob| {
+            if loops || device.is_empty() {
+                *was = None;
+            } else if was.as_ref().is_none_or(|(d, _)| d != device) {
+                *was = None; // (closed before the next is opened)
+                *was = Some((device.to_string(), start(device)));
+            }
+        };
+        let player = &self.app_out.player;
+        reads(&mut self.app_radio_in, &c.cw_audio_in, &|d| {
+            let player = Arc::clone(player);
+            player.lock().unwrap().least(programs::WAIT);
+            remote::SoundJob::start(d, move |block, rate| player.lock().unwrap().push(block.iter().copied(), rate))
+        });
+        let p = &self.programs;
+        reads(&mut self.app_in, &c.app_sound_from, &|d| {
+            let p = p.clone();
+            remote::SoundJob::start(d, move |block, rate| p.sound(block, rate))
+        });
+        let refuse = match self.app_audio_problem() {
+            p if p.is_empty() => self.app_tx_refused(),
+            p => p,
+        };
+        self.programs.set(true, &refuse);
+    }
+
+    /// At the shack: how the apps are connected, piece by piece
+    fn app_audio_row(&mut self, ui: &mut egui::Ui) {
+        let amber = egui::Color32::from_rgb(230, 170, 40);
+        let green = egui::Color32::from_rgb(60, 190, 110);
+        let small = |t: String| egui::RichText::new(t).small();
+        let v = self.programs.view();
+        ui.horizontal(|ui| {
+            ui.label(small("Apps:".into()).strong())
+                .on_hover_text("App Audio Interface (Setup): WSJT-X, VARA and the like, through the cable");
+            let clients = self.rigctl.client_count();
+            if !self.rigctl.is_running() {
+                ui.label(small("Hamlib server is off (Setup)".into()).color(amber));
+            } else if clients == 0 {
+                ui.label(small(format!("no app on Hamlib :{}", self.config.hamlib_port)).color(amber));
+            } else {
+                ui.label(small(format!("{} on Hamlib", clients)).color(green));
+            }
+            ui.separator();
+            ui.label(small("receive".into())).on_hover_text("The radio's sound going into the cable");
+            let peak = self.app_out.player.lock().unwrap().peak;
+            Self::level_bar(ui, peak, 70.0);
+            ui.separator();
+            ui.label(small("send".into())).on_hover_text(
+                "What is heard at the cable's other end. In receive that is the radio's sound coming \
+                 round: it shows that the cable works. While an app has PTT on it is the app's own \
+                 sound, going to the radio.",
+            );
+            Self::level_bar(ui, v.level, 70.0);
+            if v.keyed {
+                ui.label(small("PTT on, sending".into()).color(widgets::TX_COLOR));
+            } else {
+                ui.label(small("PTT off".into()).weak());
+            }
+            // In receive what goes into the cable must come out of it
+            if v.keyed || v.level > 0.001 || peak < 0.003 {
+                self.app_silent = None;
+            }
+            let silent = !v.keyed && peak >= 0.003 && v.level <= 0.001;
+            let dead = silent && self.app_silent.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(4);
+            let elecraft = !self.config.radio.is_yaesu();
+            let said = if dead {
+                "sound goes into the cable but none comes out: restart Windows, or reinstall the cable".into()
+            } else if !v.note.is_empty() {
+                v.note
+            } else if !v.refuse.is_empty() {
+                format!("apps cannot transmit: {}", v.refuse)
+            } else if elecraft && self.config.mic_line_in.is_none() {
+                "MIC / LINE not known: click it to LINE for apps".into()
+            } else {
+                return;
+            };
+            ui.separator();
+            ui.label(small(format!("\u{26a0} {}", said)).color(amber));
+        });
+    }
+
+    /// Setup: the App Audio Interface
+    fn app_audio_setup(&mut self, ui: &mut egui::Ui) {
+        if self.out_devices.is_empty() {
+            self.out_devices = audio::output_devices();
+        }
+        let was = (self.config.app_sound_to.clone(), self.config.app_sound_from.clone(), self.config.app_on_mic);
+        ui.label(egui::RichText::new("App Audio Interface").strong());
+        ui.label(egui::RichText::new("for WSJT-X, VARA, fldigi...").small().weak()).on_hover_text(
+            "The apps stay on a virtual cable whatever rig is in use; Radio Head carries the sound \
+             to and from the radio's own sound devices, above. With None the apps use those devices \
+             themselves, as before.",
+        );
+        ui.end_row();
+        ui.label("Sound to apps:");
+        ui.horizontal(|ui| {
+            let none = "None (apps use the radio's)";
+            egui::ComboBox::from_id_salt("app_to_combo")
+                .width(190.0)
+                .selected_text(fit_name(ui, if was.0.is_empty() { none } else { &was.0 }))
+                .show_ui(ui, |ui| {
+                    let pick = &mut self.config.app_sound_to;
+                    ui.selectable_value(pick, String::new(), none);
+                    for d in self.out_devices.iter().filter(|d| **d != self.config.radio_sound_out) {
+                        ui.selectable_value(pick, d.clone(), d);
+                    }
+                })
+                .response
+                .on_hover_text("The output that the apps hear: with VB-CABLE, CABLE Input");
+            if ui.button("Rescan").clicked() {
+                self.out_devices = audio::output_devices();
+                self.iq_devices = iq::input_devices();
+            }
+        });
+        ui.end_row();
+        if self.config.app_sound_to != was.0 {
+            // The other end goes with it
+            if self.iq_devices.is_empty() {
+                self.iq_devices = iq::input_devices();
+            }
+            if self.config.app_sound_to.is_empty() {
+                self.config.app_sound_from.clear();
+            } else if let Some(d) = programs::other_end(&self.config.app_sound_to, &self.iq_devices) {
+                self.config.app_sound_from = d;
+            }
+        }
+        if !self.config.app_sound_to.is_empty() {
+            if self.iq_devices.is_empty() {
+                self.iq_devices = iq::input_devices();
+            }
+            ui.label("Sound from apps:");
+            let shown = if self.config.app_sound_from.is_empty() { "None" } else { &self.config.app_sound_from }.to_string();
+            egui::ComboBox::from_id_salt("app_from_combo")
+                .width(190.0)
+                .selected_text(fit_name(ui, &shown))
+                .show_ui(ui, |ui| {
+                    let pick = &mut self.config.app_sound_from;
+                    ui.selectable_value(pick, String::new(), "None");
+                    for d in self.iq_devices.iter().filter(|d| **d != self.config.cw_audio_in) {
+                        ui.selectable_value(pick, d.clone(), d);
+                    }
+                })
+                .response
+                .on_hover_text("The input at which the apps are heard: with VB-CABLE, CABLE Output. It goes to the radio only while an app has PTT on.");
+            ui.end_row();
+            if self.config.radio == Radio::FT891 {
+                ui.label("");
+                ui.checkbox(&mut self.config.app_on_mic, "FT-891: the interface is on the mic jack").on_hover_text(
+                    "Off: apps may transmit only with the radio on REAR, where a SignaLink or DigiRig \
+                     is on the RTTY/DATA jack",
+                );
+                ui.end_row();
+            }
+        }
+        ui.label("");
+        ui.vertical(|ui| {
+            if self.config.app_sound_to.is_empty() {
+                ui.hyperlink_to(egui::RichText::new("get VB-CABLE").small(), "https://vb-audio.com/Cable/");
+            } else {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "In every app: input {}, output {}, radio and PTT by Hamlib NET rigctl 127.0.0.1:{}",
+                        self.config.app_sound_from, self.config.app_sound_to, self.config.hamlib_port
+                    ))
+                    .small()
+                    .weak(),
+                );
+            }
+        });
+        ui.end_row();
+        if was != (self.config.app_sound_to.clone(), self.config.app_sound_from.clone(), self.config.app_on_mic) {
+            self.config.save();
+        }
+    }
+
+    /// At the shack: play "Sound from the radio" on this PC's speaker, always: what the radio
+    /// puts out while it transmits (its sidetone, MON) is its own business, and QSK needs it
+    fn pc_speaker_frame(&mut self) {
+        let c = &self.config;
+        let on = !c.remote_on
+            && !c.pc_speaker.is_empty()
+            && !c.cw_audio_in.is_empty()
+            // never back into the radio, nor into the apps' cable
+            && c.pc_speaker != c.radio_sound_out
+            && (c.app_sound_to.is_empty()
+                || !audio::into_cable(
+                    if c.pc_speaker == DEFAULT_SPEAKER { &self.default_out.0 } else { &c.pc_speaker },
+                    &c.app_sound_to,
+                    &c.app_sound_from,
+                ));
+        if !on {
+            self.pc_out.set(None);
+            self.pc_in = None;
+            return;
+        }
+        let speaker = if c.pc_speaker == DEFAULT_SPEAKER { String::new() } else { c.pc_speaker.clone() };
+        self.pc_out.set(Some(&speaker));
+        let input = c.cw_audio_in.clone();
+        if self.pc_in.as_ref().is_none_or(|(d, _)| *d != input) {
+            let player = Arc::clone(&self.pc_out.player);
+            let job = remote::SoundJob::start(&input, move |block, rate| {
+                player.lock().unwrap().push(block.iter().copied(), rate);
+            });
+            self.pc_in = Some((input, job));
+        }
+        let volume = if self.config.remote_mute { 0.0 } else { self.config.remote_volume };
+        self.pc_out.player.lock().unwrap().volume = volume;
+    }
+
+    /// Setup: where the radio's sound is played on this PC
+    fn pc_speaker_pick(&mut self, ui: &mut egui::Ui) {
+        if self.out_devices.is_empty() {
+            self.out_devices = audio::output_devices();
+        }
+        let none = "None (not played here)";
+        let was = self.config.pc_speaker.clone();
+        let shown = match was.as_str() {
+            "" => none,
+            DEFAULT_SPEAKER => "This PC's default output",
+            d => d,
+        }
+        .to_string();
+        egui::ComboBox::from_id_salt("pc_speaker_combo")
+            .width(190.0)
+            .selected_text(fit_name(ui, &shown))
+            .show_ui(ui, |ui| {
+                let pick = &mut self.config.pc_speaker;
+                ui.selectable_value(pick, String::new(), none);
+                ui.selectable_value(pick, DEFAULT_SPEAKER.to_string(), "This PC's default output");
+                for d in self.out_devices.iter().filter(|d| **d != self.config.radio_sound_out) {
+                    ui.selectable_value(pick, d.clone(), d);
+                }
+            })
+            .response
+            .on_hover_text(
+                "Plays \"Sound from the radio\" on this PC's speaker or headphones, in transmit too: \
+                 the radio's sidetone and MON come through as it puts them out. Volume and Mute: in the bottom bar. Never the output that feeds the radio.",
+            );
+        if was != self.config.pc_speaker {
+            self.config.save();
+        }
+        let p = self.pc_out.problem();
+        if !p.is_empty() && !self.config.pc_speaker.is_empty() {
+            ui.label(egui::RichText::new(format!("\u{26a0} {}", p)).small().color(egui::Color32::from_rgb(230, 150, 40)));
+        }
+    }
+
+    /// The sound output that feeds the radio (the remote's voice, its programs)
+    fn radio_out_pick(&mut self, ui: &mut egui::Ui) {
+        if self.out_devices.is_empty() {
+            self.out_devices = audio::output_devices();
+        }
+        ui.horizontal(|ui| {
+            let none = "None (TUNE and CW only)";
+            let was = self.config.radio_sound_out.clone();
+            egui::ComboBox::from_id_salt("radio_out_combo")
+                .width(190.0)
+                .selected_text(fit_name(ui, if was.is_empty() { none } else { &was }))
+                .show_ui(ui, |ui| {
+                    let pick = &mut self.config.radio_sound_out;
+                    ui.selectable_value(pick, String::new(), none);
+                    for d in &self.out_devices {
+                        ui.selectable_value(pick, d.clone(), d);
+                    }
+                })
+                .response
+                .on_hover_text(
+                    "The sound output that feeds the radio, for the remote's voice and WSJT-X. FT-710: \
+                     its USB cable brings one, usually \"USB Audio CODEC\". Use the same one as \
+                     WSJT-X does on this PC. Its level is set in Windows' sound settings.",
+                );
+            if was != self.config.radio_sound_out {
+                self.config.save();
+            }
+        });
+    }
+
     /// Setup window: radio serial port, video source and the optional Hamlib server.
     fn show_setup_window(&mut self, ctx: &egui::Context) {
         if !self.setup_open {
@@ -1402,8 +3358,13 @@ impl ElecraftP3App {
                         ui.label(egui::RichText::new("Radio and video").strong());
                         egui::Grid::new("setup_radio_grid")
                             .num_columns(2)
+                            .max_col_width(SETUP_COL_W)
                             .spacing([10.0, 6.0])
                             .show(ui, |ui| {
+                                p3_changed |= self.remote_setup(ui);
+                                if self.config.remote_on {
+                                    return;
+                                }
                                 ui.label("Radio:");
                                 let before = self.config.radio;
                                 let mut radio = before;
@@ -1675,7 +3636,7 @@ impl ElecraftP3App {
                                         };
                                         egui::ComboBox::from_id_salt("iq_dev_combo")
                                             .width(190.0)
-                                            .selected_text(shown)
+                                            .selected_text(fit_name(ui, &shown))
                                             .show_ui(ui, |ui| {
                                                 ui.selectable_value(
                                                     &mut self.config.iq_device,
@@ -1876,7 +3837,7 @@ impl ElecraftP3App {
                                     ui.end_row();
 
                                     ui.label("rigctld port:");
-                                    ui.horizontal(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
                                         ui.add(
                                             egui::DragValue::new(&mut self.config.rigctld_port)
                                                 .range(1024..=65535),
@@ -1940,6 +3901,7 @@ impl ElecraftP3App {
                                 self.cw_decode_setup(ui);
                             });
                         ui.add_space(4.0);
+                        ui.horizontal(|ui| {
                         if ui.button("Apply & Save").clicked() {
                             self.config.save();
                             if self.config.iq_active() {
@@ -1951,6 +3913,17 @@ impl ElecraftP3App {
                                 .serial_tx
                                 .send(SerialCmd::Reconnect(self.config.cat_target()));
                         }
+                        if ui
+                            .button("Gather windows")
+                            .on_hover_text(
+                                "Brings this window, Antennas and the KPA500 window to the top left of the \
+                                 main screen: for when one is lost on a screen no longer there.",
+                            )
+                            .clicked()
+                        {
+                            self.gather_windows(ctx);
+                        }
+                        });
 
                         // N3FJP under Radio and video; narrow, so its text (and the
                         // separator) cannot widen the window
@@ -2059,6 +4032,12 @@ impl ElecraftP3App {
                     ui.add_space(8.0);
                     let right = ui.vertical(|ui| {
                         ui.set_max_width(400.0);
+                        if !self.config.remote_on {
+                            self.share_setup(ui);
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.add_space(4.0);
+                        }
                         // ---- Hamlib-compatible network server ----
                         ui.label(egui::RichText::new("Hamlib network server (optional)").strong());
                         ui.label(
@@ -2161,6 +4140,8 @@ impl ElecraftP3App {
                         ui.add_space(4.0);
                         ui.separator();
                         ui.add_space(4.0);
+                        self.kpa_setup(ui);
+                        ui.add_space(8.0);
                         self.amp_setup(ui);
                     });
                     let top = right.response.rect.top();
@@ -2202,11 +4183,11 @@ impl ElecraftP3App {
             ui.add_enabled_ui(!self.config.rigs.is_empty() && !tx, |ui| {
                 egui::ComboBox::from_id_salt("rig_combo")
                     .width(230.0)
-                    .selected_text(match current {
+                    .selected_text(fit_name(ui, match current {
                         Some(i) => self.config.rigs[i].name.as_str(),
                         None if self.config.rigs.is_empty() => "(none saved yet)",
                         None => "(not saved)",
-                    })
+                    }))
                     .show_ui(ui, |ui| {
                         for (i, r) in self.config.rigs.iter().enumerate() {
                             if ui.selectable_label(current == Some(i), &r.name).clicked() && current != Some(i) {
@@ -2290,6 +4271,11 @@ impl ElecraftP3App {
         self.stop_tune_if_active();
         if !self.config.use_rig(i) {
             return;
+        }
+        if self.config.remote_on {
+            self.base.stop();
+        } else if self.config.share_enabled && !self.base.is_running() {
+            self.start_sharing();
         }
         self.rig_name = None;
         self.scope_avg.store(self.config.scope_avg, Ordering::Relaxed);
@@ -2390,16 +4376,17 @@ impl ElecraftP3App {
     /// Tell the serial worker what the screen now needs polled (meters, LCD annunciators).
     fn sync_display_flags(&self) {
         self.meter_poll_active
-            .store(self.config.meters_polled(), Ordering::Relaxed);
+            .store(self.config.meters_polled() || self.base_wants.meters, Ordering::Relaxed);
         self.kx3_active
             .store(self.config.radio != Radio::K3, Ordering::Relaxed);
-        let lcd_was = self.lcd_active.swap(self.config.lcd_shown(), Ordering::Relaxed);
-        if self.config.lcd_shown() && !lcd_was {
+        let lcd = self.config.lcd_shown() || self.base_wants.lcd;
+        let lcd_was = self.lcd_active.swap(lcd, Ordering::Relaxed);
+        if lcd && !lcd_was {
             self.send_cat(comms::LCD_STATUS_QUERY);
         }
-        let iq = self.config.iq_active();
+        let iq = self.config.iq_active() || self.base_wants.passband;
         let passband_was = self.passband_active.swap(iq, Ordering::Relaxed);
-        if iq && !passband_was && !self.config.lcd_shown() {
+        if iq && !passband_was && !lcd {
             self.send_cat(comms::PASSBAND_QUERY);
         }
     }
@@ -3027,6 +5014,7 @@ impl ElecraftP3App {
     /// Never leave the transmitter keyed: if TUNE is on, drop back to receive.
     fn stop_tune_if_active(&mut self) {
         if self.tune_on {
+            self.link.set_key(None);
             self.send_cat("RX;");
             self.tune_on = false;
             self.tune_seen_tx = false;
@@ -3335,6 +5323,9 @@ impl ElecraftP3App {
     ///   bit 0) off; MIC turns both on. MP sets only the entry's own bits, but MIC BTN's
     ///   own bits include its UP/DN buttons (bit 2), which this leaves off.
     fn set_mic_line_in(&mut self, line_in: bool) {
+        if self.config.remote_on {
+            return self.link.set_note("MIC / LINE is set at the base");
+        }
         self.send_cat(match (self.config.radio, line_in) {
             (Radio::K3, true) => "MN015;MP000;MN053;UP;UP;UP;MN255;",
             (Radio::K3, false) => "MN015;MP000;MN053;DN;DN;DN;MN255;",
@@ -3369,20 +5360,25 @@ impl ElecraftP3App {
             self.send_cat(if on { "NB1;NB;" } else { "NB0;NB;" });
         }
 
-        // K3 in CW: XFIL in NTCH's place, as an on/off for DUAL PB (XFIL held at the rig),
-        // lit from the K3's own reading (IC byte c bit 5)
-        if self.config.radio == Radio::K3 && self.cw_decode_mode() {
+        // K3 / KX3 in CW: XFIL (K3) or APF (KX3) in NTCH's place, as an on/off for DUAL PB
+        // (XFIL held at the K3) or APF (tapped at the KX3), lit from the radio's own reading (IC byte c bit 5)
+        let elecraft = matches!(self.config.radio, Radio::K3 | Radio::KX3);
+        if elecraft && self.cw_decode_mode() {
+            let kx3 = self.config.radio == Radio::KX3;
             if widgets::pill_button(
                 ui,
-                "XFIL",
+                if kx3 { "APF" } else { "XFIL" },
                 dual_pb == Some(true),
-                "DUAL PB on/off (holds XFIL on the K3): the CW dual passband filter. \
-                 Lit while it is on.",
+                if kx3 {
+                    "APF on/off (the KX3's APF switch): the CW audio peaking filter. Lit while it is on."
+                } else {
+                    "DUAL PB on/off (holds XFIL on the K3): the CW dual passband filter. Lit while it is on."
+                },
             )
             .clicked()
             {
                 self.rig_state.lock().unwrap().dual_pb = Some(dual_pb != Some(true));
-                self.send_cat("SWH29;IC;");
+                self.send_cat(if kx3 { "SWT20;IC;" } else { "SWH29;IC;" });
                 self.send_cat(comms::PASSBAND_QUERY);
             }
             return;
@@ -3417,12 +5413,14 @@ impl ElecraftP3App {
 
     /// The width of the top row: the VFO cards and the buttons between and beside them.
     fn top_group_w(&self, gap: f32) -> f32 {
-        // (The KX3 has no SPKRS menu entry, so that button goes; a Yaesu has neither that
-        // nor MIC / LINE.)
+        // MIC, four centre columns (the 4th: PRE, ATT, power) and SPKRS on a K3; the KX3
+        // has no SPKRS menu entry; a Yaesu has three centre columns (the FT-891 MIC / REAR too), and its
+        // ATT and power readout under VFO B.
         let pills = match self.config.radio {
-            Radio::K3 => 5.0,
-            Radio::KX3 => 4.0,
-            Radio::FT710 | Radio::FT891 => 3.0,
+            Radio::K3 => 6.0,
+            Radio::KX3 => 5.0,
+            Radio::FT891 => 4.0, // (MIC / REAR)
+            Radio::FT710 => 3.0,
         };
         2.0 * widgets::VFO_CARD_W + pills * widgets::PILL_W + (pills + 1.0) * gap
     }
@@ -3602,12 +5600,13 @@ impl ElecraftP3App {
     /// Show the compass: on the rotator's bands, and on any other until a turn under way
     /// has ended, so that STOP stays in reach.
     fn rotator_shown(&self) -> bool {
-        self.rotator.is_running() && (self.rotator_band_ok() || self.rotator.is_moving())
+        self.rotator.is_running()
     }
 
     /// Rotator: AUTO turns to each new bearing N3FJP looks up; the compass, with
     /// AUTO/MAN, GO and STOP, is drawn in the space kept at the right edge. On a band not
-    /// ticked for the rotator nothing turns, and the compass is hidden.
+    /// ticked for the rotator nothing turns, and the compass is greyed out (still lit while
+    /// the antenna is turning, so STOP stays in reach).
     fn rotator_frame(&mut self, ctx: &egui::Context) {
         if !self.rotator.is_running() {
             return;
@@ -3652,6 +5651,7 @@ impl ElecraftP3App {
             self.rotator.last_sent().unwrap_or_else(|| "Nothing sent yet".to_string())
         );
         let dark = self.config.dark_mode;
+        let grey = !band_ok && !self.rotator.is_moving();
         // The compass, headings and buttons sit in one frame, styled like the VFO cards
         let (frame_bg, frame_border) = if dark {
             (egui::Color32::from_rgb(31, 34, 40), egui::Color32::from_rgb(56, 61, 71))
@@ -3662,6 +5662,9 @@ impl ElecraftP3App {
             .order(egui::Order::Foreground)
             .fixed_pos(slot.min)
             .show(ctx, |ui| {
+                if grey {
+                    ui.disable();
+                }
                 egui::Frame::none()
                     .fill(frame_bg)
                     .stroke(egui::Stroke::new(1.0_f32, frame_border))
@@ -3786,7 +5789,9 @@ impl ElecraftP3App {
                                 }
                             });
                         });
-                    });
+                    })
+                    .response
+                    .on_disabled_hover_text("The rotator is not used on this band (Setup > Rotator: bands).");
             });
     }
 
@@ -3869,6 +5874,9 @@ impl ElecraftP3App {
 
     /// Speakers: 1 or 2 (CONFIG:SPKRS, stepped to the end of its list through the menu).
     fn set_two_speakers(&mut self, two: bool) {
+        if self.config.remote_on {
+            return self.link.set_note("SPKRS is set at the base");
+        }
         self.send_cat(if two { "MN069;UP;MN255;" } else { "MN069;DN;MN255;" });
         self.config.two_speakers = Some(two);
         self.config.save();
@@ -4075,18 +6083,20 @@ impl ElecraftP3App {
     /// VFO A is in a mode the K3 keys KY text in: CW / CW-REV, or DATA / DATA-REV (the
     /// K3 sends the text as RTTY or PSK31 there).
     fn cw_mode_ok(&self) -> bool {
+        if self.config.remote_on && !self.remote_may_tx(false) {
+            return false;
+        }
         let mode = self.rig_state.lock().unwrap().mode_a;
         // (a Yaesu's keyer memories are CW only)
         matches!(mode, Some(3) | Some(7)) || (!self.config.radio.is_yaesu() && matches!(mode, Some(6) | Some(9)))
     }
 
-    /// Setup's rows for the CW decoder: the sound it listens to, and how loud that is.
-    fn cw_decode_setup(&mut self, ui: &mut egui::Ui) {
+    /// The input with the radio's received sound, for the CW decoder and for a remote.
+    fn radio_sound_pick(&mut self, ui: &mut egui::Ui) {
         let was = self.config.cw_audio_in.clone();
         if self.iq_devices.is_empty() {
             self.iq_devices = iq::input_devices();
         }
-        ui.label("CW decode, sound:");
         ui.horizontal(|ui| {
             let none = if self.config.radio.is_yaesu() {
                 "None (no CW decode)"
@@ -4094,9 +6104,9 @@ impl ElecraftP3App {
                 "None (radio's own decoder)"
             };
             let shown = if self.config.cw_audio_in.is_empty() { none } else { &self.config.cw_audio_in }.to_string();
-            egui::ComboBox::from_id_salt("cw_audio_combo")
+            egui::ComboBox::from_id_salt("radio_sound_combo")
                 .width(190.0)
-                .selected_text(shown)
+                .selected_text(fit_name(ui, &shown))
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.config.cw_audio_in, String::new(), none);
                     for d in &self.iq_devices {
@@ -4108,19 +6118,53 @@ impl ElecraftP3App {
                     "The sound input that carries the radio's received audio. FT-710: its USB cable \
                      brings one, usually called \"USB Audio CODEC\". Other radios: the input \
                      their data jack or line output is connected to. It is only listened to, and \
-                     other programs (WSJT-X) can use it at the same time. With None, a K3 or KX3 \
+                     other programs (WSJT-X) can use it at the same time. A remote gets its sound \
+                     from here too. With None, a K3 or KX3 \
                      shows the text of its own decoder.",
                 );
             if ui.button("Rescan").clicked() {
                 self.iq_devices = iq::input_devices();
             }
         });
+        if was != self.config.cw_audio_in {
+            self.config.save();
+        }
+    }
+
+    /// Setup's rows for the CW decoder: the sound it listens to, and how loud that is.
+    fn cw_decode_setup(&mut self, ui: &mut egui::Ui) {
+        // The radio's sounds, picked here only (the remote uses them too)
+        if !self.config.remote_on {
+            ui.label("Sound from the radio:");
+            self.radio_sound_pick(ui);
+            ui.end_row();
+            ui.label("Sound to the radio:");
+            self.radio_out_pick(ui);
+            ui.end_row();
+            ui.label("Sound to this PC:");
+            ui.horizontal(|ui| self.pc_speaker_pick(ui));
+            ui.end_row();
+            self.app_audio_setup(ui);
+        }
+        ui.label("CW decode:");
+        // (vertical: in a Grid's cell a plain scope is laid out sideways, and never wraps)
+        ui.vertical(|ui| {
+            ui.set_max_width(280.0);
+            let from = match (self.config.cw_audio_in.as_str(), self.config.radio.is_yaesu(), self.config.remote_on) {
+                (_, _, true) => "from the shack PC".to_string(),
+                ("", true, _) => "off: pick Sound from the radio, above".to_string(),
+                ("", false, _) => "the radio's own decoder".to_string(),
+                (d, ..) => format!("by ear, from {}", d),
+            };
+            ui.label(egui::RichText::new(from).weak())
+                .on_hover_text("It listens to \"Sound from the radio\", above. With None, a K3 or KX3 shows its own decoder's text: turn on text decode (TEXT DEC) at the radio.");
+        });
         ui.end_row();
 
         ui.label("");
         let st = self.cw_listener.status();
         let amber = egui::Color32::from_rgb(230, 150, 40);
-        ui.scope(|ui| {
+        ui.vertical(|ui| {
             // Narrow: a long line here would widen the window
             ui.set_max_width(280.0);
             if self.config.cw_audio_in.is_empty() {
@@ -4145,9 +6189,6 @@ impl ElecraftP3App {
             }
         });
         ui.end_row();
-        if was != self.config.cw_audio_in {
-            self.config.save();
-        }
     }
 
     /// VFO A is in CW or CW-REV: where the CW decode line and the decoder belong.
@@ -4165,7 +6206,13 @@ impl ElecraftP3App {
     /// on: leaving CW turns it off (the K3's: TT0;, no more TB; polls) and clears the line;
     /// coming back turns it on again if it was on before.
     fn sync_cw_decode(&mut self, ctx: &egui::Context) {
-        let on = self.config.cw_decode_enabled && self.cw_decode_mode();
+        if self.config.remote_on {
+            // The base decodes, and its text comes with the radio's state
+            self.cw_listener.set(None, &self.rig_state, ctx);
+            self.cw_decode_active.store(false, Ordering::SeqCst);
+            return;
+        }
+        let on = (self.config.cw_decode_enabled || self.base_wants.cw_decode) && self.cw_decode_mode();
         let ours = self.cw_from_audio();
         let input = Some(self.config.cw_audio_in.as_str()).filter(|_| on && ours);
         self.cw_listener.set(input, &self.rig_state, ctx);
@@ -4264,6 +6311,9 @@ impl ElecraftP3App {
             self.cw_set_note(&format!("F{} has no message (CW messages…)", n));
             return;
         }
+        if self.config.remote_on && !self.remote_may_tx(true) {
+            return;
+        }
         if !self.cw_mode_ok() {
             self.cw_set_note("Messages are sent in CW or DATA mode");
             return;
@@ -4342,6 +6392,7 @@ impl ElecraftP3App {
 
     fn cw_stop(&mut self) {
         let cmd = self.cw.stop();
+        self.speaker.player.lock().unwrap().side.clear();
         self.cw_waiting_call = None;
         self.send_cat(&cmd);
     }
@@ -4379,7 +6430,7 @@ impl ElecraftP3App {
         for n in pressed {
             self.fire_cw_macro(n);
         }
-        if f12 {
+        if f12 && (!self.config.remote_on || self.remote_may_tx(true)) {
             self.cw_type_open = !self.cw_type_open;
         }
         // Esc stops CW first; with no CW going it clears N3FJP's entry (when turned on)
@@ -4393,7 +6444,9 @@ impl ElecraftP3App {
         }
 
         // F-keys pressed in N3FJP
-        for key in self.n3fjp.take_keys() {
+        let keys = self.n3fjp.take_keys();
+        let shared = self.logger_is_base();
+        for key in keys.into_iter().filter(|_| !shared) {
             match key.trim_start_matches('F').parse::<usize>() {
                 Ok(12) => self.cw_type_open = !self.cw_type_open,
                 Ok(n) if (1..=10).contains(&n) => self.fire_cw_macro(n),
@@ -4461,8 +6514,15 @@ impl ElecraftP3App {
             let st = self.rig_state.lock().unwrap();
             (st.ky_replies, st.ky_full)
         };
-        if let Some(cmd) = self.cw.pump(replies, full) {
-            self.send_cat(&cmd);
+        // (from a remote once the base has been told: see remote_key)
+        if !self.config.remote_on || self.cw_seen_tx.is_some() {
+            if let Some(cmd) = self.cw.pump(replies, full) {
+                if self.config.remote_on && self.config.remote_sidetone {
+                    let text = cmd.split(';').filter_map(|c| c.strip_prefix("KY ")).collect::<String>();
+                    self.speaker.player.lock().unwrap().side.add(&text);
+                }
+                self.send_cat(&cmd);
+            }
         }
         if self.cw.active_within(Duration::from_secs(2)) || self.cw_waiting_call.is_some() {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -4685,7 +6745,7 @@ impl ElecraftP3App {
                     .changed()
                 {
                     changed = true;
-                    self.n3fjp.set_fkeys(self.config.cw_n3fjp_fkeys);
+                    self.n3fjp.set_fkeys(self.config.cw_n3fjp_fkeys && !self.logger_is_base());
                 }
                 ui.horizontal(|ui| {
                     ui.label("Serial number {NR}:");
@@ -5221,8 +7281,17 @@ impl ElecraftP3App {
     }
 }
 
+/// The window's title, after the rig in use
+const TITLE: &str = "Radio Head Control by WR9R";
+
 impl eframe::App for ElecraftP3App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // The rig comes first, so the taskbar shows it too
+        let title = format!("{}  -  {}  {}", self.config.rig_title(), TITLE, VERSION);
+        if title != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
         self.log_line_took_key = false;
         // Redraw cadence: the video thread wakes the UI for every new frame by itself.
         // Only the analog meters need smooth animation of their own; otherwise a slow
@@ -5232,6 +7301,8 @@ impl eframe::App for ElecraftP3App {
         // The view drawn below may lower this (LCD alone)
         self.min_win_h = MIN_WIN_H;
 
+        // Minimized: the laptop asks the base for less (see remote_frame)
+        self.minimized = ctx.input(|i| i.viewport().minimized == Some(true));
         // Capture live window position & size so they persist reliably on exit
         ctx.input(|i| {
             if i.viewport().minimized == Some(true) {
@@ -5272,6 +7343,8 @@ impl eframe::App for ElecraftP3App {
                 }
             }
         }
+
+        self.remote_frame();
 
         // 2. Sync polled rig state into UI controls
         let mut read_filter = false;
@@ -5366,8 +7439,8 @@ impl eframe::App for ElecraftP3App {
         }
         self.sync_cw_decode(ctx);
         self.bset_tick();
-        if read_filter && self.config.radio == Radio::K3 && self.cw_decode_mode() {
-            // XFIL's light: DUAL PB on or off for this band / mode
+        if read_filter && matches!(self.config.radio, Radio::K3 | Radio::KX3) && self.cw_decode_mode() {
+            // XFIL's light: DUAL PB (K3) or APF (KX3) on or off for this band / mode
             self.send_cat("IC;");
         }
 
@@ -5449,6 +7522,26 @@ impl eframe::App for ElecraftP3App {
                     }
                     ui.add_space(left);
 
+                    // FT-891: MIC or REAR, as the radio reports it for the mode in use
+                    if self.config.radio == Radio::FT891 {
+                        let source = self.rig_state.lock().unwrap().tx_sound;
+                        let text = match source {
+                            Some(0) => "MIC",
+                            Some(1) => "REAR",
+                            Some(_) => "MIC -",
+                            None => "MIC ?",
+                        };
+                        let tip = "Transmit sound in this mode (menu 11-05 in SSB, 08-09 in DATA), read from the radio.\n\
+                                   MIC: the front mic, with its own PTT. REAR: the RTTY/DATA jack, for WSJT-X and the \
+                                   like by CAT; the front mic is off then.";
+                        if widgets::pill_button(ui, text, source == Some(1), tip).clicked() {
+                            if self.config.remote_on {
+                                self.link.set_note("MIC / REAR is set at the base");
+                            } else if let Some(s @ (0 | 1)) = source {
+                                self.send_cat(if s == 0 { "XS1;" } else { "XS0;" });
+                            }
+                        }
+                    }
                     // Mic input: MIC or LINE, as last sent from this app (see set_mic_line_in)
                     let line_in = self.config.mic_line_in;
                     if !yaesu && widgets::pill_button(
@@ -5563,6 +7656,16 @@ impl eframe::App for ElecraftP3App {
                             {
                                 self.send_cat(&format!("SWH{};FT;FR;", sw.split));
                             }
+                            // K3 / KX3: preamp on / off (a Yaesu has its own in SUB's place)
+                            if !yaesu {
+                                let on = self.rig_state.lock().unwrap().preamp;
+                                if widgets::pill_button(ui, "PRE", on == Some(true), "Preamp on / off, lit from the radio's own state")
+                                    .clicked()
+                                {
+                                    self.rig_state.lock().unwrap().preamp = Some(on != Some(true));
+                                    self.send_cat(if on == Some(true) { "PA0;PA;" } else { "PA1;PA;" });
+                                }
+                            }
                         });
 
                         // Row 2: SPOT, TUNE, SUB
@@ -5595,6 +7698,9 @@ impl eframe::App for ElecraftP3App {
                                 if self.tune_on {
                                     self.send_cat("RX;");
                                     self.tune_on = false;
+                                } else if self.config.remote_on {
+                                    // (remote_key has the base do it)
+                                    self.tune_on = self.remote_may_tx(true);
                                 } else {
                                     self.send_cat(&format!("SWH{};", sw.tune));
                                     self.tune_on = true;
@@ -5628,6 +7734,16 @@ impl eframe::App for ElecraftP3App {
                             .clicked()
                             {
                                 self.send_cat(if self.sub_on { "SB0;SB;" } else { "SB1;SB;" });
+                            }
+                            // K3 / KX3: attenuator on / off (a Yaesu has its own under VFO B)
+                            if !yaesu {
+                                let on = self.rig_state.lock().unwrap().atten;
+                                if widgets::pill_button(ui, "ATT", on == Some(true), "Attenuator on / off, lit from the radio's own state")
+                                    .clicked()
+                                {
+                                    self.rig_state.lock().unwrap().atten = Some(on != Some(true));
+                                    self.send_cat(if on == Some(true) { "RA00;RA;" } else { "RA01;RA;" });
+                                }
                             }
                         });
                     })
@@ -5722,12 +7838,16 @@ impl eframe::App for ElecraftP3App {
                 if self.config.radio.is_yaesu() {
                     buttons.max += ui.spacing().item_spacing.x + ATT_W;
                 }
+                // and the RF power readout after them (K3 / KX3: under ATT; Yaesu: right of
+                // its ATT)
+                buttons.max += ui.spacing().item_spacing.x + widgets::PILL_W;
                 let mut btn_ui = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(egui::Rect::from_x_y_ranges(buttons, row.y_range()))
                         .layout(egui::Layout::left_to_right(egui::Align::Center)),
                 );
                 self.noise_buttons(&mut btn_ui);
+                self.power_readout(&mut btn_ui, ctx);
             }
 
             ui.add_space(2.0);
@@ -5738,8 +7858,8 @@ impl eframe::App for ElecraftP3App {
 
             // What the mouse tunes, with the cursor readout above it: at the far left, over
             // the TX / RX badge (click-to-tune is a panadapter feature, P3 or I/Q)
-            // With the classic meter there, it goes under VFO B, or on a K3, which has VFO B's
-            // filter there, under SPKRS.
+            // With the classic meter there, it goes under MIC (a Yaesu, which has none: under
+            // VFO B).
             let (tgt_label, tgt_color) = match self.active_marker {
                 ActiveMarker::A => ("MKR A", TuneTarget::A.ui_color(dark)),
                 ActiveMarker::B => ("MKR B", TuneTarget::A.ui_color(dark)),
@@ -5750,9 +7870,10 @@ impl eframe::App for ElecraftP3App {
             let moved = classic.is_some() && classic_beside;
             if self.config.pan_shown() && moved {
                 let what = if self.mouse_target_locked() { "Locked" } else { "Mouse" };
-                let (at, align) = if self.config.radio == Radio::K3 {
-                    let x = b_card_rect.right() + gap + widgets::PILL_W / 2.0;
-                    (egui::pos2(x, b_card_rect.bottom() + 2.0), egui::Align2::CENTER_TOP)
+                // Under MIC (the column under SPKRS has the power readout above it)
+                let (at, align) = if !self.config.radio.is_yaesu() {
+                    let x = a_card_rect.left() - gap - widgets::PILL_W / 2.0;
+                    (egui::pos2(x, a_card_rect.bottom() + 2.0), egui::Align2::CENTER_TOP)
                 } else {
                     (b_card_rect.right_bottom() + egui::vec2(-4.0, 4.0), egui::Align2::RIGHT_TOP)
                 };
@@ -5823,6 +7944,24 @@ impl eframe::App for ElecraftP3App {
                 ui.horizontal(|ui| {
                     // GPA100 amplifier: on = follow VFO A's band over Bluetooth. Green when
                     // linked, amber while connecting.
+                    // (with a KPA500 the button opens that one's window)
+                    let kpa = self.kpa_view();
+                    if let Some(v) = &kpa {
+                        let (color, tip) = match v {
+                            v if !v.on => (egui::Color32::GRAY, "KPA500: does not answer"),
+                            v if v.fault != 0 => (egui::Color32::from_rgb(230, 70, 70), "KPA500: FAULT"),
+                            v if v.operate => (egui::Color32::from_rgb(60, 190, 110), "KPA500: OPER"),
+                            _ => (egui::Color32::from_rgb(230, 170, 40), "KPA500: STBY"),
+                        };
+                        let text = egui::RichText::new(" AMP ").color(if self.kpa_open { egui::Color32::WHITE } else { color });
+                        if ui.selectable_label(self.kpa_open, text).on_hover_text(tip).clicked() {
+                            self.kpa_open = !self.kpa_open;
+                            if !self.kpa_open {
+                                self.kpa_settle = KPA_SETTLE;
+                                self.config.save(); // (where its window was)
+                            }
+                        }
+                    }
                     let amp_on = self.config.amp_enabled;
                     let mut amp_text = egui::RichText::new(" AMP ");
                     if amp_on {
@@ -5842,7 +7981,12 @@ impl eframe::App for ElecraftP3App {
                         ),
                         Some(_) => "Xiegu GPA100: off. Click to follow VFO A's band".to_string(),
                     };
-                    if ui.selectable_label(amp_on, amp_text).on_hover_text(amp_tip).clicked() {
+                    // (only on a rig that has the GPA100: Setup's "Use with this rig")
+                    if kpa.is_none()
+                        && self.config.gpa_used
+                        && !self.config.remote_on
+                        && ui.selectable_label(amp_on, amp_text).on_hover_text(amp_tip).clicked()
+                    {
                         match self.config.amp_address.clone() {
                             // Nothing linked yet: the amp is set up in Setup
                             None => self.setup_open = true,
@@ -6010,6 +8154,25 @@ impl eframe::App for ElecraftP3App {
             }
 
             // CW messages (F1-F10), keyboard sending and keyer speed, in CW / DATA modes
+            if self.config.remote_on && self.link.is_connected() && self.cw_decode_mode() && !self.remote_may_tx(false) {
+                ui.label(
+                    egui::RichText::new(
+                        "CW and TUNE are off here: tick \"The remote may transmit\" in Setup at the base (under Remote)",
+                    )
+                    .color(egui::Color32::from_rgb(230, 170, 40)),
+                );
+                ui.add_space(2.0);
+            }
+            if self.config.remote_on && self.voice_mode() && self.remote_may_tx(false) {
+                self.ptt_row(ui);
+            }
+            if self.config.remote_on && self.link.is_connected() {
+                self.programs_row(ui);
+                self.link_row(ui);
+            }
+            if self.app_audio_on() {
+                self.app_audio_row(ui);
+            }
             if self.cw_mode_ok() || self.cw_type_open || self.cw.active_within(Duration::ZERO) {
                 self.cw_bar(ui);
                 ui.add_space(2.0);
@@ -6030,14 +8193,21 @@ impl eframe::App for ElecraftP3App {
                         self.sync_cw_decode(ui.ctx());
                         self.config.save();
                     }
-                    let ours = self.cw_from_audio();
+                    let remote = self.config.remote_on;
+                    let ours = self.cw_from_audio() || remote;
                     let listener = self.cw_listener.status();
+                    let base = self.link.info().filter(|_| remote).unwrap_or_default();
                     if ours {
                         // The speed heard
-                        let (wpm, tip) = match listener.heard.wpm {
+                        let wpm = if remote { base.cw_wpm.map(|w| w as f32) } else { listener.heard.wpm };
+                        let (wpm, tip) = match wpm {
                             Some(w) => (
                                 format!("{:>2.0} WPM", w),
-                                format!("The sender's speed; the tone is at {:.0} Hz", listener.heard.tone_hz),
+                                if remote {
+                                    "The sender's speed".to_string()
+                                } else {
+                                    format!("The sender's speed; the tone is at {:.0} Hz", listener.heard.tone_hz)
+                                },
                             ),
                             None => ("-- WPM".to_string(), "The sender's speed, when CW is heard".to_string()),
                         };
@@ -6070,9 +8240,11 @@ impl eframe::App for ElecraftP3App {
                     let max_chars = (ticker_width / (7.5 * CW_DECODE_SCALE)).max(12.0) as usize;
                     let display_cw = if !self.config.cw_decode_enabled && cw_text.is_empty() {
                         "CW decode OFF".to_string()
-                    } else if ours && self.config.cw_audio_in.is_empty() {
-                        "Choose the radio's sound input in Setup (CW decode)".to_string()
-                    } else if ours && self.config.cw_decode_enabled && !listener.ok && !listener.text.is_empty() {
+                    } else if remote && self.config.cw_decode_enabled && !base.cw_problem.is_empty() {
+                        format!("⚠ {}", base.cw_problem)
+                    } else if ours && !remote && self.config.cw_audio_in.is_empty() {
+                        "Choose the radio's sound input in Setup".to_string()
+                    } else if ours && !remote && self.config.cw_decode_enabled && !listener.ok && !listener.text.is_empty() {
                         format!("⚠ {}", listener.text)
                     } else if ours && cw_text.is_empty() {
                         "Listening for CW...".to_string()
@@ -6115,6 +8287,9 @@ impl eframe::App for ElecraftP3App {
                         if let Ok(mut st) = self.rig_state.lock() {
                             st.cw_text.clear();
                         }
+                        if remote {
+                            self.link.clear_cw();
+                        }
                     }
                 });
             }
@@ -6130,14 +8305,45 @@ impl eframe::App for ElecraftP3App {
                 {
                     self.setup_open = !self.setup_open;
                 }
-                ui.label(
-                    egui::RichText::new(format!(
-                        "COM {} @ {}",
-                        self.config.comm_port, self.config.comm_rate
-                    ))
-                    .small()
-                    .weak(),
-                );
+                let place = if self.config.remote_on {
+                    format!("Remote of {}", self.config.remote_host.trim())
+                } else {
+                    format!("COM {} @ {}", self.config.comm_port, self.config.comm_rate)
+                };
+                ui.label(egui::RichText::new(place).small().weak());
+                if self.config.remote_on || (!self.config.pc_speaker.is_empty() && !self.config.cw_audio_in.is_empty()) {
+                    self.sound_controls(ui);
+                }
+                if let Some(note) = self.link.note().filter(|_| self.config.remote_on) {
+                    ui.label(egui::RichText::new(note).small().color(egui::Color32::from_rgb(230, 170, 40)));
+                }
+                if self.base.is_running() {
+                    ui.separator();
+                    if let Some(peer) = self.base.peer() {
+                        let (what, color) = match self.base.keyed() {
+                            Some(k) => (k.label(), widgets::TX_COLOR),
+                            None => ("", egui::Color32::from_rgb(60, 190, 110)),
+                        };
+                        ui.label(egui::RichText::new(format!("Remote: {} {}", peer, what)).small().color(color));
+                        if ui
+                            .small_button("Disconnect remote")
+                            .on_hover_text("Send it away and keep it out until allowed again")
+                            .clicked()
+                        {
+                            self.base.hold(true);
+                        }
+                    } else if self.base.held() {
+                        if ui
+                            .small_button("Allow remote")
+                            .on_hover_text("The remote was disconnected here: let it in again")
+                            .clicked()
+                        {
+                            self.base.hold(false);
+                        }
+                    } else {
+                        ui.label(egui::RichText::new("Shared, no remote").small().weak());
+                    }
+                }
                 if self.rigctl.is_running() {
                     ui.separator();
                     ui.label(
@@ -6228,7 +8434,11 @@ impl eframe::App for ElecraftP3App {
                 ui.separator();
 
                 // Row 2: Span Controls
-                let iq_rate = self.iq.spectrum().map(|s| s.rate as i64);
+                let iq_rate = if self.config.remote_on {
+                    self.link.info().map(|i| i.pan_rate as i64).filter(|&r| r > 0)
+                } else {
+                    self.iq.spectrum().map(|s| s.rate as i64)
+                };
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("SPAN:").strong());
                     let scope = self.config.iq_active() && self.config.iq_source == IqSource::Scope;
@@ -6242,9 +8452,13 @@ impl eframe::App for ElecraftP3App {
                                 self.send_cat(&format!("~SS05{}0000;", n));
                             }
                         }
-                        ui.separator();
-                        ui.label(egui::RichText::new("AVG:").strong());
-                        for n in [1u32, 2, 4, 8, 16, 32] {
+                        // (the base averages)
+                        let avg: &[u32] = if self.config.remote_on { &[] } else { &[1, 2, 4, 8, 16, 32] };
+                        if !avg.is_empty() {
+                            ui.separator();
+                            ui.label(egui::RichText::new("AVG:").strong());
+                        }
+                        for &n in avg {
                             if ui
                                 .selectable_label(self.config.scope_avg == n, format!(" {} ", n))
                                 .on_hover_text(
@@ -6283,7 +8497,7 @@ impl eframe::App for ElecraftP3App {
                             }
                         }
                     }
-                    if self.config.iq_active() && !scope {
+                    if self.config.iq_active() && !scope && !self.config.remote_on {
                         ui.separator();
                         if ui
                             .checkbox(self.config.iq_swap_mut(), "Swap I/Q")
@@ -6870,6 +9084,10 @@ impl eframe::App for ElecraftP3App {
 
         // 9a. Station pop-out window (WR9R antenna switch + KAT500)
         self.station.show(ctx, self.config.dark_mode);
+        self.kpa_frame();
+        self.power_frame();
+        self.pc_speaker_frame();
+        self.kpa_window(ctx);
         // IP connected switch / KAT500: set them for VFO A's band when it changes.
         // The band comes from VFO A's frequency (never VFO B), falling back to the
         // radio's BN only when VFO A is outside the ham bands.
@@ -6885,6 +9103,8 @@ impl eframe::App for ElecraftP3App {
             .unwrap_or((None, None));
         // Above 6 m the HF antenna switch and tuner are left as they were: no band, no
         // frequency
+        // At a remote these belong to the base
+        let (k3_band, vfo_a) = if self.config.remote_on { (None, None) } else { (k3_band, vfo_a) };
         let above_6m = vfo_a.is_some_and(|hz| hz > comms::TOP_OF_6M_HZ);
         let (hf_band, hf_hz) = if above_6m { (None, None) } else { (k3_band, vfo_a) };
         self.station.follow_band(hf_band, hf_hz);
@@ -6894,7 +9114,7 @@ impl eframe::App for ElecraftP3App {
         // Above 6 m the amp is never keyed (see rig_feed).
         let (tx_hz, is_tx) = self.rig_state.lock().map_or((None, false), |st| {
             let tx_hz = if st.tx_vfo_b { st.frequency_b } else { st.frequency };
-            (Some(tx_hz), st.connected && st.is_tx)
+            (Some(tx_hz), st.connected && st.is_tx && !self.config.remote_on)
         });
         self.amp.feed(vfo_a, tx_hz, is_tx);
         // Keep CAT polling fast while the KAT500 tunes, so TX / power / SWR show at once.
@@ -6929,6 +9149,7 @@ impl eframe::App for ElecraftP3App {
         self.cluster.stop();
         self.pota.stop();
         self.lightning.stop();
+        self.base.stop();
         self.iq.stop();
         self.running.store(false, Ordering::SeqCst);
         self.config.save();
@@ -6946,7 +9167,151 @@ fn load_window_icon() -> Option<egui::IconData> {
     })
 }
 
+/// A date and time (UTC) for the crash log, without a date library
+fn utc_now() -> String {
+    utc_at(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) as i64)
+}
+
+fn utc_at(s: i64) -> String {
+    let (days, rest) = (s.div_euclid(86400), s.rem_euclid(86400));
+    // Days since 1970 to a civil date (Howard Hinnant's algorithm)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{}-{:02}-{:02} {:02}:{:02}:{:02} UTC", y, m, d, rest / 3600, rest / 60 % 60, rest % 60)
+}
+
+/// Every panic, in any thread, is added to crash.log beside the settings file: on Windows
+/// the program has no console, so the message would otherwise be lost.
+fn keep_crash_log() {
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current().name().unwrap_or("unnamed").to_string();
+        let entry = format!(
+            "{}  {}  thread '{}'\n{}\n{}\n\n",
+            utc_now(),
+            VERSION,
+            thread,
+            info,
+            std::backtrace::Backtrace::force_capture()
+        );
+        let path = platform::config_write_path("crash.log");
+        // Kept small: a file over 1 MB starts again
+        let append = std::fs::metadata(&path).map_or(true, |m| m.len() < 1_000_000);
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(append).write(true).truncate(!append).open(&path) {
+            let _ = std::io::Write::write_all(&mut f, entry.as_bytes());
+        }
+        // (On Windows that would only write it again: stderr goes to the same file)
+        if !cfg!(windows) {
+            before(info);
+        }
+    }));
+    // Windows: the program has no console, so what would go to stderr is lost. That
+    // includes the one line written when it is stopped without a panic (out of memory, a
+    // stack overflow): send it to crash.log too.
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::IntoRawHandle;
+        extern "system" {
+            fn SetStdHandle(which: u32, handle: *mut std::ffi::c_void) -> i32;
+        }
+        const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+        let path = platform::config_write_path("crash.log");
+        if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            // The handle stays open for as long as the program runs
+            unsafe {
+                SetStdHandle(STD_ERROR_HANDLE, f.into_raw_handle());
+            }
+        }
+    }
+}
+
+/// Windows: a crash that is no panic (an access violation, say) is written to crash.log
+/// too: the fault, where, the thread, and the calls that led there. The addresses come
+/// first, as offsets in Radio_Head.exe (looked up later with its .pdb, should anything
+/// after them fail in a damaged program), then the same with names.
+#[cfg(windows)]
+fn catch_native_crashes() {
+    use std::ffi::c_void;
+    #[repr(C)]
+    struct ExceptionRecord {
+        code: u32,
+        flags: u32,
+        next: *mut ExceptionRecord,
+        address: *mut c_void,
+        params: u32,
+        info: [usize; 15],
+    }
+    #[repr(C)]
+    struct ExceptionPointers {
+        record: *mut ExceptionRecord,
+        context: *mut c_void,
+    }
+    type Filter = unsafe extern "system" fn(*mut ExceptionPointers) -> i32;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetUnhandledExceptionFilter(filter: Option<Filter>) -> Option<Filter>;
+        fn RtlCaptureStackBackTrace(skip: u32, count: u32, frames: *mut *mut c_void, hash: *mut u32) -> u16;
+        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+    }
+    unsafe extern "system" fn filter(p: *mut ExceptionPointers) -> i32 {
+        use std::io::Write;
+        // SAFETY: Windows hands the filter valid exception pointers
+        let (code, at, kind, target) = unsafe {
+            let r = &*(*p).record;
+            (r.code, r.address as usize, r.info[0], r.info[1])
+        };
+        let base = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
+        let mut frames = [std::ptr::null_mut(); 48];
+        let n = unsafe { RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+        let mut err = std::io::stderr(); // (crash.log, see keep_crash_log)
+        let what = match (code, kind) {
+            (0xc000_0005, 0) => "reading",
+            (0xc000_0005, 1) => "writing",
+            (0xc000_0005, 8) => "running",
+            _ => "",
+        };
+        let _ = writeln!(
+            err,
+            "{}  {}  crash 0x{:08x} at Radio_Head.exe+0x{:x} ({} 0x{:x}), thread '{}'",
+            utc_now(),
+            VERSION,
+            code,
+            at.wrapping_sub(base),
+            what,
+            target,
+            std::thread::current().name().unwrap_or("unnamed")
+        );
+        let _ = write!(err, "calls:");
+        for f in &frames[..n] {
+            let a = *f as usize;
+            if a >= base && a - base < 0x1000_0000 {
+                let _ = write!(err, " +0x{:x}", a - base);
+            } else {
+                let _ = write!(err, " 0x{:x}", a);
+            }
+        }
+        let _ = writeln!(err);
+        let _ = writeln!(err, "{}\n", std::backtrace::Backtrace::force_capture());
+        let _ = err.flush();
+        0 // EXCEPTION_CONTINUE_SEARCH: Windows ends the program and reports it as before
+    }
+    // SAFETY: installs a function that lives for the whole program
+    unsafe {
+        SetUnhandledExceptionFilter(Some(filter));
+    }
+}
+
 fn main() -> eframe::Result<()> {
+    keep_crash_log();
+    #[cfg(windows)]
+    catch_native_crashes();
     let config = AppConfig::load();
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([
@@ -6971,8 +9336,18 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        &format!("Radio Head Control by WR9R  {}", VERSION),
+        TITLE,
         options,
         Box::new(|cc| Ok(Box::new(ElecraftP3App::new(cc, config)))),
     )
+}
+
+#[cfg(test)]
+mod crash_log_tests {
+    #[test]
+    fn dates_for_the_crash_log() {
+        assert_eq!(super::utc_at(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(super::utc_at(1_798_243_200 + 3_723), "2026-12-26 01:02:03 UTC");
+        assert_eq!(super::utc_at(951_782_400), "2000-02-29 00:00:00 UTC");
+    }
 }

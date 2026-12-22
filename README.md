@@ -31,16 +31,23 @@ Every way, it also has:
 
 - the main front-panel buttons (each radio's own switch codes)
 - analog S / power / SWR meters
-- CW/data text decode (K3 and KX3)
+- CW decode from the received sound on any radio, or the K3's and KX3's own text decode
 - CW messages on F1-F10 and a CW keyboard, sent by the radio's own keyer, with contest serial
   numbers
 - DX spot flags on the panadapter from N3FJP, a DX cluster and POTA; click to tune
 - a lightning warning from NOAA's GOES lightning data
-- a pop-out window for the WR9R antenna switch and KAT500 tuner
+- a pop-out window for the WR9R antenna switch and KAT500 tuner, and one for the Elecraft
+  KPA500 amplifier, with the radio's drive held to a limit
+- [remote operation](#remote-the-radio-at-another-pc) from a laptop on your home network, with
+  sound, voice, CW and digital modes
+- an **App Audio Interface**: WSJT-X, VARA and the like keep one sound setting for every radio
 - an optional network link so WSJT-X, N3FJP and other programs can share the radio
 
 Written in Rust with [egui](https://github.com/emilk/egui).
-Author: Larry O'Cull, WR9R.
+Author: Larry O'Cull, WR9R. The full manual is in [docs](docs): *Radio Head Control User
+Guide*, as Word and PDF.
+
+[![How sound, CAT, PTT, antenna and amplifier control pass through the program](docs/signal-paths.svg)](docs/signal-paths.svg)
 
 ---
 
@@ -234,6 +241,8 @@ Between the cards are the front-panel buttons:
 | SPOT | Spot tone |
 | TUNE | Click on, click off. Transmits a carrier at the PWR setting, and is always turned off when you exit the app |
 | SUB | Sub receiver on / off (needs the KRX3 sub receiver) |
+| PRE | K3 / KX3: preamp on / off, lit from the radio (a Yaesu has its preamp in SUB's place) |
+| ATT | K3 / KX3: attenuator on / off, lit from the radio (a Yaesu has its ATT under VFO B) |
 
 Under the centre buttons:
 
@@ -243,9 +252,30 @@ Under the centre buttons:
 | NB | Noise blanker on / off (`NB0` / `NB1`) |
 | NTCH | Notch on / off (K3: taps NTCH; KX3: holds APF). Lit for the auto or the manual notch |
 | XFIL | K3 in CW / CW-R, in NTCH's place: DUAL PB on / off (holds XFIL on the K3). Lit from the K3's own reading (`IC` byte c bit 5). Fine-tune the width with the slider under VFO A |
+| APF | KX3 in CW / CW-R, in NTCH's place: the audio peaking filter on / off (taps APF on the KX3). Lit from the KX3's own reading (`IC` byte c bit 5) |
 
 All three light from the radio's own state, so a change made at the radio shows too. They
 are read when the radio connects, on every band or mode change, and after each click.
+
+**RF power** (the small `50.0 W` readout under ATT on the K3 / KX3; on a Yaesu right of its ATT):
+what the radio reports, read every second or two and after a band change. The K3 keeps one
+power per band, so the readout follows the band; the KX3 and the Yaesus have one for all
+bands. Scroll over it to step it like a VFO (1 W; on the KX3 0.1 W below 5 W, then 0.5 W),
+or click it, type a value and press Enter (Esc cancels). Ranges: K3 0-110 W, KX3 0.1-15 W
+(3 W on 2 m), FT-710 / FT-891 5-100 W.
+
+With an amplifier in use the readout turns amber and shows **KPA** or **GPA**, and no power
+above its limit reaches the radio, whoever asks: this program, Hamlib or the laptop.
+
+- KPA500 (in OPER, or asked for it): **Most drive in OPER**, in Setup, default 24 W. OPER
+  waits until a higher power has been lowered to it. Turned above it at the radio's own
+  knob, the amplifier goes to STBY; a band change that brings a higher power for that band
+  lowers it instead. Out of OPER, the power from before comes back (a K3 with the AUX cable
+  and PWR SET = PER-BAND changes between its two powers by itself, and those are kept).
+- GPA100 (AMP button on): **Most drive while on**, default 5 W. Above it, the power is
+  lowered to half of it (2.5 W).
+
+At the laptop the readout works the same; the shack holds the limit.
 
 ### Filter controls (under the VFO cards)
 
@@ -436,7 +466,10 @@ under FT-710 applies except its scope, and:
 - **Panadapter: RTL-SDR (IF tap)** shows the first IF, 69.450 MHz, from a tap inside the
   radio, 200 kHz wide. It starts with the spectrum swapped, since this IF runs backwards.
   Tune to a steady carrier and click **Calibrate on carrier**. The tap must be buffered or
-  lightly coupled, and protect the dongle while transmitting. The dongle setting is
+  lightly coupled, and protect the dongle while transmitting. WR9R's has the **IFace** buffer
+  board from TSP, installed as its maker describes:
+  [tspelettronica.com](https://www.tspelettronica.com/en/2020/04/12/panadapter-sdr-per-ft-891/)
+  (opening the radio is at your own risk). The dongle setting is
   **Tuner (V4)** for every model of dongle.
 - **CW messages** need **04-11 CW MEMORY 5** set to TEXT and **04-01 KEYER TYPE** not OFF
   (both as they come). KEYER is switched on if it is off, and put back with break-in. This radio has no
@@ -449,8 +482,113 @@ under FT-710 applies except its scope, and:
 The **Rig** list at the top of **Setup** switches between saved rigs. Set up a radio, click
 **Save as...** and name it; then set up the next one and save that too. Picking a rig changes
 the radio, its connection, panadapter, deck and RTL-SDR or sound card settings together, and
-reconnects. Each rig keeps what you change while it is in use. The window, logger, spots, CW
-messages, rotator and amplifier settings are shared.
+reconnects. The title bar and the taskbar start with the rig in use, with **(remote)** after
+it on a laptop. Each rig keeps what you change while it is in use. The window, logger, spots, CW
+messages and rotator settings are shared; the sound devices and amplifiers belong to each rig.
+
+### Remote: the radio at another PC
+
+Use the radio in the shack from a laptop elsewhere in the house. Both PCs run this program, in
+the same version: the one at the radio is the **base**, the laptop the **remote**. So far:
+**control, meters, spectrum, sound both ways, CW (decoded and sent), TUNE, voice, and WSJT-X,
+VARA and the like running on the laptop.**
+
+1. At the base, in **Setup** under **Remote**, type a password and tick **Share this radio**.
+   The line below shows this PC's address. Windows may ask whether to let the program through
+   its firewall: allow private networks. If the laptop later says the base "does not
+   answer", see whether that PC's address has changed (reserve it in your router), and that
+   its firewall lets TCP and UDP port 4540 in on the kind of network Windows says you have.
+2. On the laptop, in **Setup**, set **The radio is** to **at another PC**, and type that address
+   and the password. **Apply & Save**, then **Save as...** to keep it as a rig.
+
+- The remote takes over the base's radio type and panadapter. A P3's picture is not sent.
+- Span, deck, levels and markers are the laptop's own, except an FT-710's span, which is the
+  radio's. Both PCs can tune at any time.
+- CW is decoded at the base, and shown at both.
+- **Sound:** pick **Sound from the radio** under **Radio and video** in Setup at the base (CW decode listens to it too; each saved rig has its own). The
+  laptop plays it on its default output or another **Speaker**; **Mute** and the volume are at the
+  bottom of its window. **Sound to WSJT-X** sends a second copy, at full level and also while
+  muted, into a virtual audio cable for a program on the laptop. It is a little
+  behind, more on a poor Wi-Fi, and goes uncompressed (16-bit mono, under 2 Mbit/s) over UDP, on
+  the same port number. The base sends silence while the remote has voice, data or TUNE keyed, so
+  that the radio's own transmission does not come back.
+- **Transmitting** is off until **The remote may transmit** is ticked in Setup at the base. Then
+  TUNE, the F-key messages and keyboard sending work at the remote; Esc and Stop end them.
+- **Sidetone:** the laptop makes its own for CW and TUNE sent from it, once the radio transmits, at
+  the radio's pitch and keyer speed (**Sidetone** in Setup there turns it off).
+- **Watchdog:** while the remote transmits it says so ten times a second. When the base hears
+  nothing for half a second (300 to 1000 ms, in Setup there), it puts the radio back to receive,
+  and nothing is keyed until the remote has let go and starts again. It does the same when the
+  connection ends, when the remote's window hangs, when voice or data comes without its sound,
+  after 60 seconds of TUNE and after 5 minutes of anything else. The base itself must be running for this: as a last resort, also set the radio's own
+  time-out timer (TOT) if it has one. An FT-891 cannot be stopped in the middle of a CW memory
+  (see above), so up to 49 characters may still go out.
+- **N3FJP** stays at the base, and answers on the laptop's localhost as if it ran there (**N3FJP: The
+  one at the shack PC** in Setup; turn it off to use one on the laptop). Radio Head's N3FJP link
+  there keeps host `127.0.0.1`, port 1100. WSJT-X on the laptop keeps its usual reporting setting,
+  UDP server `127.0.0.1`, port 2237 (the secondary server's 2333 is carried too): N3FJP at the base needs **Listen for WSJT-X** (Settings >
+  Application Program Interface) to log its contacts and colour its calls; when nobody listens
+  there, Radio Head logs them through N3FJP's API instead. A call picked in WSJT-X on the laptop
+  goes in the log line either way, so that the earlier contacts with it show. If N3FJP, JTAlert or GridTracker on the laptop has one of these
+  ports, Setup says so. F-keys pressed in N3FJP's own window send CW from the base only.
+- **Sound** (laptop's Setup): full, 16 kHz (about a third: everything up to 7 kHz) or 8 kHz
+  (about a sixth: up to 3.6 kHz, enough for SSB and digital modes), both ways. Filtered before
+  it is sent and after it arrives, so nothing folds back into the band. At full rate the sound
+  takes about 1.6 Mbit/s each way, its copy against Wi-Fi losses included.
+- **Late and lost sound**: each 5 ms packet also carries a copy of the one sent 25 ms before.
+  A missing packet is waited for as long as the player's buffer can cover it (Wi-Fi often
+  delivers late rather than never), then filled from its copy, and only then with silence.
+- **Minimized**, the laptop asks the base for no spectrum, meters or LCD, so the sound has
+  the network to itself; they come back with the window. Sound, CAT, decoded CW and PTT go
+  on as before.
+- **Link, last 30 s** (a line on the laptop's window): for the sound received and the sound
+  transmitted, the share of 5 ms pieces lost (played as silence), late (came after that),
+  saved by their copy, how often the player ran dry, and the buffer it keeps.
+- **Spectrum** (laptop's Setup): all the pictures the base makes, 8 or 2 a second, or Off, to
+  spare a slow network (each picture is up to 4 kB). With Off the deck shows instead; the sound
+  is the same in every case.
+- **Antennas:** the window on the laptop shows the base's antenna switch and KAT500, and needs no
+  addresses. A click there is a request: the base carries it out while the radio is receiving,
+  after a band change has settled (2 seconds), and the button lights when the switch or KAT500
+  reports it. It holds until the next band change; then the K3 (direct connect) or the base's
+  band table has its say again. The KAT500 itself remembers its port and mode for each band.
+  A request held back for 30 seconds, or still waiting when the band changes, is dropped.
+  The KAT500's **TUNE** needs **The remote may transmit**, and the watchdog stops it, and the
+  radio, when the base hears nothing from the laptop.
+- **KPA500:** the laptop's **AMP** button opens the base's amplifier: OPER and STBY, power, SWR,
+  temperature and faults. The base puts it in standby when the watchdog had to unkey the radio, and
+  when the laptop goes while it is using the amplifier (it put it in OPER, or transmitted with it).
+- **Voice:** at the base, under **Radio and video** in Setup, pick **Sound to the radio** (the output WSJT-X
+  uses there; on an FT-710 *USB Audio CODEC*). In LSB, USB, AM and FM the laptop then has a **PTT**
+  button: click to talk, click again to stop. With **SPACE talks** ticked, hold the space bar
+  instead; it does nothing while a box is being typed in or another window is in front. Set
+  **Mic** by the bar beside it and the radio's ALC. The microphone is open in these modes, so
+  that the first word is not lost, but sends only while PTT is on. The laptop's speaker is
+  silent meanwhile. On an FT-710 leave **MOD SOURCE** on AUTO (as it comes): keyed by CAT, it
+  takes the sound from USB. A K3 or KX3 must be set to its line input.
+- **WSJT-X, JS8Call, VARA on the laptop** need one virtual audio cable, such as the free
+  [VB-CABLE](https://vb-audio.com/Cable/) (Windows only lets programs choose sound devices that have a driver, so it cannot be
+  part of this program). It serves both directions: no received sound goes into it while the
+  program transmits.
+
+  | | In Radio Head's Setup on the laptop | In the program |
+  |---|---|---|
+  | Receive | **Sound to WSJT-X** = *CABLE Input* | sound input = *CABLE Output* |
+  | Transmit | **Sound from WSJT-X** = *CABLE Output* | sound output = *CABLE Input* |
+  | Rig and PTT | **Enable Hamlib server** | rig *Hamlib NET rigctl*, `127.0.0.1:4532`, PTT by CAT |
+
+  A line near the bottom of the laptop's window shows each part live: programs on Hamlib, the
+  received sound going into the cable, what is heard at its other end (in receive the same sound
+  coming round: the cable works), and PTT. **monitor** plays what the program sends on the
+  laptop's speaker, with its own level; all the way left is off.
+
+  Little sound is kept waiting (45 ms to begin with, more only as the network needs it), as VARA
+  and ARDOP need quick turns between sending and receiving. On Windows, set the cable and the
+  sound interface to 48000 Hz on both PCs.
+- **Disconnect remote** at the bottom of the base's window sends the remote away and keeps it out
+  until **Allow remote** is clicked. After a dropped connection the remote tries again by itself.
+- One remote at a time, from private (home network) addresses only. The password is never sent,
+  but what follows it is not encrypted. Do not forward the port (4540) to the internet.
 
 ### 2 m
 
@@ -608,12 +746,51 @@ near 20.6 MHz from folding onto the display.
 
 ### Other
 
+- **Amplifiers, per rig**: each amplifier's Setup section starts with **Use with this rig**
+  (kept per saved rig). Unticked, the program leaves that amp alone: no AMP button, no drive
+  limit, no connection (the GPA100's Bluetooth is let go when you switch to a rig without it).
+  Tick the GPA100 on a QRP rig (the KX3) and the KPA500 on the rig it is cabled to (the K3).
+- **KPA500 window**: its own window, like Antennas (the AMP button opens it). It can go to
+  another screen and opens where it was last, unless that screen is gone, and has its own
+  **Stay on top**. The power bar is green to 500 W, yellow to 600 and red above. **OFF** puts the
+  amplifier in standby and switches it off once nothing is transmitted; **ON** switches it on
+  again (its rear switch has to be on).
+- **Gather windows** (Setup, beside Apply & Save): brings this window, Antennas and the
+  KPA500 window to the top left of the main screen, for one lost on a screen no longer there.
+- **App Audio Interface** (shack PC's Setup, under Radio and video, per rig): WSJT-X, VARA,
+  fldigi and the like stay on one virtual audio cable whatever radio is in use, and Radio
+  Head carries the sound to and from that radio.
+  - **Sound to apps**: the output the apps hear (VB-CABLE: *CABLE Input*). Its other end is
+    then filled in at **Sound from apps** (*CABLE Output*). One cable does for both ways: no
+    received sound goes into it while an app transmits. None: the apps use the radio's sound
+    devices themselves.
+  - It needs **Sound from the radio** and **Sound to the radio** set for the rig.
+  - In every app, once: input *CABLE Output*, output *CABLE Input*, radio and PTT by Hamlib
+    NET rigctl at 127.0.0.1:4532. An app's sound goes to the radio only while it has PTT on
+    through Hamlib; PTT by a COM port or VOX does not count.
+  - PTT goes with the radio's input: on **MIC** an app's PTT is refused, so that no open mic
+    goes out in place of its tones. Programs need **LINE** on a K3 / KX3, **REAR** on an
+    FT-891 (the button left of VFO A, read from the radio; menu 11-05 in SSB, 08-09 in DATA)
+    and MOD SOURCE AUTO (or USB) on an FT-710. With an FT-891 whose interface is on the mic
+    jack, tick that in Setup.
+  - A line in the window shows the apps on Hamlib, both sound levels, PTT, and why an app
+    cannot transmit.
+  - FT-891 with a SignaLink: turn its DLY fully down. For digital modes the radio must be on
+    USB: DATA BFO (08-12) comes set to LSB, and SSB BFO (11-07) AUTO is LSB on 40 m and below.
+- **Sound to this PC** (Setup, under Radio and video, per rig): plays **Sound from the
+  radio** on this PC's speaker or headphones, in transmit too: the radio's sidetone and MON come
+  through as the radio puts them out (set them there), so QSK works as on the radio. Volume and
+  **Mute** sit in the bottom bar. The output that feeds the radio is never offered.
+- **crash.log**: if the program fails, what went wrong and where is added to `crash.log`
+  beside the settings file (on Windows the folder the program runs from, next to
+  `p3_config.json`; on Linux `~/.config/k3_p3/`), with the time (UTC) and version. Send it
+  along with a report. It starts again once it reaches 1 MB.
 - **CW decode**: a ticker of decoded CW, shown in CW and CW-REV only.
   Turn it on with the **CW Decode** button. In other modes the line goes, the decoder is
   turned off (no `TB;` polling) and the text is cleared; back in CW the line returns, and
   the decoder comes back on if it was on before.
   - The app decodes CW itself, from the radio's received audio, on any radio. In **Setup**,
-    under **CW decode, sound**, pick the sound
+    under **Radio and video**, **Sound from the radio**, pick the sound
     input that carries the radio's audio: on an FT-710 the one its USB cable brings (usually
     *USB Audio CODEC*), on an FT-891, K3 or KX3 the one its interface or cable is on. The
     level shows below it while CW Decode is on in CW. With no input picked, a K3 or KX3 shows
@@ -663,6 +840,11 @@ near 20.6 MHz from folding onto the display.
   twice a second while tuning. **PTT over Bluetooth** also sends TX on and off; it
   arrives a little after the radio keys, so for digital modes and anything timing
   critical wire the amp's **KEY** jack to the radio's PTT output and leave it off.
+  With an **Elecraft KPA500** the same button opens its window instead. Connect a USB serial cable
+  from this PC to the amplifier's **RS232 PC** jack (straight through, not the XCVR jack), and pick
+  its COM port in **Setup**, under **Amplifier: Elecraft KPA500** (each saved rig has its own). The
+  radio keys the amplifier and sets its band as before. **OPER** is carried out only while the radio
+  is receiving and the amplifier has no fault; **STBY** at once.
 - **Stay on Top**, and a **Light / Dark** theme.
 - The status bar shows TX/RX, the CAT connection, and the P3 video or I/Q input
   connection.
@@ -676,9 +858,9 @@ with buttons to turn it. It talks to **PstRotatorAz** over UDP:
   call in the log line (or, with none, the heading PstRotatorAz is turning to). Both show
   as numbers beside the compass. N is at the top, with degrees marked every 30.
 - **Only on the rotator's bands**: in **Setup**, under **Rotator**, tick the bands your
-  rotatable antenna covers (40 M to 6 M, and 2 M; 20, 15 and 10 M to start with). The compass comes
-  and goes as VFO A changes band, and on a band not ticked nothing turns, even in AUTO. If
-  the antenna is still turning when you change band, the compass stays, with **STOP**,
+  rotatable antenna covers (40 M to 6 M, and 2 M; 20, 15 and 10 M to start with). On a band not
+  ticked (VFO A's) the compass is greyed out and nothing turns, even in AUTO. If the
+  antenna is still turning when you change band, the compass stays lit, with **STOP**,
   until it stops.
 - **AUTO / MAN**: in AUTO the rotator turns to each new bearing N3FJP looks up. In MAN it
   turns only on **GO**. **STOP** always stops it: it sends STOP and also tells PstRotatorAz
@@ -955,6 +1137,7 @@ src/
   main.rs       Main window, Setup window, VFO dialog, panadapter tuning
   comms.rs      Serial CAT thread, rig state, band/mode tables
   yaesu.rs      Yaesu radios: K3 CAT to Yaesu CAT and back
+  remote.rs     The link between two PCs: sharing the radio, and using a shared one
   audio.rs      The radio's received audio, from a sound-card input
   cwdecode.rs   CW decoder working on that audio; cwlisten.rs runs it for the decode line
   ft710.rs      The FT-710's scope over USB (LibFT4222)
@@ -993,6 +1176,7 @@ src/
 | Sub receiver | `SB0` / `SB1` (dual watch on the KX3) |
 | Noise controls | `NB0` / `NB1` / `NB;` noise blanker; NR and NTCH read back with `K31;DS;K30;` (DS extra icon byte) |
 | XFIL (K3, CW) | `SWH29` holds XFIL (DUAL PB on / off); `IC;` reads it back, on a band / mode change and after each click |
+| APF (KX3, CW) | `SWT20` taps APF; `IC;` reads it back the same way |
 | VFO lock | `LK` / `LK$` (0 unlocked, 1 locked) |
 | Mic input | LINE: `MN015;MP000;MN053;UP;UP;UP;MN255;` MIC: `MN015;MP000;MN053;DN;DN;DN;MN255;` |
 | Mic input (KX3) | LINE: `MN135;MP000;MN082;MP000;MN255;` MIC: `MN135;MP016;MN082;MP001;MN255;` |

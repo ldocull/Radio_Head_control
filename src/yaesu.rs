@@ -616,6 +616,22 @@ impl<P: Read + Write> YaesuLink<P> {
         self.out.extend(k3.bytes());
     }
 
+    /// The menu entry that says where the transmit sound comes from in the mode in use (None:
+    /// CW and RTTY take none)
+    fn sound_menu(&self) -> Option<&'static str> {
+        Some(match (self.model, self.mode) {
+            (Model::Ft891, '1' | '2') => "EX1105",
+            (Model::Ft891, '8' | 'C') => "EX0809",
+            (Model::Ft891, '4' | 'B') => "EX0901",
+            (Model::Ft891, '5' | 'D') => "EX0605",
+            (Model::Ft710, '1' | '2') => "EX010114",
+            (Model::Ft710, '8' | 'C' | 'E') => "EX010414",
+            (Model::Ft710, '4' | 'B' | 'A' | 'F') => "EX010313",
+            (Model::Ft710, '5' | 'D') => "EX010214",
+            _ => return None,
+        })
+    }
+
     fn is_cw(&self) -> bool {
         matches!(self.mode, '3' | '7')
     }
@@ -780,7 +796,7 @@ impl<P: Read + Write> YaesuLink<P> {
             return String::new(); // asked by vfo_step
         }
         match c {
-            "FA" | "FB" | "KS" | "LK" | "VX" => return format!("{};", c),
+            "FA" | "FB" | "KS" | "LK" | "VX" | "PC" => return format!("{};", c),
             "MD" => return "MD0;".into(),
             "MD$" => return "MD1;".into(),
             "BN" | "BN$" => {
@@ -805,6 +821,21 @@ impl<P: Read + Write> YaesuLink<P> {
             // attenuator (RA+). A click asks the radio first, so a change made on its own
             // panel counts.
             "FE" => return "PA0;RA0;".into(),
+            // Where the transmit sound comes from
+            "XS" => match self.sound_menu() {
+                Some(m) => return format!("{};", m),
+                None => {
+                    self.say("XS9;");
+                    return String::new();
+                }
+            },
+            // FT-891: the mic, or the rear jack (the FT-710's AUTO needs no switching)
+            "XS0" | "XS1" => {
+                return match self.sound_menu() {
+                    Some(m) if self.model == Model::Ft891 => format!("{}{};{};", m, &c[2..], m),
+                    _ => String::new(),
+                }
+            }
             "PA+" => {
                 let f = &mut self.front_end;
                 f.pre_clicks = (f.pre_clicks + 1).min(12);
@@ -905,6 +936,11 @@ impl<P: Read + Write> YaesuLink<P> {
                 }
                 // The same band numbers on both
                 "BN" if digits(arg) => return format!("BS{};", arg),
+                // RF power in watts (5-100 on both)
+                "PC" if digits(arg) && arg.len() == 3 => {
+                    let w: u32 = arg.parse().unwrap_or(0);
+                    return format!("PC{:03};", w.clamp(5, 100));
+                }
                 "MD" => {
                     let (side, m) = match arg.strip_prefix('$') {
                         Some(m) => ('1', m),
@@ -1058,7 +1094,13 @@ impl<P: Read + Write> YaesuLink<P> {
                     _ => self.say(&format!("TQ{};", tx)),
                 }
             }
-            "PC" => self.got_watts = arg.trim().parse().ok(),
+            "PC" => {
+                self.got_watts = arg.trim().parse().ok();
+                // The power TUNE uses for a moment is not the one to show
+                if let (Some(w), Tune::Off) = (self.got_watts, &self.tune) {
+                    self.say(&format!("PC{:03};", w));
+                }
+            }
             "SM" => {
                 if let Ok(v) = arg[1..].parse::<f32>() {
                     self.say(&format!("BG{:02};", interpolate(&S_CAL, v).round() as u32));
@@ -1083,6 +1125,16 @@ impl<P: Read + Write> YaesuLink<P> {
                         }
                         _ => {}
                     }
+                }
+            }
+            // For the app: 0 the mic, 1 what programs use, 2 a jack they do not
+            "EX" => {
+                let menu = self.sound_menu().and_then(|m| arg.strip_prefix(&m[2..]));
+                match (self.model, menu) {
+                    (_, Some("0")) => self.say("XS0;"),
+                    (Model::Ft891, Some("1")) | (Model::Ft710, Some("1" | "3")) => self.say("XS1;"),
+                    (Model::Ft710, Some("2")) => self.say("XS2;"),
+                    _ => {}
                 }
             }
             "NA" => self.narrow = flag(&arg[1..]) == '1',
@@ -1182,7 +1234,7 @@ fn is_question(cmd: &str) -> bool {
         cmd,
         "FA" | "FB" | "MD0" | "MD1" | "VS" | "ST" | "TX" | "SM0" | "RM5" | "RM6" | "SH0" | "IS0" | "KP"
             | "PC" | "BI" | "KM5" | "NB0" | "NR0" | "BC0" | "GT0" | "PA0" | "RA0" | "VX" | "LK" | "KS" | "NA0"
-            | "OI" | "KR"
+            | "OI" | "KR" | "EX1105" | "EX0809" | "EX0901" | "EX0605" | "EX010114" | "EX010414" | "EX010313" | "EX010214"
     )
 }
 
@@ -1295,6 +1347,34 @@ mod tests {
         l.port.sent.clear();
         while heard(l, "") != "" {}
         l.port.sent.clone()
+    }
+
+    #[test]
+    fn where_the_transmit_sound_comes_from() {
+        let mut l = link(); // FT-710, USB
+        assert_eq!(sent(&mut l, "XS;"), "EX010114;");
+        assert_eq!(heard(&mut l, "EX0101143;"), "XS1;", "AUTO");
+        assert_eq!(heard(&mut l, "EX0101140;"), "XS0;", "MIC");
+        assert_eq!(heard(&mut l, "EX0101142;"), "XS2;", "REAR");
+        assert_eq!(sent(&mut l, "XS1;"), "", "never changed on the FT-710");
+        l.mode = 'C';
+        assert_eq!(sent(&mut l, "XS;"), "EX010414;");
+        assert_eq!(heard(&mut l, "EX0101140;"), "", "an answer for the mode before");
+        l.model = Model::Ft891;
+        assert_eq!(sent(&mut l, "XS;"), "EX0809;");
+        l.mode = '2';
+        assert_eq!(sent(&mut l, "XS1;"), "EX11051;EX1105;");
+        assert_eq!(heard(&mut l, "EX11051;"), "XS1;");
+        assert_eq!(heard(&mut l, "EX11050;"), "XS0;");
+    }
+
+    #[test]
+    fn rf_power_passes_both_ways() {
+        let mut l = link();
+        assert_eq!(sent(&mut l, "K22;PC;K20;"), "PC;", "the K22 / K20 mean nothing here");
+        assert_eq!(sent(&mut l, "PC050;PC;"), "PC050;PC;");
+        assert_eq!(sent(&mut l, "PC001;"), "PC005;", "5 W is its least");
+        assert_eq!(heard(&mut l, "PC050;"), "PC050;");
     }
 
     #[test]

@@ -43,6 +43,83 @@ pub struct AppConfig {
     // an Elecraft's own decoding is shown then)
     #[serde(default)]
     pub cw_audio_in: String,
+    // The radio is at another PC running this program (the base): where, and its password.
+    // While on, the radio and panadapter kind below follow the base; remote_was holds this
+    // PC's own.
+    #[serde(default)]
+    pub remote_on: bool,
+    #[serde(default)]
+    pub remote_host: String,
+    #[serde(default = "default_remote_port")]
+    pub remote_port: u16,
+    #[serde(default)]
+    pub remote_password: String,
+    // The radio's sound at the remote: the speaker ("" = the PC's default output), its volume
+    // (0 to 1) and mute, and an output that feeds WSJT-X and the like ("" = none)
+    #[serde(default)]
+    pub remote_speaker: String,
+    #[serde(default = "default_remote_volume")]
+    pub remote_volume: f32,
+    #[serde(default)]
+    pub remote_mute: bool,
+    #[serde(default)]
+    pub remote_feed: String,
+    // Make a sidetone for CW and TUNE sent from here (the radio's own does not come over)
+    #[serde(default = "default_true")]
+    pub remote_sidetone: bool,
+    /// The spectrum from the base, pictures a second at most: 0 = none, 100 = all it makes
+    #[serde(default = "default_remote_spectrum")]
+    pub remote_spectrum: u32,
+    /// The sound both ways at about this many samples a second (0: as the sound cards run)
+    #[serde(default)]
+    pub remote_sound_rate: u32,
+    // Sending from the remote: the microphone ("" = the PC's default input) and its gain, the
+    // input that carries WSJT-X's sound ("" = none), and the space bar as PTT
+    #[serde(default)]
+    pub remote_mic: String,
+    #[serde(default = "default_one")]
+    pub remote_mic_gain: f32,
+    #[serde(default)]
+    pub remote_programs: String,
+    #[serde(default)]
+    pub remote_space_ptt: bool,
+    // How loud the speaker here plays what a program (WSJT-X) is sending, 0 = not at all
+    #[serde(default = "default_monitor")]
+    pub remote_monitor: f32,
+    // The base's N3FJP stands on this PC's localhost, for this program and WSJT-X
+    #[serde(default = "default_true")]
+    pub remote_logger: bool,
+    #[serde(default)]
+    pub remote_was: Option<RemoteWas>,
+    // This PC's radio is shared with one remote on the home network
+    #[serde(default)]
+    pub share_enabled: bool,
+    #[serde(default = "default_remote_port")]
+    pub share_port: u16,
+    #[serde(default)]
+    pub share_password: String,
+    // The remote may transmit, and the watchdog's time (see remote.rs)
+    #[serde(default)]
+    pub share_tx: bool,
+    #[serde(default = "default_watchdog_ms")]
+    pub share_watchdog_ms: u32,
+    // The sound output that feeds the radio, for a remote's voice and data ("" = none; per rig)
+    #[serde(default)]
+    pub radio_sound_out: String,
+    // The radio's sound played on this PC's speaker, at the shack ("" = not played; per rig).
+    // Volume and Mute are the remote's (remote_volume, remote_mute).
+    #[serde(default)]
+    pub pc_speaker: String,
+    // App Audio Interface at the shack (programs.rs; per rig): the output that programs hear
+    // ("" = off, programs use the radio's sound devices themselves) and the input at which
+    // they are heard, usually the two ends of one virtual cable.
+    #[serde(default)]
+    pub app_sound_to: String,
+    #[serde(default)]
+    pub app_sound_from: String,
+    // FT-891: the programs' interface is on the mic jack, so MIC is right for them
+    #[serde(default)]
+    pub app_on_mic: bool,
     pub window_x: f32,
     pub window_y: f32,
     pub window_width: f32,
@@ -65,6 +142,17 @@ pub struct AppConfig {
     pub rigctld_host: String,
     #[serde(default = "default_hamlib_port")]
     pub rigctld_port: u16,
+    /// Elecraft KPA500 amplifier: its COM port ("" = none). Kept per rig.
+    #[serde(default)]
+    pub kpa_port: String,
+    /// This rig has the KPA500 / the GPA100 (Setup's "Use with this rig"; kept per rig). Without
+    /// it the amp is left alone: no AMP button, no drive limit, no connection.
+    #[serde(default)]
+    pub kpa_used: bool,
+    #[serde(default)]
+    pub gpa_used: bool,
+    #[serde(default = "default_kpa_rate")]
+    pub kpa_rate: u32,
     // Xiegu GPA100 amplifier over Bluetooth: follows VFO A's band while amp_enabled (the
     // AMP button), and keys with the radio over Bluetooth if amp_ptt_ble
     #[serde(default)]
@@ -73,6 +161,20 @@ pub struct AppConfig {
     pub amp_address: Option<String>,
     #[serde(default)]
     pub amp_ptt_ble: bool,
+    /// Where the KPA500 window was last, in the screen's pixels
+    #[serde(default)]
+    pub kpa_window_px: Option<[f32; 2]>,
+    #[serde(default)]
+    pub kpa_on_top: bool,
+    /// By band: the radio's power before it was lowered for the KPA500, still to be put back
+    #[serde(default)]
+    pub kpa_power_before: Vec<(Option<u8>, f32)>,
+    /// The most drive the KPA500 gets in operate, and the GPA100 while in use, watts
+    /// (power.rs holds every power command to it)
+    #[serde(default = "default_kpa_drive")]
+    pub kpa_drive: f32,
+    #[serde(default = "default_gpa_drive")]
+    pub gpa_drive: f32,
     // Optional link to N3FJP's TCP API (N3FJP is the server; this app connects to it).
     #[serde(default)]
     pub n3fjp_enabled: bool,
@@ -291,6 +393,26 @@ pub fn rtl_default_offset(mode: &str) -> i32 {
     }
 }
 
+fn default_watchdog_ms() -> u32 {
+    500
+}
+
+fn default_monitor() -> f32 {
+    0.3
+}
+
+fn default_remote_volume() -> f32 {
+    0.7
+}
+
+fn default_remote_spectrum() -> u32 {
+    100
+}
+
+fn default_remote_port() -> u16 {
+    crate::remote::DEFAULT_PORT
+}
+
 fn default_rtl_addr() -> String {
     "127.0.0.1:1234".into()
 }
@@ -338,6 +460,18 @@ fn default_cont_filter_feeds() -> [bool; 3] {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_kpa_drive() -> f32 {
+    24.0
+}
+
+fn default_gpa_drive() -> f32 {
+    5.0
+}
+
+fn default_kpa_rate() -> u32 {
+    38400
 }
 
 fn default_rigctld_host() -> String {
@@ -418,6 +552,34 @@ impl Default for AppConfig {
             two_speakers: None,
             cw_decode_enabled: false,
             cw_audio_in: String::new(),
+            remote_on: false,
+            remote_host: String::new(),
+            remote_port: default_remote_port(),
+            remote_password: String::new(),
+            remote_speaker: String::new(),
+            remote_volume: default_remote_volume(),
+            remote_mute: false,
+            remote_feed: String::new(),
+            remote_sidetone: true,
+            remote_spectrum: 100,
+            remote_sound_rate: 0,
+            remote_mic: String::new(),
+            remote_mic_gain: 1.0,
+            remote_programs: String::new(),
+            remote_space_ptt: false,
+            remote_monitor: default_monitor(),
+            remote_logger: true,
+            remote_was: None,
+            share_enabled: false,
+            share_port: default_remote_port(),
+            share_password: String::new(),
+            share_tx: false,
+            share_watchdog_ms: default_watchdog_ms(),
+            radio_sound_out: String::new(),
+            pc_speaker: String::new(),
+            app_sound_to: String::new(),
+            app_sound_from: String::new(),
+            app_on_mic: false,
             window_x: 100.0,
             window_y: 100.0,
             window_width: 920.0,
@@ -432,9 +594,18 @@ impl Default for AppConfig {
             cat_link: CatLink::default(),
             rigctld_host: default_rigctld_host(),
             rigctld_port: default_hamlib_port(),
+            kpa_port: String::new(),
+            kpa_rate: 38400,
             amp_enabled: false,
+            kpa_used: false,
+            gpa_used: false,
             amp_address: None,
             amp_ptt_ble: false,
+            kpa_window_px: None,
+            kpa_on_top: false,
+            kpa_power_before: Vec::new(),
+            kpa_drive: 24.0,
+            gpa_drive: 5.0,
             n3fjp_enabled: false,
             n3fjp_host: default_n3fjp_host(),
             n3fjp_port: default_n3fjp_port(),
@@ -574,6 +745,16 @@ impl Radio {
     }
 }
 
+/// What this PC had set before it became a remote (the base's settings take their place)
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct RemoteWas {
+    radio: Radio,
+    has_2m: bool,
+    p3_present: bool,
+    iq_pan: bool,
+    iq_source: IqSource,
+}
+
 /// A saved rig: a name, and the settings that belong to that radio and its station.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct Rig {
@@ -581,12 +762,13 @@ pub struct Rig {
     pub settings: serde_json::Map<String, serde_json::Value>,
 }
 
-/// The settings a rig keeps, with everything that starts "iq_" or "rtl_". The rest (window,
+/// The settings a rig keeps, with everything that starts "iq_", "rtl_" or "remote_". The rest (window,
 /// logger, spots, CW messages, rotator, amplifier, ...) is the same for every rig.
-const RIG_SETTINGS: [&str; 17] = [
+const RIG_SETTINGS: [&str; 26] = [
     "radio", "comm_port", "comm_rate", "cat_link", "rigctld_host", "rigctld_port", "video_source",
     "p3_present", "p3_deck", "bare_deck", "show_meters", "mic_line_in", "two_speakers", "has_2m",
-    "scope_avg", "classic_meter", "cw_audio_in",
+    "scope_avg", "classic_meter", "cw_audio_in", "radio_sound_out", "kpa_port", "kpa_rate",
+    "pc_speaker", "kpa_used", "gpa_used", "app_sound_to", "app_sound_from", "app_on_mic",
 ];
 
 /// What goes with a make of radio: its COM port and the way its spectrum is shown.
@@ -694,7 +876,7 @@ impl AppConfig {
             return Default::default();
         };
         all.into_iter()
-            .filter(|(k, _)| RIG_SETTINGS.contains(&k.as_str()) || k.starts_with("iq_") || k.starts_with("rtl_"))
+            .filter(|(k, _)| RIG_SETTINGS.contains(&k.as_str()) || ["iq_", "rtl_", "remote_"].iter().any(|p| k.starts_with(p)))
             .collect()
     }
 
@@ -702,8 +884,25 @@ impl AppConfig {
     /// alone until the user says which rig this is.
     pub fn rig_radio_differs(&self) -> bool {
         self.rig.and_then(|i| self.rigs.get(i)).is_some_and(|r| {
+            // (a remote rig is whatever the base has)
+            let remote = r.settings.get("remote_on").and_then(|v| v.as_bool()).unwrap_or(false);
+            if remote || self.remote_on {
+                return remote != self.remote_on;
+            }
             r.settings.get("radio") != serde_json::to_value(self.radio).ok().as_ref()
         })
+    }
+
+    /// What the title bar calls the radio in use: the saved rig's name, or the radio's own
+    /// (none saved, or another radio picked since).
+    pub fn rig_title(&self) -> String {
+        let saved = self.rig.and_then(|i| self.rigs.get(i)).filter(|_| !self.rig_radio_differs());
+        let name = saved.map(|r| r.name.trim()).filter(|n| !n.is_empty()).unwrap_or(self.radio.label());
+        if self.remote_on && !name.to_lowercase().contains("remote") {
+            format!("{} (remote)", name)
+        } else {
+            name.to_string()
+        }
     }
 
     /// Keep the live settings as a new rig, and make it the one in use.
@@ -731,6 +930,16 @@ impl AppConfig {
         let Ok(serde_json::Value::Object(mut all)) = serde_json::to_value(&*self) else {
             return false;
         };
+        // (a rig saved before there was this setting has no KPA500)
+        all.insert("kpa_port".into(), "".into());
+        all.insert("pc_speaker".into(), "".into());
+        all.insert("app_sound_to".into(), "".into());
+        all.insert("app_sound_from".into(), "".into());
+        all.insert("app_on_mic".into(), false.into());
+        all.insert("kpa_used".into(), false.into());
+        all.insert("gpa_used".into(), false.into());
+        all.insert("remote_spectrum".into(), default_remote_spectrum().into());
+        all.insert("remote_sound_rate".into(), 0.into());
         all.extend(self.rigs[i].settings.clone());
         match serde_json::from_value::<AppConfig>(all.into()) {
             Ok(cfg) => {
@@ -826,8 +1035,49 @@ impl AppConfig {
         true
     }
 
+    /// The radio is at another PC (true), or here: puts back what this PC had then.
+    pub fn set_remote(&mut self, on: bool) {
+        if on == self.remote_on {
+            return;
+        }
+        self.remote_on = on;
+        if on {
+            self.remote_was = Some(RemoteWas {
+                radio: self.radio,
+                has_2m: self.has_2m,
+                p3_present: self.p3_present,
+                iq_pan: self.iq_pan,
+                iq_source: self.iq_source,
+            });
+            self.p3_present = false;
+        } else if let Some(w) = self.remote_was.take() {
+            (self.radio, self.has_2m) = (w.radio, w.has_2m);
+            (self.p3_present, self.iq_pan, self.iq_source) = (w.p3_present, w.iq_pan, w.iq_source);
+        }
+    }
+
+    /// Show the base's radio and panadapter. Returns whether anything changed.
+    pub fn follow_base(&mut self, b: &crate::remote::BaseInfo) -> bool {
+        use crate::remote::Pan;
+        // (the base puts its I/Q right itself, so it is drawn like an RTL-SDR's: no trims)
+        let want = (b.radio, b.has_2m, b.pan != Pan::None && self.remote_spectrum > 0, if b.pan == Pan::Scope { IqSource::Scope } else { IqSource::Rtl });
+        if want == (self.radio, self.has_2m, self.iq_pan, self.iq_source) && !self.p3_present {
+            return false;
+        }
+        (self.radio, self.has_2m, self.iq_pan, self.iq_source) = want;
+        self.p3_present = false;
+        true
+    }
+
     /// Where the CAT worker connects
     pub fn cat_target(&self) -> crate::comms::CatTarget {
+        if self.remote_on {
+            return crate::comms::CatTarget::Remote {
+                host: self.remote_host.trim().to_string(),
+                port: self.remote_port,
+                password: self.remote_password.clone(),
+            };
+        }
         // (The Hamlib link passes K3 commands through, so a Yaesu is always on a COM port)
         let link = if self.radio.is_yaesu() { CatLink::ComPort } else { self.cat_link };
         match link {
@@ -892,13 +1142,17 @@ impl AppConfig {
 
     /// The I/Q offset for VFO A's mode (each source keeps its own).
     pub fn iq_offset(&self) -> i32 {
+        self.iq_offset_in(&self.mode)
+    }
+
+    pub fn iq_offset_in(&self, mode: &str) -> i32 {
         if self.iq_source == IqSource::Scope {
             return 0; // it knows its own frequencies
         }
         if self.iq_source == IqSource::Rtl {
-            self.rtl_offsets.get(&self.mode).copied().unwrap_or(rtl_default_offset(&self.mode))
+            self.rtl_offsets.get(mode).copied().unwrap_or(rtl_default_offset(mode))
         } else {
-            self.iq_offsets.get(&self.mode).copied().unwrap_or(self.iq_offset_hz)
+            self.iq_offsets.get(mode).copied().unwrap_or(self.iq_offset_hz)
         }
     }
 
@@ -954,12 +1208,26 @@ impl AppConfig {
         let path = crate::platform::config_read_path(CONFIG_FILE);
         if path.exists() {
             if let Ok(data) = fs::read_to_string(&path) {
-                if let Ok(cfg) = serde_json::from_str(&data) {
+                if let Some(cfg) = Self::read(&data) {
                     return cfg;
                 }
+                // (the next save would write over it)
+                let _ = fs::copy(&path, path.with_extension("json.bad"));
             }
         }
         Self::default()
+    }
+
+    /// Settings from a file's text. One that is missing there, as from an older version, gets
+    /// its default: it must never cost the user all the others.
+    fn read(data: &str) -> Option<Self> {
+        if let Ok(cfg) = serde_json::from_str(data) {
+            return Some(cfg);
+        }
+        let serde_json::Value::Object(theirs) = serde_json::from_str(data).ok()? else { return None };
+        let serde_json::Value::Object(mut all) = serde_json::to_value(Self::default()).ok()? else { return None };
+        all.extend(theirs);
+        serde_json::from_value(all.into()).ok()
     }
 
     pub fn save(&self) {
@@ -972,6 +1240,33 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whatever setting an older file lacks, the rest of it counts
+    #[test]
+    fn an_older_file_keeps_its_settings() {
+        let c = AppConfig { comm_port: "COM17".into(), share_password: "73".into(), ..AppConfig::default() };
+        let serde_json::Value::Object(all) = serde_json::to_value(&c).unwrap() else { panic!() };
+        for key in all.keys() {
+            let mut older = all.clone();
+            older.remove(key);
+            let got = AppConfig::read(&serde_json::Value::from(older).to_string()).unwrap_or_else(|| panic!("without {}", key));
+            assert!(got.comm_port == "COM17" || key == "comm_port", "without {}", key);
+            assert!(got.share_password == "73" || key == "share_password", "without {}", key);
+        }
+        // This is what loads it directly, with no help
+        for key in ["kpa_port", "kpa_rate"] {
+            let mut older = all.clone();
+            older.remove(key);
+            assert!(serde_json::from_value::<AppConfig>(older.into()).is_ok(), "{}", key);
+        }
+        assert!(AppConfig::read("nonsense").is_none());
+        // A rig saved before the KPA500 was known has none, whatever the rig before it had
+        let mut c = AppConfig { kpa_port: "COM9".into(), ..AppConfig::default() };
+        let mut settings = c.rig_settings();
+        settings.remove("kpa_port");
+        c.rigs = vec![Rig { name: "old".into(), settings }];
+        assert!(c.use_rig(0) && c.kpa_port.is_empty());
+    }
 
     /// Trying the FT-710 must leave the K3's port and panadapter as they were
     #[test]
@@ -1029,13 +1324,16 @@ mod tests {
         c.cw_my_call = "WR9R".into();
         c.rtl_offsets.insert("CW".into(), 40);
         assert_eq!(c.next_rig_name(), "Rig-1 K3 / K3S");
+        assert_eq!(c.rig_title(), "K3 / K3S");
         c.save_rig_as("Rig-1 K3 / K3S");
         // Setting up the next radio does not touch the saved K3
         c.set_radio(Radio::FT891);
         c.comm_port = "COM20".into();
         assert!(c.rig_radio_differs());
+        assert_eq!(c.rig_title(), "Yaesu FT-891");
         assert_eq!(c.next_rig_name(), "Rig-2 Yaesu FT-891");
         c.save_rig_as("Shack 891");
+        assert_eq!(c.rig_title(), "Shack 891");
         assert!(!c.rig_radio_differs());
         assert!(c.use_rig(0));
         assert!(c.radio == Radio::K3 && c.comm_port == "COM4" && c.p3_present && c.rtl_if_hz == K3_IF_HZ);

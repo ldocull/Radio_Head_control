@@ -1,6 +1,6 @@
 [package]
 name = "Radio_Head"
-version = "2.3.0"
+version = "2.4.0"
 description = "Radio Head Control: panadapter and station control for Elecraft and Yaesu radios"
 edition = "2021"
 license = "GPL-3.0-or-later"
@@ -25,6 +25,9 @@ btleplug = "0.13"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 futures = "0.3"
 uuid = "1"
+# The password check between two PCs (see src/remote.rs)
+sha2 = "0.10"
+getrandom = "0.2"
 
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"
@@ -59,3 +62,9 @@ assets = [
     ["packaging/linux/radio_head.png", "usr/share/icons/hicolor/128x128/apps/", "644"],
     ["README.md", "usr/share/doc/radio-head-control/README.md", "644"],
 ]
+
+# Line tables (in the .pdb on Windows, a separate file on Linux): a crash in crash.log then
+# names the source line. No effect on speed.
+[profile.release]
+debug = "line-tables-only"
+split-debuginfo = "packed"
