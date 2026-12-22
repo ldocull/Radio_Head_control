@@ -8,6 +8,11 @@ between them from one list. (Linux: see [Linux](#linux).)
 [Upgrading from K3_P3](#upgrading-from-k3_p3). It has nothing to do with the RadioHead
 Arduino library.*
 
+**Radio Head Control is free.** If it has earned a place in your shack, you can
+[buy WR9R a coffee by PayPal](https://paypal.me/wr9r). Bug reports and stories of how you
+use it are just as welcome: [open an issue](https://github.com/ldocull/Radio_Head_control/issues).
+73, Larry
+
 - **K3 with a P3**: it shows the P3's SVGA video on your PC screen, and you tune the K3 by
   clicking, dragging or scrolling right on the panadapter.
 - **I/Q panadapter (KX3, or a K3 without a P3)**: it draws its own spectrum and waterfall
