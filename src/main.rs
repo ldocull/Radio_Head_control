@@ -352,6 +352,8 @@ struct ElecraftP3App {
     app_radio_in: Option<(String, remote::SoundJob)>,
     app_in: Option<(String, remote::SoundJob)>,
     programs: programs::Programs,
+    /// Since when nothing has come out of the apps' cable
+    app_silent: Option<Instant>,
     /// At the shack: the radio's sound on this PC's speaker (pc_speaker), and what reads it
     pc_out: audio::Output,
     pc_in: Option<(String, remote::SoundJob)>,
@@ -653,6 +655,7 @@ impl ElecraftP3App {
             app_radio_in: None,
             app_in: None,
             programs,
+            app_silent: None,
             pc_out: Default::default(),
             pc_in: None,
             ptt_click: false,
@@ -838,7 +841,18 @@ impl ElecraftP3App {
     fn level_bar(ui: &mut egui::Ui, level: f32, width: f32) {
         let part = (1.0 + 20.0 * level.max(1e-5).log10() / 50.0).clamp(0.0, 1.0);
         let color = if level >= 0.98 { widgets::TX_COLOR } else { egui::Color32::from_rgb(60, 190, 110) };
-        ui.add(egui::ProgressBar::new(part).desired_width(width).desired_height(10.0).rounding(2.0).fill(color));
+        // (drawn here: a ProgressBar shows a stub even at nothing)
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 10.0), egui::Sense::hover());
+        ui.painter().rect_filled(rect, 2.0, ui.visuals().extreme_bg_color);
+        if part > 0.0 {
+            let full = egui::Rect::from_min_size(rect.min, egui::vec2(width * part, 10.0));
+            ui.painter().rect_filled(full, 2.0, color);
+        }
+        resp.on_hover_text(if part > 0.0 {
+            format!("{:.0} dB", 20.0 * level.max(1e-5).log10())
+        } else {
+            "no sound".to_string()
+        });
     }
 
     /// At the remote: a call picked in WSJT-X goes in the log line, as if typed there, so that
@@ -2934,8 +2948,16 @@ impl ElecraftP3App {
             } else {
                 ui.label(small("PTT off".into()).weak());
             }
+            // In receive what goes into the cable must come out of it
+            if v.keyed || v.level > 0.001 || peak < 0.003 {
+                self.app_silent = None;
+            }
+            let silent = !v.keyed && peak >= 0.003 && v.level <= 0.001;
+            let dead = silent && self.app_silent.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(4);
             let elecraft = !self.config.radio.is_yaesu();
-            let said = if !v.note.is_empty() {
+            let said = if dead {
+                "sound goes into the cable but none comes out: restart Windows, or reinstall the cable".into()
+            } else if !v.note.is_empty() {
                 v.note
             } else if !v.refuse.is_empty() {
                 format!("apps cannot transmit: {}", v.refuse)
@@ -3030,7 +3052,7 @@ impl ElecraftP3App {
             } else {
                 ui.label(
                     egui::RichText::new(format!(
-                        "In every app: input {}, output {}, radio and PTT by Hamlib NET rigctl 127.0.0.1:{}",
+                        "In every app: input {},\noutput {},\nradio and PTT by Hamlib NET rigctl 127.0.0.1:{}",
                         self.config.app_sound_from, self.config.app_sound_to, self.config.hamlib_port
                     ))
                     .small()
