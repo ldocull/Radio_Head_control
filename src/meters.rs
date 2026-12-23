@@ -206,6 +206,13 @@ fn po_scale(full_scale_w: f32) -> &'static Scale {
     } else if full_scale_w > 20.0 { &CLASSIC_PO_100 } else { &CLASSIC_PO_10 }
 }
 
+/// The rated power on a scale, above which it is red: 100 W, 500 W for the KPA500, 10 W for
+/// the KX3 and the K3 on 2 m. Always its last figure but one.
+fn rated(scale: &Scale) -> (f32, f32) {
+    let r = scale[scale.len() - 2];
+    (r.0, r.1)
+}
+
 fn classic_target(which: ClassicMeter, b: &MeterBallistics, r: &MeterReadings) -> f32 {
     match which {
         _ if !r.tx => place(&CLASSIC_S, r.s_ratio * 21.0),
@@ -281,6 +288,17 @@ pub fn draw_classic_meter(
     arc(&upper, -0.9, 0.0, white);
     arc(&upper, 0.0, 0.99, blue);
     ticks(&upper, &CLASSIC_S, 15.0, true);
+    if which == ClassicMeter::Po {
+        // A band under the scale line, above the rated power
+        let from = rated(po_scale(b.full_scale_w)).1;
+        let pts = (0..=16)
+            .map(|i| {
+                let (x, y) = lower(from + (0.95 - from) * i as f32 / 16.0);
+                at(x, y + 3.4)
+            })
+            .collect();
+        painter.add(egui::Shape::line(pts, egui::Stroke::new(6.0_f32 * sc, egui::Color32::from_rgb(235, 40, 40))));
+    }
     arc(&lower, -0.95, 0.95, white);
     let (scale, name): (&Scale, _) = match which {
         ClassicMeter::Po => (po_scale(b.full_scale_w), "PO"),
@@ -533,6 +551,14 @@ pub fn draw_analog_meter(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn red_starts_at_the_rated_power() {
+        assert_eq!(rated(po_scale(K3_FULL_SCALE_W)).0, 100.0);
+        assert_eq!(rated(po_scale(AMP_FULL_SCALE_W)).0, 500.0);
+        assert_eq!(rated(po_scale(KX3_FULL_SCALE_W)).0, 10.0);
+        assert_eq!(rated(po_scale(K3_VHF_FULL_SCALE_W)).0, 10.0);
+    }
 
     #[test]
     fn classic_needle_points_at_the_figures() {
