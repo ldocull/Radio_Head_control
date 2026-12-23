@@ -432,11 +432,7 @@ pub fn draw_analog_meter(
     } else {
         egui::Color32::from_rgb(55, 62, 74)
     };
-    let label_color = if dark {
-        egui::Color32::from_rgb(165, 174, 188)
-    } else {
-        egui::Color32::from_rgb(90, 98, 112)
-    };
+    let label_color = crate::widgets::dim();
 
     // Draw Scale Arc (150 deg to 30 deg)
     let segments = 36;
@@ -457,7 +453,7 @@ pub fn draw_analog_meter(
         let deg = 150.0 - tick_ratio.clamp(0.0, 1.0) * 120.0;
         let rad = deg * PI / 180.0;
         let t_color = if is_alert {
-            egui::Color32::from_rgb(230, 65, 65)
+            crate::widgets::readable(egui::Color32::from_rgb(230, 65, 65))
         } else {
             arc_color
         };

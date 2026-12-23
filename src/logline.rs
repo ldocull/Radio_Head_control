@@ -376,7 +376,7 @@ impl LogLine {
                             ui.label(
                                 egui::RichText::new(format!("Bearing {}°{}", l.bearing, lp))
                                     .size(body)
-                                    .color(accent)
+                                    .color(crate::widgets::readable(accent))
                                     .strong(),
                             );
                         }
@@ -394,7 +394,7 @@ impl LogLine {
                     if let Some(l) = lookup.as_ref().filter(|l| !l.cq_zone.is_empty()) {
                         parts.push(format!("CQ {}", l.cq_zone));
                     }
-                    ui.label(egui::RichText::new(parts.join("  ·  ")).size(body).color(accent));
+                    ui.label(egui::RichText::new(parts.join("  ·  ")).size(body).color(crate::widgets::readable(accent)));
                 });
             }
             });
