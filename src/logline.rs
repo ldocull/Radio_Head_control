@@ -230,7 +230,12 @@ impl LogLine {
             ui.memory_mut(|m| m.request_focus(field_id(i)));
         }
 
-        let weak = ui.visuals().weak_text_color();
+        // The labels have to be read at a glance: not the theme's weak gray
+        let (label, edge) = if ui.visuals().dark_mode {
+            (egui::Color32::from_rgb(214, 220, 230), egui::Color32::from_rgb(92, 100, 114))
+        } else {
+            (egui::Color32::from_rgb(32, 38, 48), egui::Color32::from_rgb(140, 149, 163))
+        };
         let mono = egui::TextStyle::Monospace.resolve(ui.style()).size * SCALE;
         let small = egui::TextStyle::Small.resolve(ui.style()).size * SCALE;
         let body = egui::TextStyle::Body.resolve(ui.style()).size * SCALE;
@@ -240,6 +245,10 @@ impl LogLine {
         let pad = ((ui.available_width() - line_w) / 2.0).max(0.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
+            // An edge on the boxes and drop-downs, and arrows as dark or light as the labels
+            let w = &mut ui.visuals_mut().widgets;
+            w.inactive.bg_stroke = egui::Stroke::new(1.0_f32, edge);
+            w.inactive.fg_stroke.color = label;
             ui.add_space(pad);
             for i in 0..N {
                 let f = &FIELDS[i];
@@ -255,11 +264,11 @@ impl LogLine {
                             .unwrap_or("EXCH");
                         egui::ComboBox::from_id_salt(("n3fjp_exch_box", k))
                             .width(width - 8.0)
-                            .selected_text(egui::RichText::new(current).size(small).color(weak))
+                            .selected_text(egui::RichText::new(current).size(small).color(label))
                             .show_ui(ui, |ui| {
-                                for (label, control) in EXCH_BOXES {
+                                for (name, control) in EXCH_BOXES {
                                     if ui
-                                        .selectable_label(exch[k].as_str() == control, label)
+                                        .selectable_label(exch[k].as_str() == control, name)
                                         .clicked()
                                         && exch[k].as_str() != control
                                     {
@@ -274,7 +283,7 @@ impl LogLine {
                             .response
                             .on_hover_text("Which N3FJP box EXCH fills: depends on the contest");
                     } else {
-                        ui.label(egui::RichText::new(f.label).size(small).color(weak));
+                        ui.label(egui::RichText::new(f.label).size(small).color(label));
                     }
 
                     if !f.editable {
@@ -372,7 +381,7 @@ impl LogLine {
                             );
                         }
                         _ => {
-                            ui.label(egui::RichText::new("Bearing --").size(small).color(weak));
+                            ui.label(egui::RichText::new("Bearing --").size(small).color(label));
                         }
                     }
                     let mut parts = Vec::new();
