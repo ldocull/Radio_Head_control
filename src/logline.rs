@@ -60,6 +60,7 @@ const FIELDS: [Field; 12] = [
 /// Text and boxes, relative to egui's normal sizes (for readability across the room).
 const SCALE: f32 = 1.3;
 const CALL: usize = 0;
+const POWER: usize = N - 1;
 /// The first of the three exchange columns.
 const EXCH: usize = 3;
 const EXCH_N: usize = 3;
@@ -103,6 +104,24 @@ pub struct LogLine {
     resync_at: Option<Instant>,
     was_connected: bool,
     focus_to: Option<usize>,
+    /// The power written to N3FJP from the radio, for this contact
+    auto_power: Option<String>,
+    /// Another one was put there by hand, here or in N3FJP: it stays until the next contact
+    own_power: bool,
+    /// The one to write, and since when it has been the same
+    power_wish: Option<(String, Instant)>,
+}
+
+/// What to do about N3FJP's POWER box, which holds `now`: Some(true) write ours, Some(false)
+/// it was changed by hand
+fn power_step(wish: &str, now: &str, auto: Option<&str>) -> Option<bool> {
+    if now == wish {
+        None
+    } else if auto.is_some_and(|a| a != now && !now.is_empty()) {
+        Some(false)
+    } else {
+        Some(true)
+    }
 }
 
 fn field_id(i: usize) -> egui::Id {
@@ -131,6 +150,38 @@ impl LogLine {
         self.tabbed_call.clear();
         self.pending_enter = None;
         self.resync_at = Some(Instant::now() + RESYNC_DELAY);
+        self.auto_power = None;
+        self.own_power = false;
+    }
+
+    /// Keep the POWER box at the radio's (or amplifier's) power, unless it was filled by hand
+    fn fill_power(&mut self, n3: &N3fjpLink, power: Option<String>, focused: bool) {
+        /// So that a value on its way somewhere else is not written
+        const STEADY: Duration = Duration::from_millis(1000);
+        let Some(p) = power else {
+            self.power_wish = None;
+            return;
+        };
+        if self.power_wish.as_ref().map_or(true, |w| w.0 != p) {
+            self.power_wish = Some((p.clone(), Instant::now()));
+        }
+        // (after a clear N3FJP is asked for its boxes first)
+        let steady = self.power_wish.as_ref().is_some_and(|w| w.1.elapsed() >= STEADY);
+        let known = self.seen[POWER].is_some_and(|t| t.elapsed() >= Duration::from_millis(300));
+        let echo = self.edited[POWER].is_some_and(|t| t.elapsed() < ECHO_HOLD);
+        if focused || self.own_power || echo || !steady || !known || self.resync_at.is_some() {
+            return;
+        }
+        match power_step(&p, self.vals[POWER].trim(), self.auto_power.as_deref()) {
+            Some(true) => {
+                n3.update_field(FIELDS[POWER].control, &p);
+                self.seen[POWER] = n3.field(FIELDS[POWER].control).map(|(_, t)| t);
+                self.vals[POWER] = p.clone();
+                self.auto_power = Some(p);
+            }
+            Some(false) => self.own_power = true,
+            None => self.auto_power = Some(p),
+        }
     }
 
     fn resync(&mut self, n3: &N3fjpLink, exch: &[String; EXCH_N]) {
@@ -166,6 +217,7 @@ impl LogLine {
         ui: &mut egui::Ui,
         n3: &N3fjpLink,
         exch: &mut [String; EXCH_N],
+        power: Option<String>,
     ) -> LineEvents {
         let mut ev = LineEvents::default();
         let connected = n3.is_connected();
@@ -204,6 +256,10 @@ impl LogLine {
                     self.vals[i] = v;
                 }
             }
+        }
+
+        if connected {
+            self.fill_power(n3, power, focused == Some(POWER));
         }
 
         // Tab / Shift+Tab: next / previous box, wrapping around (the boxes lock Tab, so
@@ -318,6 +374,7 @@ impl LogLine {
                         if f.upper {
                             self.vals[i] = self.vals[i].to_uppercase();
                         }
+                        self.own_power |= i == POWER;
                         if i == CALL {
                             self.vals[i].retain(|c| c.is_ascii_alphanumeric() || c == '/');
                         }
@@ -400,5 +457,21 @@ impl LogLine {
             });
         });
         ev
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn power_is_filled_in_unless_by_hand() {
+        // Empty, or what N3FJP had there before this contact: ours goes in
+        assert_eq!(super::power_step("50", "", None), Some(true));
+        assert_eq!(super::power_step("50", "80", None), Some(true));
+        assert_eq!(super::power_step("50", "50", None), None);
+        // The radio's power changed
+        assert_eq!(super::power_step("490", "50", Some("50")), Some(true));
+        // Changed in N3FJP's own window, or emptied there
+        assert_eq!(super::power_step("50", "KW", Some("50")), Some(false));
+        assert_eq!(super::power_step("50", "", Some("50")), Some(true));
     }
 }

@@ -223,7 +223,8 @@ const KPA_SETTLE: u8 = 5;
 /// The KPA500's power, in the same colours on the dark and the light theme: mid gray, filled
 /// green to 500 W, yellow to 600 and red above, with bold black figures in the middle.
 /// `None`: the amplifier does not answer.
-fn kpa_power_bar(ui: &mut egui::Ui, watts: Option<f32>) {
+/// `peak`: the highest of late, a line across the bar; the figures are the peak's.
+fn kpa_power_bar(ui: &mut egui::Ui, watts: Option<f32>, peak: f32) {
     const FULL: f32 = 700.0; // (as the amplifier's own bar)
     let zones = [
         (0.0, 500.0, egui::Color32::from_rgb(70, 200, 110)),
@@ -249,7 +250,13 @@ fn kpa_power_bar(ui: &mut egui::Ui, watts: Option<f32>) {
             p.rect_filled(part, r, color);
         }
     }
-    let text = watts.map_or("--".into(), |w| format!("{:.0} W", w));
+    let text = watts.map_or("--".into(), |w| format!("{:.0} W", w.max(peak)));
+    if watts.is_some() && peak > 1.0 {
+        p.line_segment(
+            [egui::pos2(x(peak), rect.top()), egui::pos2(x(peak), rect.bottom())],
+            egui::Stroke::new(3.0_f32, egui::Color32::BLACK),
+        );
+    }
     // The font has no bold: drawn twice, a little apart
     for dx in [-0.5, 0.5] {
         p.text(rect.center() + egui::vec2(dx, 0.0), egui::Align2::CENTER_CENTER, &text, egui::FontId::proportional(24.0), egui::Color32::BLACK);
@@ -508,6 +515,10 @@ struct ElecraftP3App {
     n3fjp: n3fjp::N3fjpLink,
     // N3FJP's entry boxes, mirrored under the panadapter / meters
     log_line: logline::LogLine,
+    /// The power for its POWER box
+    log_power: power::LogPower,
+    log_power_now: Option<String>,
+    kpa_peak: power::PeakHold,
     // The log line used Enter / Esc this frame (the app's own handling skips it)
     log_line_took_key: bool,
     // PstRotatorAz link for the compass, the space kept for it at the right edge, and the
@@ -784,6 +795,9 @@ impl ElecraftP3App {
             rigctl: rigctl::RigctlServer::new(),
             n3fjp: n3fjp::N3fjpLink::new(spot_list.clone()),
             log_line: logline::LogLine::default(),
+            log_power: power::LogPower::default(),
+            log_power_now: None,
+            kpa_peak: power::PeakHold::new(Instant::now()),
             log_line_took_key: false,
             rotator: rotator::RotatorLink::default(),
             compass_slot: None,
@@ -1588,7 +1602,11 @@ impl ElecraftP3App {
                             .strong(),
                     );
                 }
-                kpa_power_bar(ui, v.on.then_some(v.watts as f32));
+                let peak = self.kpa_peak.step(if v.on { v.watts as f32 } else { 0.0 }, Instant::now());
+                if peak > v.watts as f32 {
+                    ctx.request_repaint(); // (it is on its way down)
+                }
+                kpa_power_bar(ui, v.on.then_some(v.watts as f32), peak);
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
                     let swr = if v.swr >= 1.0 { format!("{:.1}", v.swr) } else { "--".into() };
@@ -3962,6 +3980,17 @@ impl ElecraftP3App {
                                      country, mode, power) under the panadapter / meters, with the \
                                      call's bearing, distance and continent. Tab / Shift+Tab move \
                                      between boxes, Enter logs, Esc clears.",
+                                )
+                                .changed()
+                            {
+                                self.config.save();
+                            }
+                            if ui
+                                .add_enabled(self.config.log_line_shown, egui::Checkbox::new(&mut self.config.log_power_auto, "Fill in POWER from the radio or amplifier"))
+                                .on_hover_text(
+                                    "The radio's power setting, or with the KPA500 in OPER the most it gave in \
+                                     the last transmission. A power you type stays for that contact. Turn it \
+                                     off for a contest in which the power is part of the exchange.",
                                 )
                                 .changed()
                             {
@@ -7454,12 +7483,20 @@ impl eframe::App for ElecraftP3App {
         // 3. Update Meter Ballistics & Peak Hold (matching K3 Triple Meter logic)
         // On 2 m a K3 (K144XV) gives 10 W at most; a KX3 keeps its HF scale there
         let on_vhf = comms::is_vhf(rigctl::band_of_hz(freq));
-        self.meters.full_scale_w = match (self.config.radio, on_vhf) {
+        let radio_scale = match (self.config.radio, on_vhf) {
             (Radio::K3, false) | (Radio::FT710 | Radio::FT891, _) => meters::K3_FULL_SCALE_W,
             (Radio::K3, true) => meters::K3_VHF_FULL_SCALE_W,
             (Radio::KX3, _) => meters::KX3_FULL_SCALE_W,
         };
-        let readings = self.meters.update(is_tx, s_bars, pwr_watts, swr_val);
+        // With the KPA500 in operate the power meters show what it gives
+        let amp_out = self.kpa_view().filter(|v| v.on && v.operate).map(|v| v.watts as f32);
+        self.meters.set_full_scale(amp_out.map_or(radio_scale, |_| meters::AMP_FULL_SCALE_W));
+        let readings = self.meters.update(is_tx, s_bars, amp_out.unwrap_or(pwr_watts), swr_val);
+        let (set_w, band) = {
+            let st = self.rig_state.lock().unwrap();
+            (st.power.filter(|_| st.connected), st.band_a)
+        };
+        self.log_power_now = self.log_power.step(amp_out, set_w, is_tx, band, Instant::now());
         let live = Live {
             freq,
             freq_b,
@@ -8141,9 +8178,12 @@ impl eframe::App for ElecraftP3App {
 
             // Log line: N3FJP's entry boxes, while linked to N3FJP
             if self.config.log_line_shown && self.n3fjp.is_connected() {
+                // (a laptop fills in POWER itself, through the same link)
+                let fill = self.config.log_power_auto && self.base.peer().is_none();
+                let power = self.log_power_now.clone().filter(|_| fill);
                 let ev = self
                     .log_line
-                    .show(ui, &self.n3fjp, &mut self.config.log_exch_boxes);
+                    .show(ui, &self.n3fjp, &mut self.config.log_exch_boxes, power);
                 if ev.took_key {
                     self.log_line_took_key = true;
                 }

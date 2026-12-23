@@ -10,6 +10,8 @@ pub const K3_FULL_SCALE_W: f32 = 120.0;
 pub const KX3_FULL_SCALE_W: f32 = 15.0;
 /// The K3 on 2 m (K144XV: up to 10 W). The KX3 keeps its scale there.
 pub const K3_VHF_FULL_SCALE_W: f32 = 12.0;
+/// The KPA500's output while it is in operate, as on its own bar
+pub const AMP_FULL_SCALE_W: f32 = 700.0;
 pub const PEAK_HOLD_TIME: f32 = 1.2;
 pub const DECAY_RATE: f32 = 1.0;
 pub const TX_DEBOUNCE_TIME: f32 = 0.250;
@@ -66,6 +68,14 @@ impl MeterBallistics {
         }
     }
 
+    /// The power scale. A peak held on another one is dropped.
+    pub fn set_full_scale(&mut self, w: f32) {
+        if w != self.full_scale_w {
+            self.full_scale_w = w;
+            (self.peak_power_watts, self.smooth_pwr_watts) = (0.0, 0.0);
+        }
+    }
+
     /// Feed the latest raw rig readings and get back display-ready values
     /// (matching the K3 Triple Meter logic).
     pub fn update(
@@ -79,6 +89,8 @@ impl MeterBallistics {
         // Number of 60 fps frames that have elapsed (capped so a stall doesn't jump the needles)
         let k = (now.duration_since(self.last_update).as_secs_f32() * 60.0).clamp(0.0, 10.0);
         self.last_update = now;
+        // (the peak falls as fast across a larger scale)
+        let fall = DECAY_RATE * k * (self.full_scale_w / K3_FULL_SCALE_W).max(1.0);
         // Per-frame filter alpha converted to the elapsed time
         let alpha_pwr = 1.0 - (1.0 - FILTER_ALPHA_PWR).powf(k);
         let alpha_swr = 1.0 - (1.0 - FILTER_ALPHA_SWR).powf(k);
@@ -104,7 +116,7 @@ impl MeterBallistics {
             } else {
                 format!("S9+{}dB", ((s_bars - 9.0) * 5.0).round() as i32)
             };
-            self.peak_power_watts = (self.peak_power_watts - (DECAY_RATE * 0.4 * k)).max(0.0);
+            self.peak_power_watts = (self.peak_power_watts - (fall * 0.4)).max(0.0);
             (sr, st)
         } else {
             let instant_watts = self.smooth_pwr_watts;
@@ -112,7 +124,7 @@ impl MeterBallistics {
                 self.peak_power_watts = instant_watts;
                 self.peak_time_updated = now;
             } else if now.duration_since(self.peak_time_updated).as_secs_f32() > PEAK_HOLD_TIME {
-                self.peak_power_watts = (self.peak_power_watts - (DECAY_RATE * 0.25 * k)).max(0.0);
+                self.peak_power_watts = (self.peak_power_watts - (fall * 0.25)).max(0.0);
             }
             (0.0, "S0".to_string())
         };
@@ -159,6 +171,9 @@ const CLASSIC_S: [(f32, f32, &str); 9] = [
 ];
 const CLASSIC_PO_100: [(f32, f32, &str); 5] =
     [(0.0, -0.95, "0"), (10.0, -0.42, "10"), (50.0, 0.12, "50"), (100.0, 0.55, "100"), (150.0, 0.92, "150")];
+/// The KPA500 in operate
+const CLASSIC_PO_AMP: [(f32, f32, &str); 5] =
+    [(0.0, -0.95, "0"), (100.0, -0.42, "100"), (300.0, 0.12, "300"), (500.0, 0.55, "500"), (700.0, 0.92, "700")];
 /// For the KX3, and the K3 on 2 m
 const CLASSIC_PO_10: [(f32, f32, &str); 5] =
     [(0.0, -0.95, "0"), (1.0, -0.42, "1"), (5.0, 0.12, "5"), (10.0, 0.55, "10"), (15.0, 0.92, "15")];
@@ -185,7 +200,9 @@ fn place(scale: &Scale, v: f32) -> f32 {
 
 /// The power scale that suits the radio
 fn po_scale(full_scale_w: f32) -> &'static Scale {
-    if full_scale_w > 20.0 { &CLASSIC_PO_100 } else { &CLASSIC_PO_10 }
+    if full_scale_w >= AMP_FULL_SCALE_W {
+        &CLASSIC_PO_AMP
+    } else if full_scale_w > 20.0 { &CLASSIC_PO_100 } else { &CLASSIC_PO_10 }
 }
 
 fn classic_target(which: ClassicMeter, b: &MeterBallistics, r: &MeterReadings) -> f32 {
@@ -343,11 +360,13 @@ pub fn draw_meter_row_sized(
         // Power Meter
         // Ticks at quarters of full scale (0-30-60-90-120 W on the K3, 0-5-10-15 W on the KX3)
         let fs = ballistics.full_scale_w;
-        let step = if fs == KX3_FULL_SCALE_W { 5.0 } else { fs / 4.0 };
+        let amp = fs >= AMP_FULL_SCALE_W;
+        let step = if amp { 100.0 } else if fs == KX3_FULL_SCALE_W { 5.0 } else { fs / 4.0 };
         let p_labels: Vec<(f32, String)> = (0..)
             .map(|i| i as f32 * step)
             .take_while(|w| *w <= fs + 0.01)
-            .map(|w| (w / fs, format!("{}", w.round() as i32)))
+            // (the amplifier's: a tick every 100 W, every other one with its figure)
+            .map(|w| (w / fs, if amp && w % 200.0 != 100.0 || !amp { format!("{}", w.round() as i32) } else { String::new() }))
             .collect();
         let p_ticks: Vec<(f32, &str, bool)> =
             p_labels.iter().map(|(r, t)| (*r, t.as_str(), false)).collect();
@@ -355,8 +374,8 @@ pub fn draw_meter_row_sized(
             height,
             &mut cols[1],
             dark,
-            "POWER (PEAK)",
-            &format!("{:.1} W", ballistics.peak_power_watts),
+            if amp { "AMP (PEAK)" } else { "POWER (PEAK)" },
+            &if amp { format!("{:.0} W", ballistics.peak_power_watts) } else { format!("{:.1} W", ballistics.peak_power_watts) },
             normal_readout,
             readings.pwr_ratio,
             &p_ticks,

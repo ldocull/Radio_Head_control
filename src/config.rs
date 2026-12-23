@@ -261,6 +261,9 @@ pub struct AppConfig {
     // The log line under the panadapter / meters: N3FJP's entry boxes, while linked.
     #[serde(default = "default_true")]
     pub log_line_shown: bool,
+    /// Its POWER box follows the radio's power, or the KPA500's output
+    #[serde(default = "default_true")]
+    pub log_power_auto: bool,
     // The N3FJP boxes the log line's three EXCH columns fill (they depend on the contest).
     #[serde(default = "default_exch_boxes")]
     pub log_exch_boxes: [String; 3],
@@ -637,6 +640,7 @@ impl Default for AppConfig {
             cw_serial_cut: false,
             enter_logs: false,
             log_line_shown: true,
+            log_power_auto: true,
             log_exch_boxes: default_exch_boxes(),
             rotator_enabled: false,
             rotator_host: default_rotator_host(),
