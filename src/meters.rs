@@ -73,6 +73,7 @@ impl MeterBallistics {
         if w != self.full_scale_w {
             self.full_scale_w = w;
             (self.peak_power_watts, self.smooth_pwr_watts) = (0.0, 0.0);
+            self.smooth_swr = 1.0;
         }
     }
 
@@ -400,7 +401,7 @@ pub fn draw_meter_row_sized(
             height,
             &mut cols[2],
             dark,
-            "SWR",
+            if amp { "AMP SWR" } else { "SWR" },
             &readings.swr_txt,
             swr_col,
             readings.swr_ratio,

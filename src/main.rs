@@ -4570,7 +4570,8 @@ impl ElecraftP3App {
                 sub_on: self.sub_on,
                 s_bars,
                 pwr_bars,
-                swr: self.meters.smooth_swr,
+                // (the radio's own display: its SWR, with an amplifier too)
+                swr: self.rig_state.lock().unwrap().swr_val,
                 ant,
                 agc_slow,
                 preamp,
@@ -7489,7 +7490,10 @@ impl eframe::App for ElecraftP3App {
             (Radio::KX3, _) => meters::KX3_FULL_SCALE_W,
         };
         // With the KPA500 in operate the power meters show what it gives
-        let amp_out = self.kpa_view().filter(|v| v.on && v.operate).map(|v| v.watts as f32);
+        let amp_now = self.kpa_view().filter(|v| v.on && v.operate);
+        let amp_out = amp_now.as_ref().map(|v| v.watts as f32);
+        // (it has an SWR only while it gives power)
+        let swr_val = amp_now.map_or(swr_val, |v| if v.swr >= 1.0 { v.swr } else { self.meters.smooth_swr });
         self.meters.set_full_scale(amp_out.map_or(radio_scale, |_| meters::AMP_FULL_SCALE_W));
         let readings = self.meters.update(is_tx, s_bars, amp_out.unwrap_or(pwr_watts), swr_val);
         let (set_w, band) = {

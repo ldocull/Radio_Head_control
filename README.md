@@ -754,7 +754,7 @@ near 20.6 MHz from folding onto the display.
   another screen and opens where it was last, unless that screen is gone, and has its own
   **Stay on top**. The power bar is green to 500 W, yellow to 600 and red above; a line and
   the figures hold the peak and fall slowly. In OPER the 3-Meters and Classic-PO power
-  scales go to 700 W and show the amplifier's output. **OFF** puts the
+  scales go to 700 W and show the amplifier's output, and the SWR scales its SWR. **OFF** puts the
   amplifier in standby and switches it off once nothing is transmitted; **ON** switches it on
   again (its rear switch has to be on).
 - **Gather windows** (Setup, beside Apply & Save): brings this window, Antennas and the
