@@ -7,6 +7,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod amp;
+mod atu;
 mod audio;
 mod civ;
 mod comms;
@@ -219,6 +220,77 @@ fn spot_mode(spot: &spots::Spot) -> String {
 /// The KPA500 window's inner width, and in how many frames it finds its place as it opens
 const KPA_W: f32 = 340.0;
 const KPA_SETTLE: u8 = 5;
+
+/// The ATU-100's readings and buttons (None: it does not answer). Returns the button clicked.
+fn atu_panel(ui: &mut egui::Ui, st: Option<&atu::AtuStatus>) -> Option<atu::Ask> {
+    let (green, amber, red) = (
+        egui::Color32::from_rgb(60, 190, 110),
+        egui::Color32::from_rgb(230, 170, 40),
+        egui::Color32::from_rgb(230, 70, 70),
+    );
+    let mut ask = None;
+    let on = st.is_some();
+    let (tuning, bypass, auto) = st.map_or((false, false, false), |s| (s.tuning, s.bypass, s.auto));
+    ui.horizontal(|ui| {
+        let button = |text: &str, lit: bool, color: egui::Color32| {
+            let t = egui::RichText::new(text).size(16.0).strong();
+            let b = egui::Button::new(if lit { t.color(egui::Color32::BLACK) } else { t });
+            (if lit { b.fill(color) } else { b }).min_size(egui::vec2(80.0, 32.0))
+        };
+        let off = "The tuner does not answer";
+        if ui
+            .add_enabled(on && !tuning, button("TUNE", tuning, amber))
+            .on_hover_text("Starts a tune. Key the radio for it, at low power and with the amplifier not amplifying")
+            .on_disabled_hover_text(if tuning { "Tuning" } else { off })
+            .clicked()
+        {
+            ask = Some(atu::Ask::Tune);
+        }
+        if ui
+            .add_enabled(on, button("BYPASS", bypass, amber))
+            .on_hover_text("The antenna straight through, without L and C")
+            .on_disabled_hover_text(off)
+            .clicked()
+        {
+            ask = Some(atu::Ask::Bypass(!bypass));
+        }
+        if ui
+            .add_enabled(on, button("AUTO", auto, green))
+            .on_hover_text("The tuner starts a tune by itself when the SWR is high")
+            .on_disabled_hover_text(off)
+            .clicked()
+        {
+            ask = Some(atu::Ask::Auto(!auto));
+        }
+    });
+    ui.add_space(6.0);
+    let show = |v: Option<String>| v.unwrap_or_else(|| "--".into());
+    let of = |f: fn(&atu::AtuStatus) -> Option<f32>| st.and_then(f);
+    ui.horizontal(|ui| {
+        let swr = of(|s| s.swr).filter(|v| *v >= 1.0);
+        let t = egui::RichText::new(format!("SWR {}", show(swr.map(|v| format!("{:.2}", v))))).size(18.0).strong();
+        ui.label(if swr.is_some_and(|v| v >= 2.0) { t.color(red) } else { t });
+        ui.separator();
+        ui.label(egui::RichText::new(show(of(|s| s.power_w).map(|v| format!("{:.1} W", v)))).size(18.0));
+        if tuning {
+            ui.label(egui::RichText::new("TUNING").strong().color(amber));
+        }
+        if st.is_some_and(|s| s.overload) {
+            ui.label(egui::RichText::new("OVERLOAD").strong().color(red));
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label(format!("L {}", show(of(|s| s.l_uh).map(|v| format!("{:.2} \u{b5}H", v)))));
+        ui.separator();
+        ui.label(format!("C {}", show(of(|s| s.c_pf).map(|v| format!("{:.0} pF", v)))));
+        if let Some((band, s)) = st.and_then(|s| Some((s.band.as_ref()?, s))) {
+            ui.separator();
+            let saved = if s.saved_bands.contains(band) { "has saved settings" } else { "nothing saved yet" };
+            ui.label(egui::RichText::new(format!("{}: {}", band, saved)).weak());
+        }
+    });
+    ask
+}
 
 /// The KPA500's power, in the same colours on the dark and the light theme: mid gray, filled
 /// green to 500 W, yellow to 600 and red above, with bold black figures in the middle.
@@ -491,6 +563,12 @@ struct ElecraftP3App {
     station: station::StationPanel,
     // Xiegu GPA100 amplifier over Bluetooth (AMP button; set up in Setup)
     amp: amp::Amp,
+    // ATU-100 tuner over Bluetooth (Tuner button; set up in Setup), and its window
+    atu: atu::Atu,
+    atu_was_used: bool,
+    atu_open: bool,
+    atu_height: f32,
+    atu_settle: u8,
     kpa: kpa500::Kpa,
     /// The KPA500's window
     kpa_open: bool,
@@ -774,6 +852,11 @@ impl ElecraftP3App {
             lock_b: false,
             station: station::StationPanel::new(Arc::clone(&running)),
             amp: amp::Amp::new(amp_ptt_ble),
+            atu: Default::default(),
+            atu_was_used: false,
+            atu_open: false,
+            atu_height: 140.0,
+            atu_settle: KPA_SETTLE,
             kpa: Default::default(),
             kpa_open: false,
             kpa_height: 140.0,
@@ -1653,15 +1736,248 @@ impl ElecraftP3App {
         self.kpa_open &= open;
     }
 
+    /// Every frame: the ATU-100 only on a rig that has it, linked or let go as the rig changes
+    fn atu_frame(&mut self) {
+        let used = self.config.atu_used && !self.config.remote_on;
+        if used != self.atu_was_used {
+            self.atu_was_used = used;
+            match (used, self.config.atu_enabled, self.config.atu_address.clone()) {
+                (true, true, Some(addr)) => self.atu.connect(&addr),
+                (false, _, _) => self.atu.disconnect(),
+                _ => {}
+            }
+        }
+        self.atu_open &= used;
+        if self.atu_open {
+            self.egui_ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+
+    /// The ATU-100's link on or off (its window's and Setup's buttons)
+    fn atu_link(&mut self, on: bool) {
+        match self.config.atu_address.clone() {
+            Some(addr) if on => self.atu.connect(&addr),
+            _ => self.atu.disconnect(),
+        }
+        self.config.atu_enabled = on;
+        self.config.save();
+    }
+
+    /// Its colour on the Tuner button and in Setup: green linked, amber on the way
+    fn atu_color(&self) -> egui::Color32 {
+        if self.atu.is_ready() {
+            egui::Color32::from_rgb(60, 190, 110)
+        } else if matches!(self.atu.link(), atu::AtuLink::Idle | atu::AtuLink::NoAdapter(_)) {
+            egui::Color32::GRAY
+        } else {
+            egui::Color32::from_rgb(230, 170, 40)
+        }
+    }
+
+    /// The ATU-100's window
+    fn atu_window(&mut self, ctx: &egui::Context) {
+        if !self.atu_open {
+            return;
+        }
+        let status = self.atu.status();
+        let ready = self.atu.is_ready();
+        let color = self.atu_color();
+        let text = self.atu.status_text();
+        let mut open = true;
+        let mut ask = None;
+        let mut link = None;
+        // Its own window, placed as the KPA500's is (see kpa_window)
+        let mut builder = egui::ViewportBuilder::default()
+            .with_title("ATU-100 tuner")
+            .with_inner_size([KPA_W, self.atu_height])
+            .with_resizable(false)
+            .with_window_level(if self.config.stay_on_top || self.config.atu_on_top {
+                egui::WindowLevel::AlwaysOnTop
+            } else {
+                egui::WindowLevel::Normal
+            });
+        let put = self.config.atu_window_px.filter(|p| self.atu_settle > 0 && platform::window_place_visible(p[0], p[1]));
+        if let Some([x, y]) = put {
+            let k = ctx.pixels_per_point();
+            builder = builder.with_position([x / k, y / k]);
+        }
+        let mut place: Option<[f32; 2]> = None;
+        let mut height = self.atu_height;
+        let mut on_top = self.config.atu_on_top;
+        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("atu100_window"), builder, |ctx, class| {
+            if ctx.input(|i| i.viewport().close_requested()) {
+                open = false;
+            }
+            let k = ctx.pixels_per_point();
+            place = ctx.input(|i| {
+                let v = i.viewport();
+                (v.minimized != Some(true)).then_some(v.outer_rect).flatten().map(|r| [(r.min.x * k).round(), (r.min.y * k).round()])
+            });
+            if let (Some(want), Some(is)) = (put, place) {
+                if want != is {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(want[0] / k, want[1] / k)));
+                }
+            }
+            let body = |ui: &mut egui::Ui| {
+                ui.set_width(KPA_W - 16.0);
+                ask = atu_panel(ui, status.as_ref().filter(|_| ready));
+                ui.add_space(4.0);
+                status_line(ui, color, &text);
+                ui.horizontal(|ui| {
+                    let on = self.config.atu_enabled;
+                    if ui
+                        .small_button(if on { "Disconnect" } else { "Connect" })
+                        .on_hover_text("The tuner takes one connection at a time: disconnect to use it from another program")
+                        .clicked()
+                    {
+                        link = Some(!on);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // (over a main window that stays on top it has to as well)
+                        let forced = self.config.stay_on_top;
+                        let mut shown = on_top || forced;
+                        let r = ui.add_enabled(!forced, egui::Checkbox::new(&mut shown, egui::RichText::new("Stay on top").small()));
+                        if r.on_disabled_hover_text("The main window's Stay on Top is on, so this one is too").changed() {
+                            on_top = shown;
+                        }
+                    });
+                });
+                height = ui.cursor().top() - ui.max_rect().top() - ui.spacing().item_spacing.y;
+            };
+            if class == egui::ViewportClass::Immediate {
+                egui::CentralPanel::default().show(ctx, body);
+            } else {
+                // Backend without multi-window support: a panel in the main window
+                egui::Window::new("ATU-100 tuner").id(egui::Id::new("atu100_window")).open(&mut open).collapsible(false).resizable(false).show(ctx, body);
+            }
+        });
+        let height = (height + 16.0).ceil();
+        if (height - self.atu_height).abs() > 1.0 {
+            self.atu_height = height;
+            ctx.request_repaint();
+        }
+        if self.atu_settle > 0 {
+            self.atu_settle -= 1;
+            ctx.request_repaint();
+        } else if place.is_some() {
+            self.config.atu_window_px = place;
+        }
+        if !open || on_top != self.config.atu_on_top {
+            self.config.atu_on_top = on_top;
+            self.config.save();
+        }
+        if !open {
+            self.atu_settle = KPA_SETTLE;
+        }
+        if let Some(a) = ask {
+            self.atu.ask(a);
+        }
+        if let Some(on) = link {
+            self.atu_link(on);
+        }
+        self.atu_open &= open;
+    }
+
+    /// Setup: link the ATU-100 over Bluetooth
+    fn atu_setup(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("Tuner: ATU-100 (Bluetooth, optional)").strong());
+        if ui
+            .checkbox(&mut self.config.atu_used, "Use with this rig")
+            .on_hover_text("Each saved rig has its own: tick it for the rig whose antenna goes through the ATU-100")
+            .changed()
+        {
+            self.config.save();
+        }
+        if !self.config.atu_used {
+            ui.label(egui::RichText::new("Off: no Tuner button, and no Bluetooth connection.").small().weak());
+            return;
+        }
+        ui.label(
+            egui::RichText::new(
+                "Needs the ESP32 module with its Bluetooth firmware. It is sent the frequency the \
+                 radio transmits on, and sets the L and C it saved there. It takes one connection \
+                 at a time, and the newest wins: close other programs that connect to it.",
+            )
+            .small()
+            .weak(),
+        );
+        ui.add_space(4.0);
+        status_line(ui, self.atu_color(), &self.atu.status_text());
+
+        let link = self.atu.link();
+        let scanning = link == atu::AtuLink::Scanning;
+        let busy = matches!(
+            link,
+            atu::AtuLink::Connecting(_) | atu::AtuLink::Connected(_) | atu::AtuLink::Retrying(_)
+        );
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!scanning && !busy, egui::Button::new("Scan"))
+                .on_hover_text("Look for ATU-100 tuners for about 6 seconds")
+                .on_disabled_hover_text("Disconnect the tuner before scanning")
+                .clicked()
+            {
+                self.atu.scan();
+            }
+            if busy && ui.button("Disconnect").clicked() {
+                self.atu_link(false);
+            }
+        });
+        let devices = self.atu.devices();
+        for d in &devices {
+            ui.horizontal(|ui| {
+                let name = d.name.as_deref().unwrap_or("ATU-100");
+                let rssi = d.rssi.map(|r| format!("  {} dBm", r)).unwrap_or_default();
+                ui.label(egui::RichText::new(format!("{}  {}{}", name, d.address, rssi)).strong());
+                if ui.add_enabled(!scanning, egui::Button::new("Connect")).clicked() {
+                    self.config.atu_address = Some(d.address.clone());
+                    self.atu_link(true);
+                }
+            });
+        }
+        if let Some(addr) = self.config.atu_address.clone() {
+            ui.horizontal(|ui| {
+                ui.label(format!("Linked tuner: {}", addr));
+                if !busy && !scanning && ui.small_button("Connect").clicked() {
+                    self.atu_link(true);
+                }
+                if ui
+                    .small_button("Forget")
+                    .on_hover_text("Disconnect, and stop reconnecting to this tuner")
+                    .clicked()
+                {
+                    self.atu_link(false);
+                    self.config.atu_address = None;
+                    self.config.save();
+                }
+            });
+        } else if devices.is_empty() {
+            ui.label(egui::RichText::new("No tuner linked: click Scan, then Connect next to ATU-100.").small().weak());
+        }
+        ui.add_space(4.0);
+        egui::CollapsingHeader::new("Tuner activity log").default_open(false).show(ui, |ui| {
+            if ui.small_button("Clear").clicked() {
+                self.atu.clear_log();
+            }
+            egui::ScrollArea::vertical().id_salt("atu_log_scroll").max_height(140.0).stick_to_bottom(true).show(ui, |ui| {
+                for line in self.atu.log_lines() {
+                    ui.label(egui::RichText::new(line).monospace().size(11.0));
+                }
+            });
+        });
+    }
+
     /// Every window of this program to the top left of the main screen, a little apart
     fn gather_windows(&mut self, ctx: &egui::Context) {
         let at = |x: f32, y: f32| egui::ViewportCommand::OuterPosition(egui::pos2(x, y));
         ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, at(40.0, 40.0));
         ctx.send_viewport_cmd_to(egui::ViewportId::from_hash_of("wr9r_station_window"), at(120.0, 120.0));
         ctx.send_viewport_cmd_to(egui::ViewportId::from_hash_of("kpa500_window"), at(200.0, 200.0));
+        ctx.send_viewport_cmd_to(egui::ViewportId::from_hash_of("atu100_window"), at(280.0, 280.0));
         (self.config.window_x, self.config.window_y) = (40.0, 40.0);
         let k = ctx.pixels_per_point();
         self.config.kpa_window_px = Some([200.0 * k, 200.0 * k]);
+        self.config.atu_window_px = Some([280.0 * k, 280.0 * k]);
         self.config.save();
     }
 
@@ -3916,7 +4232,7 @@ impl ElecraftP3App {
                         if ui
                             .button("Gather windows")
                             .on_hover_text(
-                                "Brings this window, Antennas and the KPA500 window to the top left of the \
+                                "Brings this window, Antennas, the KPA500 and tuner windows to the top left of the \
                                  main screen: for when one is lost on a screen no longer there.",
                             )
                             .clicked()
@@ -4143,6 +4459,8 @@ impl ElecraftP3App {
                         self.kpa_setup(ui);
                         ui.add_space(8.0);
                         self.amp_setup(ui);
+                        ui.add_space(8.0);
+                        self.atu_setup(ui);
                     });
                     let top = right.response.rect.top();
                     let bottom = right.response.rect.bottom().max(ui.min_rect().bottom());
@@ -6066,7 +6384,7 @@ const COMPASS_NUM_W: f32 = 50.0;
 const CLASSIC_MIN_W: f32 = 160.0;
 /// What the menu row gains, at least, by leaving out what it can (a little more than it does,
 /// so it does not go back and forth)
-const MENU_ROW_SAVES: f32 = 150.0;
+const MENU_ROW_SAVES: f32 = 255.0;
 /// Width of the Yaesu attenuator button ("ATT OFF")
 const ATT_W: f32 = 70.0;
 /// Width kept in the top row for the compass, its headings and buttons.
@@ -6268,7 +6586,7 @@ impl ElecraftP3App {
     }
 
     /// "Enter logs QSO" in the top bar, with the outcome of the last Enter beside it.
-    fn enter_log_toggle(&mut self, ui: &mut egui::Ui) {
+    fn enter_log_toggle(&mut self, ui: &mut egui::Ui, compact: bool) {
         let connected = self.n3fjp.is_connected();
         if let Some((note, ok, at)) = &self.log_note {
             if at.elapsed() < Duration::from_secs(4) {
@@ -6283,7 +6601,10 @@ impl ElecraftP3App {
         let r = ui
             .add_enabled(
                 connected,
-                egui::Checkbox::new(&mut self.config.enter_logs, "Enter logs / Esc clears"),
+                egui::Checkbox::new(
+                    &mut self.config.enter_logs,
+                    if compact { "Enter logs" } else { "Enter logs / Esc clears" },
+                ),
             )
             .on_hover_text(
                 "In this window (when no text box is being typed in):\n\
@@ -8001,6 +8322,27 @@ impl eframe::App for ElecraftP3App {
                             }
                         }
                     }
+                    // ATU-100 tuner: opens its window. Green when linked, amber while connecting.
+                    // (only on a rig that has it: Setup's "Use with this rig")
+                    if self.config.atu_used && !self.config.remote_on {
+                        let tip = match &self.config.atu_address {
+                            None => "ATU-100 tuner over Bluetooth: link it in Setup first".to_string(),
+                            Some(_) => format!("ATU-100 tuner: {}", self.atu.status_text()),
+                        };
+                        let color = if self.atu_open { egui::Color32::WHITE } else { self.atu_color() };
+                        let text = egui::RichText::new(" Tuner ").color(color);
+                        if ui.selectable_label(self.atu_open, text).on_hover_text(tip).clicked() {
+                            if self.config.atu_address.is_none() {
+                                self.setup_open = true;
+                            } else {
+                                self.atu_open = !self.atu_open;
+                                if !self.atu_open {
+                                    self.atu_settle = KPA_SETTLE;
+                                    self.config.save(); // (where its window was)
+                                }
+                            }
+                        }
+                    }
                     if ui
                         .selectable_label(self.station.is_open(), " Antennas ")
                         .on_hover_text("WR9R antenna selector and KAT500 tuner (pop-out window)")
@@ -8009,7 +8351,7 @@ impl eframe::App for ElecraftP3App {
                         self.station.toggle();
                     }
 
-                    self.enter_log_toggle(ui);
+                    self.enter_log_toggle(ui, compact);
                     self.lightning_menu(ui);
                     // DX spot feeds (N3FJP / cluster / POTA) for the panadapter flags
                     if self.config.pan_shown() {
@@ -8082,12 +8424,13 @@ impl eframe::App for ElecraftP3App {
                         self.config.save();
                     }
 
-                    let theme_btn = if self.config.dark_mode {
-                        "☀ Light"
-                    } else {
-                        "🌙 Dark"
+                    let theme_btn = match (self.config.dark_mode, compact) {
+                        (true, false) => "☀ Light",
+                        (false, false) => "🌙 Dark",
+                        (true, true) => "☀",
+                        (false, true) => "🌙",
                     };
-                    if ui.button(theme_btn).clicked() {
+                    if ui.button(theme_btn).on_hover_text("Light / dark theme").clicked() {
                         self.config.dark_mode = !self.config.dark_mode;
                         Self::apply_theme(ctx, self.config.dark_mode);
                         self.config.save();
@@ -9088,6 +9431,8 @@ impl eframe::App for ElecraftP3App {
         self.power_frame();
         self.pc_speaker_frame();
         self.kpa_window(ctx);
+        self.atu_frame();
+        self.atu_window(ctx);
         // IP connected switch / KAT500: set them for VFO A's band when it changes.
         // The band comes from VFO A's frequency (never VFO B), falling back to the
         // radio's BN only when VFO A is outside the ham bands.
@@ -9117,6 +9462,8 @@ impl eframe::App for ElecraftP3App {
             (Some(tx_hz), st.connected && st.is_tx && !self.config.remote_on)
         });
         self.amp.feed(vfo_a, tx_hz, is_tx);
+        // ATU-100: where it transmits (VFO B in split), as it saves a match under that frequency
+        self.atu.feed(vfo_a.and(tx_hz));
         // Keep CAT polling fast while the KAT500 tunes, so TX / power / SWR show at once.
         if self.station.is_tuning() {
             let _ = self.serial_tx.send(SerialCmd::Wake);
