@@ -198,6 +198,11 @@ impl Kpa {
         self.0.lock().unwrap().view.clone()
     }
 
+    /// A word in the window, here and at a remote
+    pub fn tell(&self, text: &str) {
+        self.0.lock().unwrap().say(text);
+    }
+
     /// Standby goes at once. Operate waits for `serve`.
     pub fn ask(&self, ask: Ask, remote: bool) {
         let mut st = self.0.lock().unwrap();
@@ -278,9 +283,10 @@ impl Kpa {
         st.held.is_some() || st.off_at.is_some()
     }
 
-    /// On its way to operate
+    /// On its way to operate: asked for, or told and not yet confirmed
     pub fn wants_operate(&self) -> bool {
-        self.0.lock().unwrap().held.is_some()
+        let st = self.0.lock().unwrap();
+        st.held.is_some() || st.sent.is_some_and(|s| s.0)
     }
 
     /// Every frame: operate as soon as it may. `may_switch` is asked last; from then on the
@@ -569,6 +575,7 @@ mod tests {
         k.serve(rx, || true);
         assert_eq!(k.sent(), "^OS1;");
         assert!(!k.view().operate, "only once it says so");
+        assert!(k.wants_operate() && !k.is_holding());
         k.pretend(&["^OS1"]);
         k.serve(rx, || true);
         assert!(k.view().operate && k.view().note.is_empty());

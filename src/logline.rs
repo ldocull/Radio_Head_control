@@ -60,6 +60,7 @@ const FIELDS: [Field; 12] = [
 /// Text and boxes, relative to egui's normal sizes (for readability across the room).
 const SCALE: f32 = 1.3;
 const CALL: usize = 0;
+const POWER: usize = N - 1;
 /// The first of the three exchange columns.
 const EXCH: usize = 3;
 const EXCH_N: usize = 3;
@@ -103,6 +104,24 @@ pub struct LogLine {
     resync_at: Option<Instant>,
     was_connected: bool,
     focus_to: Option<usize>,
+    /// The power written to N3FJP from the radio, for this contact
+    auto_power: Option<String>,
+    /// Another one was put there by hand, here or in N3FJP: it stays until the next contact
+    own_power: bool,
+    /// The one to write, and since when it has been the same
+    power_wish: Option<(String, Instant)>,
+}
+
+/// What to do about N3FJP's POWER box, which holds `now`: Some(true) write ours, Some(false)
+/// it was changed by hand
+fn power_step(wish: &str, now: &str, auto: Option<&str>) -> Option<bool> {
+    if now == wish {
+        None
+    } else if auto.is_some_and(|a| a != now && !now.is_empty()) {
+        Some(false)
+    } else {
+        Some(true)
+    }
 }
 
 fn field_id(i: usize) -> egui::Id {
@@ -131,6 +150,38 @@ impl LogLine {
         self.tabbed_call.clear();
         self.pending_enter = None;
         self.resync_at = Some(Instant::now() + RESYNC_DELAY);
+        self.auto_power = None;
+        self.own_power = false;
+    }
+
+    /// Keep the POWER box at the radio's (or amplifier's) power, unless it was filled by hand
+    fn fill_power(&mut self, n3: &N3fjpLink, power: Option<String>, focused: bool) {
+        /// So that a value on its way somewhere else is not written
+        const STEADY: Duration = Duration::from_millis(1000);
+        let Some(p) = power else {
+            self.power_wish = None;
+            return;
+        };
+        if self.power_wish.as_ref().map_or(true, |w| w.0 != p) {
+            self.power_wish = Some((p.clone(), Instant::now()));
+        }
+        // (after a clear N3FJP is asked for its boxes first)
+        let steady = self.power_wish.as_ref().is_some_and(|w| w.1.elapsed() >= STEADY);
+        let known = self.seen[POWER].is_some_and(|t| t.elapsed() >= Duration::from_millis(300));
+        let echo = self.edited[POWER].is_some_and(|t| t.elapsed() < ECHO_HOLD);
+        if focused || self.own_power || echo || !steady || !known || self.resync_at.is_some() {
+            return;
+        }
+        match power_step(&p, self.vals[POWER].trim(), self.auto_power.as_deref()) {
+            Some(true) => {
+                n3.update_field(FIELDS[POWER].control, &p);
+                self.seen[POWER] = n3.field(FIELDS[POWER].control).map(|(_, t)| t);
+                self.vals[POWER] = p.clone();
+                self.auto_power = Some(p);
+            }
+            Some(false) => self.own_power = true,
+            None => self.auto_power = Some(p),
+        }
     }
 
     fn resync(&mut self, n3: &N3fjpLink, exch: &[String; EXCH_N]) {
@@ -166,6 +217,7 @@ impl LogLine {
         ui: &mut egui::Ui,
         n3: &N3fjpLink,
         exch: &mut [String; EXCH_N],
+        power: Option<String>,
     ) -> LineEvents {
         let mut ev = LineEvents::default();
         let connected = n3.is_connected();
@@ -206,6 +258,10 @@ impl LogLine {
             }
         }
 
+        if connected {
+            self.fill_power(n3, power, focused == Some(POWER));
+        }
+
         // Tab / Shift+Tab: next / previous box, wrapping around (the boxes lock Tab, so
         // egui does not move the focus itself)
         if let Some(f) = focused {
@@ -230,7 +286,12 @@ impl LogLine {
             ui.memory_mut(|m| m.request_focus(field_id(i)));
         }
 
-        let weak = ui.visuals().weak_text_color();
+        // The labels have to be read at a glance: not the theme's weak gray
+        let (label, edge) = if ui.visuals().dark_mode {
+            (egui::Color32::from_rgb(214, 220, 230), egui::Color32::from_rgb(92, 100, 114))
+        } else {
+            (egui::Color32::from_rgb(32, 38, 48), egui::Color32::from_rgb(140, 149, 163))
+        };
         let mono = egui::TextStyle::Monospace.resolve(ui.style()).size * SCALE;
         let small = egui::TextStyle::Small.resolve(ui.style()).size * SCALE;
         let body = egui::TextStyle::Body.resolve(ui.style()).size * SCALE;
@@ -240,6 +301,10 @@ impl LogLine {
         let pad = ((ui.available_width() - line_w) / 2.0).max(0.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
+            // An edge on the boxes and drop-downs, and arrows as dark or light as the labels
+            let w = &mut ui.visuals_mut().widgets;
+            w.inactive.bg_stroke = egui::Stroke::new(1.0_f32, edge);
+            w.inactive.fg_stroke.color = label;
             ui.add_space(pad);
             for i in 0..N {
                 let f = &FIELDS[i];
@@ -255,11 +320,11 @@ impl LogLine {
                             .unwrap_or("EXCH");
                         egui::ComboBox::from_id_salt(("n3fjp_exch_box", k))
                             .width(width - 8.0)
-                            .selected_text(egui::RichText::new(current).size(small).color(weak))
+                            .selected_text(egui::RichText::new(current).size(small).color(label))
                             .show_ui(ui, |ui| {
-                                for (label, control) in EXCH_BOXES {
+                                for (name, control) in EXCH_BOXES {
                                     if ui
-                                        .selectable_label(exch[k].as_str() == control, label)
+                                        .selectable_label(exch[k].as_str() == control, name)
                                         .clicked()
                                         && exch[k].as_str() != control
                                     {
@@ -274,7 +339,7 @@ impl LogLine {
                             .response
                             .on_hover_text("Which N3FJP box EXCH fills: depends on the contest");
                     } else {
-                        ui.label(egui::RichText::new(f.label).size(small).color(weak));
+                        ui.label(egui::RichText::new(f.label).size(small).color(label));
                     }
 
                     if !f.editable {
@@ -309,6 +374,7 @@ impl LogLine {
                         if f.upper {
                             self.vals[i] = self.vals[i].to_uppercase();
                         }
+                        self.own_power |= i == POWER;
                         if i == CALL {
                             self.vals[i].retain(|c| c.is_ascii_alphanumeric() || c == '/');
                         }
@@ -367,12 +433,12 @@ impl LogLine {
                             ui.label(
                                 egui::RichText::new(format!("Bearing {}°{}", l.bearing, lp))
                                     .size(body)
-                                    .color(accent)
+                                    .color(crate::widgets::readable(accent))
                                     .strong(),
                             );
                         }
                         _ => {
-                            ui.label(egui::RichText::new("Bearing --").size(small).color(weak));
+                            ui.label(egui::RichText::new("Bearing --").size(small).color(label));
                         }
                     }
                     let mut parts = Vec::new();
@@ -385,11 +451,27 @@ impl LogLine {
                     if let Some(l) = lookup.as_ref().filter(|l| !l.cq_zone.is_empty()) {
                         parts.push(format!("CQ {}", l.cq_zone));
                     }
-                    ui.label(egui::RichText::new(parts.join("  ·  ")).size(body).color(accent));
+                    ui.label(egui::RichText::new(parts.join("  ·  ")).size(body).color(crate::widgets::readable(accent)));
                 });
             }
             });
         });
         ev
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn power_is_filled_in_unless_by_hand() {
+        // Empty, or what N3FJP had there before this contact: ours goes in
+        assert_eq!(super::power_step("50", "", None), Some(true));
+        assert_eq!(super::power_step("50", "80", None), Some(true));
+        assert_eq!(super::power_step("50", "50", None), None);
+        // The radio's power changed
+        assert_eq!(super::power_step("490", "50", Some("50")), Some(true));
+        // Changed in N3FJP's own window, or emptied there
+        assert_eq!(super::power_step("50", "KW", Some("50")), Some(false));
+        assert_eq!(super::power_step("50", "", Some("50")), Some(true));
     }
 }

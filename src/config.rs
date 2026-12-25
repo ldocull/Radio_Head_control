@@ -161,6 +161,19 @@ pub struct AppConfig {
     pub amp_address: Option<String>,
     #[serde(default)]
     pub amp_ptt_ble: bool,
+    /// ATU-100 tuner over Bluetooth. This rig has it ("Use with this rig", kept per rig); it is
+    /// linked while atu_enabled
+    #[serde(default)]
+    pub atu_used: bool,
+    #[serde(default)]
+    pub atu_enabled: bool,
+    #[serde(default)]
+    pub atu_address: Option<String>,
+    /// Where the tuner's window was last, in the screen's pixels
+    #[serde(default)]
+    pub atu_window_px: Option<[f32; 2]>,
+    #[serde(default)]
+    pub atu_on_top: bool,
     /// Where the KPA500 window was last, in the screen's pixels
     #[serde(default)]
     pub kpa_window_px: Option<[f32; 2]>,
@@ -169,6 +182,9 @@ pub struct AppConfig {
     /// By band: the radio's power before it was lowered for the KPA500, still to be put back
     #[serde(default)]
     pub kpa_power_before: Vec<(Option<u8>, f32)>,
+    /// The K3's CONFIG:TUN PWR before it was put to NOR for the KPA500, still to be put back
+    #[serde(default)]
+    pub kpa_tun_before: Option<u16>,
     /// The most drive the KPA500 gets in operate, and the GPA100 while in use, watts
     /// (power.rs holds every power command to it)
     #[serde(default = "default_kpa_drive")]
@@ -261,6 +277,9 @@ pub struct AppConfig {
     // The log line under the panadapter / meters: N3FJP's entry boxes, while linked.
     #[serde(default = "default_true")]
     pub log_line_shown: bool,
+    /// Its POWER box follows the radio's power, or the KPA500's output
+    #[serde(default = "default_true")]
+    pub log_power_auto: bool,
     // The N3FJP boxes the log line's three EXCH columns fill (they depend on the contest).
     #[serde(default = "default_exch_boxes")]
     pub log_exch_boxes: [String; 3],
@@ -601,9 +620,15 @@ impl Default for AppConfig {
             gpa_used: false,
             amp_address: None,
             amp_ptt_ble: false,
+            atu_used: false,
+            atu_enabled: false,
+            atu_address: None,
+            atu_window_px: None,
+            atu_on_top: false,
             kpa_window_px: None,
             kpa_on_top: false,
             kpa_power_before: Vec::new(),
+            kpa_tun_before: None,
             kpa_drive: 24.0,
             gpa_drive: 5.0,
             n3fjp_enabled: false,
@@ -637,6 +662,7 @@ impl Default for AppConfig {
             cw_serial_cut: false,
             enter_logs: false,
             log_line_shown: true,
+            log_power_auto: true,
             log_exch_boxes: default_exch_boxes(),
             rotator_enabled: false,
             rotator_host: default_rotator_host(),
@@ -764,11 +790,12 @@ pub struct Rig {
 
 /// The settings a rig keeps, with everything that starts "iq_", "rtl_" or "remote_". The rest (window,
 /// logger, spots, CW messages, rotator, amplifier, ...) is the same for every rig.
-const RIG_SETTINGS: [&str; 26] = [
+const RIG_SETTINGS: [&str; 27] = [
     "radio", "comm_port", "comm_rate", "cat_link", "rigctld_host", "rigctld_port", "video_source",
     "p3_present", "p3_deck", "bare_deck", "show_meters", "mic_line_in", "two_speakers", "has_2m",
     "scope_avg", "classic_meter", "cw_audio_in", "radio_sound_out", "kpa_port", "kpa_rate",
-    "pc_speaker", "kpa_used", "gpa_used", "app_sound_to", "app_sound_from", "app_on_mic",
+    "pc_speaker", "kpa_used", "gpa_used", "atu_used", "app_sound_to", "app_sound_from",
+    "app_on_mic",
 ];
 
 /// What goes with a make of radio: its COM port and the way its spectrum is shown.
@@ -938,6 +965,7 @@ impl AppConfig {
         all.insert("app_on_mic".into(), false.into());
         all.insert("kpa_used".into(), false.into());
         all.insert("gpa_used".into(), false.into());
+        all.insert("atu_used".into(), false.into());
         all.insert("remote_spectrum".into(), default_remote_spectrum().into());
         all.insert("remote_sound_rate".into(), 0.into());
         all.extend(self.rigs[i].settings.clone());
@@ -1266,6 +1294,19 @@ mod tests {
         settings.remove("kpa_port");
         c.rigs = vec![Rig { name: "old".into(), settings }];
         assert!(c.use_rig(0) && c.kpa_port.is_empty());
+    }
+
+    /// The tuner goes with the rig it was ticked for; its address is the same for all
+    #[test]
+    fn the_tuner_belongs_to_a_rig() {
+        let mut c = AppConfig { atu_used: true, atu_address: Some("AA:BB".into()), ..AppConfig::default() };
+        let with = c.rig_settings();
+        let mut older = with.clone();
+        older.remove("atu_used");
+        c.rigs = vec![Rig { name: "KX3".into(), settings: with }, Rig { name: "old".into(), settings: older }];
+        assert!(c.use_rig(1) && !c.atu_used);
+        assert!(c.use_rig(0) && c.atu_used);
+        assert_eq!(c.atu_address.as_deref(), Some("AA:BB"));
     }
 
     /// Trying the FT-710 must leave the K3's port and panadapter as they were

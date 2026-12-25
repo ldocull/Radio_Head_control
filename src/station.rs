@@ -6,6 +6,7 @@
 //! started the first time the window is opened, and they stop when the main app exits.
 
 use eframe::egui;
+use crate::widgets::Dim;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -1520,7 +1521,7 @@ impl StationPanel {
         // TOP BAR: NETWORK ADDRESSES
         // ---------------------------------------------------------
         if let Some((connected, has_view)) = self.far.as_ref().map(|f| (f.connected, f.view.is_some())) {
-            let weak = |s: &str| egui::RichText::new(s).small().weak();
+            let weak = |s: &str| egui::RichText::new(s).small().dim();
             section_frame(ui).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(egui::RichText::new("At the shack PC").strong());
@@ -1664,7 +1665,7 @@ impl StationPanel {
             ui.add_space(6.0);
             ui.label(
                 egui::RichText::new(switch_status)
-                    .color(accent_blue)
+                    .color(crate::widgets::readable(accent_blue))
                     .strong(),
             );
         });
@@ -1732,7 +1733,7 @@ impl StationPanel {
                         ui.label(
                             egui::RichText::new(format!("SWR: {}", vswr))
                                 .font(egui::FontId::monospace(20.0))
-                                .color(swr_color)
+                                .color(crate::widgets::readable(swr_color))
                                 .strong(),
                         );
 
@@ -1770,12 +1771,12 @@ impl StationPanel {
             if let Some(f) = &kat_fault {
                 ui.label(
                     egui::RichText::new(format!("KAT500 FAULT: {}", f))
-                        .color(egui::Color32::from_rgb(220, 60, 60))
+                        .color(crate::widgets::readable(egui::Color32::from_rgb(220, 60, 60)))
                         .strong(),
                 );
             }
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(&view.kat_status).small().weak());
+                ui.label(egui::RichText::new(&view.kat_status).small().dim());
                 if self.far.is_some() {
                     return;
                 }
@@ -1810,9 +1811,9 @@ impl StationPanel {
             ui.add_space(8.0);
             if !view.note.is_empty() {
                 let amber = if is_dark { egui::Color32::from_rgb(229, 169, 59) } else { egui::Color32::from_rgb(180, 83, 9) };
-                ui.label(egui::RichText::new(&view.note).color(amber).strong());
+                ui.label(egui::RichText::new(&view.note).color(crate::widgets::readable(amber)).strong());
             }
-            ui.label(egui::RichText::new(&view.follow).small().weak());
+            ui.label(egui::RichText::new(&view.follow).small().dim());
         } else if !self.config.direct_connect {
             ui.add_space(8.0);
             section_frame(ui).show(ui, |ui| {
@@ -1824,14 +1825,14 @@ impl StationPanel {
                          A band can belong to one antenna only.",
                     )
                     .small()
-                    .weak(),
+                    .dim(),
                 );
                 ui.add_space(6.0);
                 self.band_table(ui, &labels, is_dark, accent_blue);
                 ui.add_space(6.0);
                 ui.label(
                     egui::RichText::new(&self.follow_status)
-                        .color(accent_blue)
+                        .color(crate::widgets::readable(accent_blue))
                         .strong(),
                 );
             });
@@ -1882,7 +1883,7 @@ impl StationPanel {
 
         let visuals = ui.visuals().clone();
         let text_color = visuals.text_color();
-        let weak_color = visuals.weak_text_color();
+        let weak_color = crate::widgets::dim();
         let grid_stroke = egui::Stroke::new(1.0_f32, visuals.widgets.noninteractive.bg_stroke.color);
         let group_stroke = egui::Stroke::new(1.5_f32, text_color.gamma_multiply(0.45));
         let hover_fill = visuals.widgets.hovered.weak_bg_fill;

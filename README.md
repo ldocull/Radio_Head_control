@@ -36,6 +36,8 @@ Every way, it also has:
   numbers
 - DX spot flags on the panadapter from N3FJP, a DX cluster and POTA; click to tune
 - a lightning warning from NOAA's GOES lightning data
+- a **Xiegu GPA100** amplifier and an **ATU-100** tuner (with the
+  [ESP32 module](https://github.com/ldocull/atu100-esp32)) that follow the radio over Bluetooth
 - a pop-out window for the WR9R antenna switch and KAT500 tuner, and one for the Elecraft
   KPA500 amplifier, with the radio's drive held to a limit
 - [remote operation](#remote-the-radio-at-another-pc) from a laptop on your home network, with
@@ -272,6 +274,9 @@ above its limit reaches the radio, whoever asks: this program, Hamlib or the lap
   knob, the amplifier goes to STBY; a band change that brings a higher power for that band
   lowers it instead. Out of OPER, the power from before comes back (a K3 with the AUX cable
   and PWR SET = PER-BAND changes between its two powers by itself, and those are kept).
+  **TUNE** then gives no more than the power that is set: a number in the radio's CONFIG:TUN
+  PWR above it is put to NOR while the amplifier is in OPER, and back afterwards. If the
+  radio does not confirm that, TUNE is not sent.
 - GPA100 (AMP button on): **Most drive while on**, default 5 W. Above it, the power is
   lowered to half of it (2.5 W).
 
@@ -603,7 +608,7 @@ radio: in **Setup**, under **Radio**, tick **2 m**.
 - Above 100 MHz the readouts drop the last digit, as the KX3 does: 144.200.00.
 - The power meter scale is 0-12 W on a K3. A KX3 keeps its 0-15 W scale (the KX3-2M gives
   about 3 W).
-- The HF antenna switch, KAT500 and GPA100 are left as they were on the last HF band: the
+- The HF antenna switch, KAT500, GPA100 and ATU-100 are left as they were on the last HF band: the
   2 m signal does not go through them. The GPA100 is never keyed over Bluetooth above 6 m. If
   its KEY jack is wired to the radio, put the amp in standby on 2 m: the radio keys it then.
 
@@ -752,11 +757,13 @@ near 20.6 MHz from folding onto the display.
   Tick the GPA100 on a QRP rig (the KX3) and the KPA500 on the rig it is cabled to (the K3).
 - **KPA500 window**: its own window, like Antennas (the AMP button opens it). It can go to
   another screen and opens where it was last, unless that screen is gone, and has its own
-  **Stay on top**. The power bar is green to 500 W, yellow to 600 and red above. **OFF** puts the
+  **Stay on top**. The power bar is green to 500 W, yellow to 600 and red above; a line and
+  the figures hold the peak and fall slowly. In OPER the 3-Meters and Classic-PO power
+  scales go to 700 W and show the amplifier's output, and the SWR scales its SWR. **OFF** puts the
   amplifier in standby and switches it off once nothing is transmitted; **ON** switches it on
   again (its rear switch has to be on).
-- **Gather windows** (Setup, beside Apply & Save): brings this window, Antennas and the
-  KPA500 window to the top left of the main screen, for one lost on a screen no longer there.
+- **Gather windows** (Setup, beside Apply & Save): brings this window, Antennas, the
+  KPA500 and tuner windows to the top left of the main screen, for one lost on a screen no longer there.
 - **App Audio Interface** (shack PC's Setup, under Radio and video, per rig): WSJT-X, VARA,
   fldigi and the like stay on one virtual audio cable whatever radio is in use, and Radio
   Head carries the sound to and from that radio.
@@ -845,6 +852,19 @@ near 20.6 MHz from folding onto the display.
   its COM port in **Setup**, under **Amplifier: Elecraft KPA500** (each saved rig has its own). The
   radio keys the amplifier and sets its band as before. **OPER** is carried out only while the radio
   is receiving and the amplifier has no fault; **STBY** at once.
+- **Tuner**: an **ATU-100** antenna tuner with the
+  [ESP32 module](https://github.com/ldocull/atu100-esp32) and its Bluetooth firmware, on its own
+  Bluetooth link beside the GPA100's. Link it once in **Setup**, under **Tuner: ATU-100**: tick
+  **Use with this rig**, click **Scan**, then **Connect** next to `ATU-100`. The app
+  reconnects to it at the next start.
+  - It is sent the frequency the radio transmits on (VFO A, or VFO B in split), at once on a
+    band change and at most twice a second while tuning, and sets the L and C it saved there.
+  - The **Tuner** button (green when linked, amber while connecting) opens its window: SWR, power,
+    L and C, and **TUNE**, **BYPASS** and **AUTO**. **TUNE** only starts the tune: you key the
+    radio for it, at low power and with the amplifier not amplifying.
+  - It takes one Bluetooth connection, and the newest wins. Two programs (this one and GPA100
+    Server, say) would keep taking it from each other, so **Disconnect** it in one of them.
+  - From a laptop (**at another PC**) the tuner follows at the base, but has no window there.
 - **Stay on Top**, and a **Light / Dark** theme.
 - The status bar shows TX/RX, the CAT connection, and the P3 video or I/Q input
   connection.
@@ -924,6 +944,9 @@ as N3FJP's rig interface.
 - **Log line** (needs the link; **Show log line** in Setup turns it off): N3FJP's entry
   boxes, centred under the panadapter / meters: **CALL, SENT, REC, three EXCH columns,
   NAME, STATE, COUNTY, COUNTRY, MODE, POWER**. N3FJP fills in band, frequency, date and time itself.
+  POWER follows the radio's power setting, or with the KPA500 in OPER the most it gave in the
+  last transmission (to 10 W). One you type stays for that contact. Setup > N3FJP turns this
+  off, for contests in which the power is part of the exchange.
   - The line and N3FJP stay in step both ways: what N3FJP fills in (or you type there)
     shows here, and what you type here goes to N3FJP. A double-clicked spot fills it as
     before.
@@ -1149,7 +1172,8 @@ src/
   widgets.rs    VFO cards and buttons
   station.rs    Antenna switch and KAT500 pop-out window
   amp.rs        Xiegu GPA100 amplifier over Bluetooth LE (from gpa100_server)
-  civ.rs        CI-V framing for the GPA100 (IC-705 emulation, from gpa100_server)
+  atu.rs        ATU-100 tuner over Bluetooth LE (the link gpa100_server has)
+  civ.rs        CI-V framing for the GPA100 and ATU-100 (IC-705 emulation, from gpa100_server)
   rigctl.rs     Hamlib-compatible network server
   n3fjp.rs      N3FJP logger link
   spots.rs      DX spot list, filters and the flags on the panadapter

@@ -6,6 +6,76 @@ pub const ACCENT: Color32 = Color32::from_rgb(0, 120, 215);
 pub const RX_COLOR: Color32 = Color32::from_rgb(60, 190, 110);
 pub const TX_COLOR: Color32 = Color32::from_rgb(235, 85, 70);
 
+/// Which theme is on, for [`dim`] and [`readable`] (set with the theme)
+static DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_dark(on: bool) {
+    DARK.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn is_dark() -> bool {
+    DARK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Contrast between two colours as WCAG counts it, 1 to 21
+fn contrast(a: Color32, b: Color32) -> f32 {
+    let lum = |c: Color32| {
+        let c = egui::Rgba::from(c); // (linear)
+        0.2126 * c.r() + 0.7152 * c.g() + 0.0722 * c.b() + 0.05
+    };
+    let (a, b) = (lum(a), lum(b));
+    a.max(b) / a.min(b)
+}
+
+/// The least easy background that text gets in a theme: a button's, a frame's
+fn backdrop(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgb(44, 48, 56)
+    } else {
+        Color32::from_rgb(222, 226, 233)
+    }
+}
+
+/// For the small notes and hints. (egui's own weak text is about half as strong as this.)
+pub fn dim() -> Color32 {
+    dim_in(is_dark())
+}
+
+fn dim_in(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgb(182, 190, 202)
+    } else {
+        Color32::from_rgb(66, 74, 86)
+    }
+}
+
+/// A text colour made lighter in the dark theme, darker in the light one, only as far as it
+/// takes to be read (4.5 : 1, WCAG's level for text)
+pub fn readable(c: Color32) -> Color32 {
+    readable_in(c, is_dark())
+}
+
+fn readable_in(c: Color32, dark: bool) -> Color32 {
+    let to = if dark { 255.0 } else { 0.0 };
+    let mix = |v: u8, k: f32| (v as f32 + (to - v as f32) * k).round() as u8;
+    (0..=20)
+        .map(|i| i as f32 / 20.0)
+        .map(|k| Color32::from_rgb(mix(c.r(), k), mix(c.g(), k), mix(c.b(), k)))
+        .find(|x| contrast(*x, backdrop(dark)) >= 4.5)
+        .unwrap_or(c)
+}
+
+pub trait Dim {
+    /// Instead of `weak()`, which is too faint to read
+    fn dim(self) -> Self;
+}
+
+impl Dim for egui::RichText {
+    fn dim(self) -> Self {
+        self.color(dim())
+    }
+}
+
 pub const VFO_CARD_W: f32 = 232.0;
 pub const VFO_CARD_H: f32 = 56.0;
 pub const PILL_W: f32 = 56.0;
@@ -195,13 +265,13 @@ pub fn vfo_card(
     let is_b = label == "B";
     let freq_color = match (is_b, dark, selected) {
         (false, true, true) => Color32::from_rgb(80, 225, 130),
-        (false, true, false) => Color32::from_rgb(128, 142, 138),
+        (false, true, false) => readable_in(Color32::from_rgb(140, 156, 150), dark),
         (false, false, true) => Color32::from_rgb(0, 115, 50),
-        (false, false, false) => Color32::from_rgb(120, 132, 128),
+        (false, false, false) => readable_in(Color32::from_rgb(120, 132, 128), dark),
         (true, true, true) => Color32::from_rgb(255, 80, 255),
-        (true, true, false) => Color32::from_rgb(150, 120, 150),
+        (true, true, false) => readable_in(Color32::from_rgb(180, 145, 180), dark),
         (true, false, true) => Color32::from_rgb(170, 0, 170),
-        (true, false, false) => Color32::from_rgb(135, 115, 135),
+        (true, false, false) => readable_in(Color32::from_rgb(135, 115, 135), dark),
     };
     let (freq_text, last_digit_hz) = format_vfo(freq);
     let freq_rect = painter.text(
@@ -253,11 +323,7 @@ pub fn vfo_card(
         egui::Align2::LEFT_CENTER,
         info,
         egui::FontId::proportional(11.5),
-        if dark {
-            Color32::from_rgb(150, 160, 175)
-        } else {
-            Color32::from_rgb(95, 105, 120)
-        },
+        dim_in(dark),
     );
 
     // Right-hand tags: MOUSE (selected) on top, RX/TX (split) below
@@ -380,6 +446,20 @@ pub fn centered_row<R>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_can_be_read_in_both_themes() {
+        for dark in [true, false] {
+            assert!(contrast(dim_in(dark), backdrop(dark)) >= 4.5);
+            for c in [(230, 170, 40), (230, 150, 40), (60, 190, 110), (235, 85, 70), (230, 70, 70), (0, 120, 215), (110, 200, 255), (90, 90, 90)] {
+                let c = Color32::from_rgb(c.0, c.1, c.2);
+                assert!(contrast(readable_in(c, dark), backdrop(dark)) >= 4.5, "{c:?} {dark}");
+            }
+        }
+        // One that is good stays as it is
+        let amber = Color32::from_rgb(230, 170, 40);
+        assert_eq!(readable_in(amber, true), amber);
+    }
 
     #[test]
     fn vfo_readout() {

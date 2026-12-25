@@ -26,15 +26,15 @@ use uuid::Uuid;
 
 use crate::civ::{self, AmpRequest, FrameParser};
 
-const SERVICE_UUID: Uuid = uuid_from_u16(0xFFE0);
-const CHAR_UUID: Uuid = uuid_from_u16(0xFFE1);
+pub(crate) const SERVICE_UUID: Uuid = uuid_from_u16(0xFFE0);
+pub(crate) const CHAR_UUID: Uuid = uuid_from_u16(0xFFE1);
 
 const SCAN_TIME: Duration = Duration::from_secs(6);
 const FIND_TIMEOUT: Duration = Duration::from_secs(12);
 const RETRY_DELAY: Duration = Duration::from_secs(5);
 /// While tuning within a band, the frequency goes to the amp at most this often (a new
 /// band goes at once)
-const FREQ_MIN_GAP: Duration = Duration::from_millis(500);
+pub(crate) const FREQ_MIN_GAP: Duration = Duration::from_millis(500);
 
 /// What the radio is doing: VFO A (Hz) and whether it is transmitting.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -90,7 +90,7 @@ impl Shared {
 }
 
 /// UTC wall-clock time as HH:MM:SSZ
-fn clock() -> String {
+pub(crate) fn clock() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -255,7 +255,7 @@ impl Drop for Amp {
     }
 }
 
-async fn first_adapter() -> Result<Adapter, String> {
+pub(crate) async fn first_adapter() -> Result<Adapter, String> {
     let manager = Manager::new()
         .await
         .map_err(|e| format!("Bluetooth is unavailable ({})", e))?;
@@ -271,6 +271,10 @@ async fn first_adapter() -> Result<Adapter, String> {
 async fn describe(p: &Peripheral) -> Option<FoundDevice> {
     let props = p.properties().await.ok().flatten()?;
     let name = props.local_name.clone();
+    // The ATU-100 offers the same service, but it has its own link (atu.rs)
+    if crate::atu::is_tuner_name(name.as_deref()) {
+        return None;
+    }
     let named_like_amp = name
         .as_deref()
         .map_or(false, |n| n.to_ascii_uppercase().contains("GPA") || n.starts_with("XG"));
@@ -386,10 +390,10 @@ fn rig_feed(last: RigFeed, freq_hz: Option<i64>, tx_hz: Option<i64>, tx: bool) -
     }
 }
 
-/// VFO A to send, if it moved: a new band at once, tuning within a band at most every
+/// The frequency to send, if it moved: a new band at once, tuning within a band at most every
 /// FREQ_MIN_GAP (the tick in session() sends the last one of a tune)
-fn send_freq(state: RigFeed, last_hz: &mut Option<u64>, last_sent_at: &mut Instant) -> Option<u64> {
-    let hz = state.freq_hz.filter(|hz| Some(*hz) != *last_hz)?;
+pub(crate) fn send_freq(freq_hz: Option<u64>, last_hz: &mut Option<u64>, last_sent_at: &mut Instant) -> Option<u64> {
+    let hz = freq_hz.filter(|hz| Some(*hz) != *last_hz)?;
     let new_band = crate::rigctl::band_of_hz(hz as i64)
         != last_hz.and_then(|l| crate::rigctl::band_of_hz(l as i64));
     if new_band || last_sent_at.elapsed() >= FREQ_MIN_GAP {
@@ -467,14 +471,14 @@ async fn session(
                     write(p, ch, &civ::tx_state_frame(civ::CONTROLLER_ADDR, ptt)).await?;
                     last_ptt = ptt;
                 }
-                if let Some(hz) = send_freq(state, &mut last_hz, &mut last_sent_at) {
+                if let Some(hz) = send_freq(state.freq_hz, &mut last_hz, &mut last_sent_at) {
                     write(p, ch, &civ::frequency_frame(civ::CONTROLLER_ADDR, hz)).await?;
                     shared.lock().last_sent_hz = Some(hz);
                 }
             }
             _ = freq_tick.tick() => {
                 let state = *rig.borrow();
-                if let Some(hz) = send_freq(state, &mut last_hz, &mut last_sent_at) {
+                if let Some(hz) = send_freq(state.freq_hz, &mut last_hz, &mut last_sent_at) {
                     write(p, ch, &civ::frequency_frame(civ::CONTROLLER_ADDR, hz)).await?;
                     shared.lock().last_sent_hz = Some(hz);
                 }
@@ -609,7 +613,7 @@ mod tests {
 
     #[test]
     fn new_band_goes_at_once_tuning_is_paced() {
-        let feed = |hz: u64| RigFeed { freq_hz: Some(hz), ptt: false };
+        let feed = |hz: u64| Some(hz);
         let mut last = Some(14_074_000u64);
         let mut at = Instant::now();
         // Tuning within 20 m just after a send: held back
@@ -623,7 +627,7 @@ mod tests {
         at = Instant::now() - FREQ_MIN_GAP;
         assert_eq!(send_freq(feed(7_075_000), &mut last, &mut at), Some(7_075_000));
         // No radio: nothing
-        assert_eq!(send_freq(RigFeed::default(), &mut last, &mut at), None);
+        assert_eq!(send_freq(None, &mut last, &mut at), None);
     }
 
     /// PTT over Bluetooth must never key the amplifier above 6 m
