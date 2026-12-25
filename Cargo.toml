@@ -1,6 +1,6 @@
 [package]
 name = "Radio_Head"
-version = "2.4.0"
+version = "2.4.1"
 description = "Radio Head Control: panadapter and station control for Elecraft and Yaesu radios"
 edition = "2021"
 license = "GPL-3.0-or-later"

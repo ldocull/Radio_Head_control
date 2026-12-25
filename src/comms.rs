@@ -406,6 +406,9 @@ pub struct RigState {
     pub tx_sound: Option<u8>,
     /// RF power the radio is set to, watts (PC; see power.rs)
     pub power: Option<f32>,
+    /// The K3's CONFIG:TUN PWR as last read, taken away by the reader (see power.rs)
+    #[serde(skip)]
+    pub tun_power: Option<u16>,
     pub nb: Option<bool>,       // NB; (main receiver)
     pub dual_pb: Option<bool>,  // IC; byte c bit 5: CW dual passband (K3) or APF on
     pub full_qsk: Option<bool>, // IC; byte c bit 6: full QSK (1) or semi break-in (0)
@@ -477,6 +480,7 @@ impl Default for RigState {
             vox: None,
             tx_sound: None,
             power: None,
+            tun_power: None,
             nb: None,
             dual_pb: None,
             full_qsk: None,
@@ -719,6 +723,7 @@ fn serial_worker(
     let re_bw_b = Regex::new(r"^BW\$(\d{4});").unwrap();
     let re_vx = Regex::new(r"VX[01];").unwrap();
     let re_pc = Regex::new(r"^PC\d{3}[01]?;").unwrap();
+    let re_mp = Regex::new(r"^MP(\d{3});").unwrap();
     let re_nb = Regex::new(r"NB[01];").unwrap();
     // IC: five flag bytes, each with bit 7 set (so never ';'), read as Latin-1 chars
     let re_ic = Regex::new(r"^IC(.{5});").unwrap();
@@ -838,6 +843,14 @@ fn serial_worker(
                     active_until = Instant::now() + ACTIVE_HOLD;
                     // An amplifier in use: no power above its limit, whoever asks
                     let s = crate::power::hold(&s, crate::power::cap()).unwrap_or(s);
+                    // Nor a TUNE that may give more than is set
+                    let s = match crate::power::without_tune(&s, crate::power::tune_is_held()) {
+                        Some(rest) => {
+                            crate::power::tune_refused();
+                            rest
+                        }
+                        None => s,
+                    };
                     let (fa, fb) = {
                         let st = rig_state.lock().unwrap();
                         (st.frequency, st.frequency_b)
@@ -1129,6 +1142,10 @@ fn serial_worker(
                             let v = Some(m.as_str().as_bytes()[2] - b'0');
                             changed |= st.tx_sound != v;
                             st.tx_sound = v;
+                        } else if let Some(c) = re_mp.captures(&msg) {
+                            // (only TUN PWR is ever asked: power.rs)
+                            st.tun_power = c[1].parse().ok();
+                            changed = true;
                         } else if let Some(m) = re_pc.find(&msg) {
                             let v = crate::power::parse(m.as_str().trim_end_matches(';'));
                             changed |= st.power != v;
