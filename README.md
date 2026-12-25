@@ -757,7 +757,9 @@ near 20.6 MHz from folding onto the display.
   Tick the GPA100 on a QRP rig (the KX3) and the KPA500 on the rig it is cabled to (the K3).
 - **KPA500 window**: its own window, like Antennas (the AMP button opens it). It can go to
   another screen and opens where it was last, unless that screen is gone, and has its own
-  **Stay on top**. The power bar is green to 500 W, yellow to 600 and red above. **OFF** puts the
+  **Stay on top**. The power bar is green to 500 W, yellow to 600 and red above; a line and
+  the figures hold the peak and fall slowly. In OPER the 3-Meters and Classic-PO power
+  scales go to 700 W and show the amplifier's output, and the SWR scales its SWR. **OFF** puts the
   amplifier in standby and switches it off once nothing is transmitted; **ON** switches it on
   again (its rear switch has to be on).
 - **Gather windows** (Setup, beside Apply & Save): brings this window, Antennas, the
@@ -942,6 +944,9 @@ as N3FJP's rig interface.
 - **Log line** (needs the link; **Show log line** in Setup turns it off): N3FJP's entry
   boxes, centred under the panadapter / meters: **CALL, SENT, REC, three EXCH columns,
   NAME, STATE, COUNTY, COUNTRY, MODE, POWER**. N3FJP fills in band, frequency, date and time itself.
+  POWER follows the radio's power setting, or with the KPA500 in OPER the most it gave in the
+  last transmission (to 10 W). One you type stays for that contact. Setup > N3FJP turns this
+  off, for contests in which the power is part of the exchange.
   - The line and N3FJP stay in step both ways: what N3FJP fills in (or you type there)
     shows here, and what you type here goes to N3FJP. A double-clicked spot fills it as
     before.

@@ -327,6 +327,75 @@ impl TunePower {
     }
 }
 
+/// The highest reading, held for a moment and then slowly let down to the present one
+pub struct PeakHold {
+    peak: f32,
+    held: Instant,
+    last: Instant,
+}
+
+impl PeakHold {
+    const HOLD: Duration = Duration::from_millis(1500);
+    /// Watts per second on the way down
+    const FALL: f32 = 150.0;
+
+    pub fn new(now: Instant) -> Self {
+        Self { peak: 0.0, held: now, last: now }
+    }
+
+    pub fn step(&mut self, watts: f32, now: Instant) -> f32 {
+        let dt = now.saturating_duration_since(self.last).as_secs_f32();
+        self.last = now;
+        if watts >= self.peak {
+            (self.peak, self.held) = (watts, now);
+        } else if now.saturating_duration_since(self.held) > Self::HOLD {
+            self.peak = (self.peak - Self::FALL * dt).max(watts);
+        }
+        self.peak
+    }
+}
+
+/// The power for the log: what the radio is set to, or with the KPA500 in operate the most it
+/// gave in the last transmission on this band (to the nearest 10 W: it is never twice the same).
+#[derive(Default)]
+pub struct LogPower {
+    top: f32,
+    /// Of the last transmission, and its band
+    last: Option<(Option<u8>, f32)>,
+    receives_since: Option<Instant>,
+}
+
+impl LogPower {
+    /// The amplifier's reading comes a little after the radio's
+    const ENDS: Duration = Duration::from_millis(600);
+
+    /// Every frame. `amp`: the KPA500's output now, while it is in operate. None: leave the log
+    /// as it is.
+    pub fn step(&mut self, amp: Option<f32>, set: Option<f32>, tx: bool, band: Option<u8>, now: Instant) -> Option<String> {
+        let Some(out) = amp else {
+            *self = Self::default();
+            let w = set.filter(|_| !tx)?;
+            // (tenths matter only at a few watts)
+            let t = if w < 10.0 { format!("{:.1}", w) } else { format!("{:.0}", w) };
+            return Some(t.strip_suffix(".0").unwrap_or(&t).to_string());
+        };
+        self.top = self.top.max(out);
+        if tx {
+            self.receives_since = None;
+            return None;
+        }
+        if now.saturating_duration_since(*self.receives_since.get_or_insert(now)) < Self::ENDS {
+            return None;
+        }
+        if self.top >= 5.0 {
+            self.last = Some((band, self.top));
+        }
+        self.top = 0.0;
+        let w = self.last.filter(|l| l.0 == band)?.1;
+        Some(format!("{:.0}", (w / 10.0).round() * 10.0))
+    }
+}
+
 /// What [`Kept`] wants done
 #[derive(Clone, PartialEq, Debug)]
 pub enum Back {
@@ -476,6 +545,44 @@ mod tests {
         // Another band: nothing known there
         assert_eq!(w.step(Some(&kpa), Some(8.0), Some(4), t + Duration::from_secs(2)), None);
         assert_eq!(w.step(Some(&kpa), Some(50.0), Some(5), t + Duration::from_secs(3)), Some(Act::Set(24.0)));
+    }
+
+    #[test]
+    fn a_peak_is_held_and_falls_slowly() {
+        let t = Instant::now();
+        let s = |n: u64| t + Duration::from_millis(n);
+        let mut p = PeakHold::new(t);
+        assert_eq!(p.step(450.0, s(0)), 450.0);
+        assert_eq!(p.step(100.0, s(1400)), 450.0);
+        assert_eq!(p.step(480.0, s(1500)), 480.0);
+        p.step(0.0, s(3000));
+        let a = p.step(0.0, s(4000));
+        assert!((a - 330.0).abs() < 1.0, "{a}");
+        assert_eq!(p.step(200.0, s(9000)), 200.0, "not under the present reading");
+    }
+
+    #[test]
+    fn the_power_for_the_log() {
+        let t = Instant::now();
+        let s = |n: u64| t + Duration::from_millis(n);
+        let mut p = LogPower::default();
+        let set = |p: &mut LogPower, w: f32| p.step(None, Some(w), false, Some(5), t);
+        assert_eq!(set(&mut p, 80.0).as_deref(), Some("80"));
+        assert_eq!(set(&mut p, 5.0).as_deref(), Some("5"));
+        assert_eq!(set(&mut p, 2.5).as_deref(), Some("2.5"));
+        assert_eq!(p.step(None, Some(80.0), true, Some(5), t), None, "not while transmitting");
+        // In operate: nothing before the first transmission, not the drive
+        assert_eq!(p.step(Some(0.0), Some(17.0), false, Some(5), s(0)), None);
+        assert_eq!(p.step(Some(0.0), Some(17.0), false, Some(5), s(900)), None);
+        for (w, n) in [(300.0, 1000), (487.0, 1200), (120.0, 1400)] {
+            assert_eq!(p.step(Some(w), Some(17.0), true, Some(5), s(n)), None);
+        }
+        assert_eq!(p.step(Some(480.0), Some(17.0), false, Some(5), s(1500)), None, "the reading lags");
+        assert_eq!(p.step(Some(0.0), Some(17.0), false, Some(5), s(2200)).as_deref(), Some("490"));
+        assert_eq!(p.step(Some(0.0), Some(17.0), false, Some(5), s(9000)).as_deref(), Some("490"));
+        // Another band, not used yet; and out of operate
+        assert_eq!(p.step(Some(0.0), Some(17.0), false, Some(9), s(9100)), None);
+        assert_eq!(p.step(None, Some(80.0), false, Some(5), s(9200)).as_deref(), Some("80"));
     }
 
     #[test]

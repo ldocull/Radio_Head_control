@@ -53,7 +53,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use video::{detect_cameras, video_worker, VideoFrame, VideoStatus};
-use widgets::TuneTarget;
+use widgets::{Dim, TuneTarget};
 
 #[derive(PartialEq, Clone, Copy)]
 enum ActiveMarker {
@@ -269,14 +269,14 @@ fn atu_panel(ui: &mut egui::Ui, st: Option<&atu::AtuStatus>) -> Option<atu::Ask>
     ui.horizontal(|ui| {
         let swr = of(|s| s.swr).filter(|v| *v >= 1.0);
         let t = egui::RichText::new(format!("SWR {}", show(swr.map(|v| format!("{:.2}", v))))).size(18.0).strong();
-        ui.label(if swr.is_some_and(|v| v >= 2.0) { t.color(red) } else { t });
+        ui.label(if swr.is_some_and(|v| v >= 2.0) { t.color(widgets::readable(red)) } else { t });
         ui.separator();
         ui.label(egui::RichText::new(show(of(|s| s.power_w).map(|v| format!("{:.1} W", v)))).size(18.0));
         if tuning {
-            ui.label(egui::RichText::new("TUNING").strong().color(amber));
+            ui.label(egui::RichText::new("TUNING").strong().color(widgets::readable(amber)));
         }
         if st.is_some_and(|s| s.overload) {
-            ui.label(egui::RichText::new("OVERLOAD").strong().color(red));
+            ui.label(egui::RichText::new("OVERLOAD").strong().color(widgets::readable(red)));
         }
     });
     ui.horizontal(|ui| {
@@ -286,7 +286,7 @@ fn atu_panel(ui: &mut egui::Ui, st: Option<&atu::AtuStatus>) -> Option<atu::Ask>
         if let Some((band, s)) = st.and_then(|s| Some((s.band.as_ref()?, s))) {
             ui.separator();
             let saved = if s.saved_bands.contains(band) { "has saved settings" } else { "nothing saved yet" };
-            ui.label(egui::RichText::new(format!("{}: {}", band, saved)).weak());
+            ui.label(egui::RichText::new(format!("{}: {}", band, saved)).dim());
         }
     });
     ask
@@ -295,7 +295,8 @@ fn atu_panel(ui: &mut egui::Ui, st: Option<&atu::AtuStatus>) -> Option<atu::Ask>
 /// The KPA500's power, in the same colours on the dark and the light theme: mid gray, filled
 /// green to 500 W, yellow to 600 and red above, with bold black figures in the middle.
 /// `None`: the amplifier does not answer.
-fn kpa_power_bar(ui: &mut egui::Ui, watts: Option<f32>) {
+/// `peak`: the highest of late, a line across the bar; the figures are the peak's.
+fn kpa_power_bar(ui: &mut egui::Ui, watts: Option<f32>, peak: f32) {
     const FULL: f32 = 700.0; // (as the amplifier's own bar)
     let zones = [
         (0.0, 500.0, egui::Color32::from_rgb(70, 200, 110)),
@@ -321,7 +322,13 @@ fn kpa_power_bar(ui: &mut egui::Ui, watts: Option<f32>) {
             p.rect_filled(part, r, color);
         }
     }
-    let text = watts.map_or("--".into(), |w| format!("{:.0} W", w));
+    let text = watts.map_or("--".into(), |w| format!("{:.0} W", w.max(peak)));
+    if watts.is_some() && peak > 1.0 {
+        p.line_segment(
+            [egui::pos2(x(peak), rect.top()), egui::pos2(x(peak), rect.bottom())],
+            egui::Stroke::new(3.0_f32, egui::Color32::BLACK),
+        );
+    }
     // The font has no bold: drawn twice, a little apart
     for dx in [-0.5, 0.5] {
         p.text(rect.center() + egui::vec2(dx, 0.0), egui::Align2::CENTER_CENTER, &text, egui::FontId::proportional(24.0), egui::Color32::BLACK);
@@ -353,7 +360,7 @@ fn fit_name(ui: &egui::Ui, name: &str) -> String {
 
 fn status_line(ui: &mut egui::Ui, color: egui::Color32, text: &str) {
     ui.horizontal_top(|ui| {
-        ui.colored_label(color, "●");
+        ui.colored_label(widgets::readable(color), "●");
         ui.add(egui::Label::new(text).wrap());
     });
 }
@@ -587,6 +594,10 @@ struct ElecraftP3App {
     n3fjp: n3fjp::N3fjpLink,
     // N3FJP's entry boxes, mirrored under the panadapter / meters
     log_line: logline::LogLine,
+    /// The power for its POWER box
+    log_power: power::LogPower,
+    log_power_now: Option<String>,
+    kpa_peak: power::PeakHold,
     // The log line used Enter / Esc this frame (the app's own handling skips it)
     log_line_took_key: bool,
     // PstRotatorAz link for the compass, the space kept for it at the right edge, and the
@@ -870,6 +881,9 @@ impl ElecraftP3App {
             rigctl: rigctl::RigctlServer::new(),
             n3fjp: n3fjp::N3fjpLink::new(spot_list.clone()),
             log_line: logline::LogLine::default(),
+            log_power: power::LogPower::default(),
+            log_power_now: None,
+            kpa_peak: power::PeakHold::new(Instant::now()),
             log_line_took_key: false,
             rotator: rotator::RotatorLink::default(),
             compass_slot: None,
@@ -1090,7 +1104,7 @@ impl ElecraftP3App {
                 let (Some(now), Some(then)) = (now, then) else { continue };
                 if let Some((text, bad)) = part(now, then) {
                     let t = small(format!("{}: {}", name, text));
-                    ui.label(if bad { t.color(amber) } else { t });
+                    ui.label(if bad { t.color(widgets::readable(amber)) } else { t });
                     ui.separator();
                 }
             }
@@ -1112,16 +1126,16 @@ impl ElecraftP3App {
             ui.label(small("WSJT-X / VARA:".into()).strong());
             // 1. Rig control
             if !self.rigctl.is_running() {
-                ui.label(small("Hamlib server is off (Setup)".into()).color(amber));
+                ui.label(small("Hamlib server is off (Setup)".into()).color(widgets::readable(amber)));
             } else if clients == 0 {
-                ui.label(small(format!("no program on Hamlib :{}", self.config.hamlib_port)).color(amber));
+                ui.label(small(format!("no program on Hamlib :{}", self.config.hamlib_port)).color(widgets::readable(amber)));
             } else {
-                ui.label(small(format!("{} on Hamlib", clients)).color(green));
+                ui.label(small(format!("{} on Hamlib", clients)).color(widgets::readable(green)));
             }
             ui.separator();
             // 2. Received sound to it
             if to.is_empty() {
-                ui.label(small("receive: choose \"Sound to WSJT-X\" in Setup".into()).color(amber));
+                ui.label(small("receive: choose \"Sound to WSJT-X\" in Setup".into()).color(widgets::readable(amber)));
             } else {
                 let problem = self.feed.problem();
                 let peak = self.feed.player.lock().unwrap().peak;
@@ -1131,15 +1145,15 @@ impl ElecraftP3App {
                 );
                 Self::level_bar(ui, peak, 70.0);
                 if !problem.is_empty() {
-                    ui.label(small(format!("\u{26a0} {}", problem)).color(amber));
+                    ui.label(small(format!("\u{26a0} {}", problem)).color(widgets::readable(amber)));
                 }
             }
             ui.separator();
             // 3. Its sound back, and PTT
             if from.is_empty() {
-                ui.label(small("send: choose \"Sound from WSJT-X\" in Setup".into()).color(amber));
+                ui.label(small("send: choose \"Sound from WSJT-X\" in Setup".into()).color(widgets::readable(amber)));
             } else if !self.remote_may_tx(false) {
-                ui.label(small("send: not allowed by the base (its Setup)".into()).color(amber));
+                ui.label(small("send: not allowed by the base (its Setup)".into()).color(widgets::readable(amber)));
             } else {
                 ui.label(small(format!("send from {}", short(&from)))).on_hover_text(
                     "What this program hears at the cable's end. In receive that is the radio's sound \
@@ -1149,9 +1163,9 @@ impl ElecraftP3App {
                 Self::level_bar(ui, self.link.program_level(), 70.0);
                 let keyed = self.link.info().is_some_and(|i| i.keyed == Some(remote::Key::Data));
                 if keyed {
-                    ui.label(small("PTT on, sending".into()).color(widgets::TX_COLOR));
+                    ui.label(small("PTT on, sending".into()).color(widgets::readable(widgets::TX_COLOR)));
                 } else {
-                    ui.label(small("PTT off".into()).weak());
+                    ui.label(small("PTT off".into()).dim());
                 }
                 ui.separator();
                 ui.label(small("monitor".into()));
@@ -1170,7 +1184,7 @@ impl ElecraftP3App {
                 let problem = self.link.out_problem();
                 let base = self.link.info().map_or(String::new(), |i| i.tx_problem);
                 if let Some(p) = [problem, base].into_iter().find(|p| !p.is_empty()) {
-                    ui.label(small(format!("\u{26a0} {}", p)).color(amber));
+                    ui.label(small(format!("\u{26a0} {}", p)).color(widgets::readable(amber)));
                 }
             }
         });
@@ -1180,24 +1194,24 @@ impl ElecraftP3App {
             ui.horizontal(|ui| {
                 ui.label(small("WSJT-X to N3FJP:".into()).strong());
                 if !problem.is_empty() {
-                    ui.label(small(format!("\u{26a0} {}", problem)).color(amber));
+                    ui.label(small(format!("\u{26a0} {}", problem)).color(widgets::readable(amber)));
                 } else if reports.0 == 0 {
                     ui.label(
                         small("nothing heard from WSJT-X yet (its Settings > Reporting: UDP Server 127.0.0.1, port 2237)".into())
-                            .color(amber),
+                            .color(widgets::readable(amber)),
                     );
                 } else {
                     let (mode, call) = &self.wsjtx_now;
                     let call = if call.is_empty() { "no call picked" } else { call.as_str() };
-                    ui.label(small(format!("heard: {} {}", mode, call)).color(green)).on_hover_text(format!(
+                    ui.label(small(format!("heard: {} {}", mode, call)).color(widgets::readable(green))).on_hover_text(format!(
                         "{} reports passed on to the shack PC, {} answers from N3FJP",
                         reports.0, reports.1
                     ));
                     ui.separator();
                     if !self.n3fjp.is_connected() {
-                        ui.label(small("turn on the N3FJP link in Setup to see earlier contacts".into()).color(amber));
+                        ui.label(small("turn on the N3FJP link in Setup to see earlier contacts".into()).color(widgets::readable(amber)));
                     } else {
-                        ui.label(small("picked calls go in the log line".into()).weak());
+                        ui.label(small("picked calls go in the log line".into()).dim());
                     }
                     if let Some(l) = &self.wsjtx_logged {
                         ui.separator();
@@ -1210,12 +1224,12 @@ impl ElecraftP3App {
                 ui.label(small("VarAC, JS8Call to N3FJP:".into()).strong());
                 match self.link.logger_talk() {
                     None => {
-                        ui.label(small("nothing sent yet (N3FJP, TCP, 127.0.0.1, port 1100)".into()).weak());
+                        ui.label(small("nothing sent yet (N3FJP, TCP, 127.0.0.1, port 1100)".into()).dim());
                     }
                     Some(t) => {
                         let start: String = t.sent.chars().filter(|c| !c.is_control()).take(50).collect();
                         let answered = if t.answer.is_empty() { "no answer" } else { "N3FJP answered" };
-                        ui.label(small(format!("sent {}\u{2026}, {}", start, answered)).color(green)).on_hover_text(
+                        ui.label(small(format!("sent {}\u{2026}, {}", start, answered)).color(widgets::readable(green))).on_hover_text(
                             format!("Sent:\n{}\n\nN3FJP's answer:\n{}", t.sent.trim(), if t.answer.is_empty() { "(none)" } else { t.answer.trim() }),
                         );
                     }
@@ -1272,7 +1286,7 @@ impl ElecraftP3App {
             Self::level_bar(ui, self.link.level(), 160.0);
             let problem = self.link.out_problem();
             if !problem.is_empty() {
-                ui.label(egui::RichText::new(format!("⚠ {}", problem)).color(amber));
+                ui.label(egui::RichText::new(format!("⚠ {}", problem)).color(widgets::readable(amber)));
             }
         });
         ui.add_space(2.0);
@@ -1483,7 +1497,7 @@ impl ElecraftP3App {
         let shown = pending.or(reported.filter(|_| connected));
         let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
         let dark = ui.visuals().dark_mode;
-        let amber = egui::Color32::from_rgb(230, 170, 40);
+        let amber = widgets::readable(egui::Color32::from_rgb(230, 170, 40));
         let held = limit.is_some();
         let p = ui.painter();
         p.rect_filled(rect, 6.0, if dark { egui::Color32::from_gray(22) } else { egui::Color32::from_gray(235) });
@@ -1495,7 +1509,7 @@ impl ElecraftP3App {
         // (100 W and over without its tenth: it would not fit)
         let digits = shown.map_or("--.-".to_string(), |w| if w >= 99.95 { format!("{:.0}", w) } else { format!("{:4.1}", w) });
         let color = if shown.is_none() {
-            ui.visuals().weak_text_color()
+            widgets::dim()
         } else if held {
             amber
         } else if dark {
@@ -1503,7 +1517,7 @@ impl ElecraftP3App {
         } else {
             egui::Color32::from_rgb(20, 130, 60)
         };
-        let unit = p.text(rect.right_center() - egui::vec2(5.0, -1.0), egui::Align2::RIGHT_CENTER, "W", egui::FontId::proportional(10.0), ui.visuals().weak_text_color());
+        let unit = p.text(rect.right_center() - egui::vec2(5.0, -1.0), egui::Align2::RIGHT_CENTER, "W", egui::FontId::proportional(10.0), widgets::dim());
         p.text(egui::pos2(unit.left() - 2.0, rect.center().y), egui::Align2::RIGHT_CENTER, digits, egui::FontId::monospace(15.0), color);
         if let Some((_, name)) = limit {
             let tag = if name == "KPA500" { "KPA" } else { "GPA" };
@@ -1685,16 +1699,20 @@ impl ElecraftP3App {
                 if v.fault != 0 {
                     ui.label(
                         egui::RichText::new(format!("FAULT {:02}: the amplifier's own display says what it is", v.fault))
-                            .color(red)
+                            .color(widgets::readable(red))
                             .strong(),
                     );
                 }
-                kpa_power_bar(ui, v.on.then_some(v.watts as f32));
+                let peak = self.kpa_peak.step(if v.on { v.watts as f32 } else { 0.0 }, Instant::now());
+                if peak > v.watts as f32 {
+                    ctx.request_repaint(); // (it is on its way down)
+                }
+                kpa_power_bar(ui, v.on.then_some(v.watts as f32), peak);
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
                     let swr = if v.swr >= 1.0 { format!("{:.1}", v.swr) } else { "--".into() };
                     let swr = egui::RichText::new(format!("SWR {}", swr)).strong();
-                    ui.label(if v.swr >= 2.0 { swr.color(red) } else { swr });
+                    ui.label(if v.swr >= 2.0 { swr.color(widgets::readable(red)) } else { swr });
                     ui.separator();
                     ui.label(v.temp_c.map_or("-- \u{b0}C".into(), |t| format!("{} \u{b0}C", t)));
                     ui.separator();
@@ -1703,12 +1721,12 @@ impl ElecraftP3App {
                     ui.label(comms::band_name_of(v.band).unwrap_or("--"));
                 });
                 if !v.note.is_empty() {
-                    ui.label(egui::RichText::new(&v.note).color(amber));
+                    ui.label(egui::RichText::new(&v.note).color(widgets::readable(amber)));
                 }
                 ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
                         ui.set_width(KPA_W - 120.0);
-                        ui.add(egui::Label::new(egui::RichText::new(&v.status).small().weak()).wrap());
+                        ui.add(egui::Label::new(egui::RichText::new(&v.status).small().dim()).wrap());
                     });
                     {
                         // (over a main window that stays on top it has to as well)
@@ -1907,7 +1925,7 @@ impl ElecraftP3App {
             self.config.save();
         }
         if !self.config.atu_used {
-            ui.label(egui::RichText::new("Off: no Tuner button, and no Bluetooth connection.").small().weak());
+            ui.label(egui::RichText::new("Off: no Tuner button, and no Bluetooth connection.").small().dim());
             return;
         }
         ui.label(
@@ -1917,7 +1935,7 @@ impl ElecraftP3App {
                  at a time, and the newest wins: close other programs that connect to it.",
             )
             .small()
-            .weak(),
+            .dim(),
         );
         ui.add_space(4.0);
         status_line(ui, self.atu_color(), &self.atu.status_text());
@@ -1970,7 +1988,7 @@ impl ElecraftP3App {
                 }
             });
         } else if devices.is_empty() {
-            ui.label(egui::RichText::new("No tuner linked: click Scan, then Connect next to ATU-100.").small().weak());
+            ui.label(egui::RichText::new("No tuner linked: click Scan, then Connect next to ATU-100.").small().dim());
         }
         ui.add_space(4.0);
         egui::CollapsingHeader::new("Tuner activity log").default_open(false).show(ui, |ui| {
@@ -2002,7 +2020,7 @@ impl ElecraftP3App {
     /// Setup: the KPA500's COM port
     fn kpa_setup(&mut self, ui: &mut egui::Ui) {
         ui.label(egui::RichText::new("Amplifier: Elecraft KPA500 (serial, optional)").strong());
-        let weak = |s: &str| egui::RichText::new(s).small().weak();
+        let weak = |s: &str| egui::RichText::new(s).small().dim();
         if self.config.remote_on {
             ui.label(weak("The amplifier is the shack PC's: the AMP button shows it when it has one."));
             return;
@@ -2477,14 +2495,14 @@ impl ElecraftP3App {
             for (i, src) in spots::SpotSource::ALL.into_iter().enumerate() {
                 ui.horizontal(|ui| {
                     let (dot, status) = self.feed_status(src);
-                    ui.colored_label(dot, "●").on_hover_text(&status);
+                    ui.colored_label(widgets::readable(dot), "●").on_hover_text(&status);
                     let mut on = self.feed_on(src);
-                    let label = egui::RichText::new(src.label()).color(src.color());
+                    let label = egui::RichText::new(src.label()).color(widgets::readable(src.color()));
                     if ui.checkbox(&mut on, label).on_hover_text(&status).changed() {
                         self.set_feed(src, on);
                     }
                     if counts[i] > 0 {
-                        ui.label(egui::RichText::new(format!("{}", counts[i])).small().weak());
+                        ui.label(egui::RichText::new(format!("{}", counts[i])).small().dim());
                     }
                 });
             }
@@ -2525,13 +2543,13 @@ impl ElecraftP3App {
                     let src = spots::SpotSource::N3fjp;
                     let mut on = self.feed_on(src);
                     if ui
-                        .checkbox(&mut on, egui::RichText::new("N3FJP").color(src.color()))
+                        .checkbox(&mut on, egui::RichText::new("N3FJP").color(widgets::readable(src.color())))
                         .changed()
                     {
                         self.set_feed(src, on);
                     }
                     let (dot, status) = self.feed_status(src);
-                    ui.colored_label(dot, "●");
+                    ui.colored_label(widgets::readable(dot), "●");
                     ui.label(egui::RichText::new(status).small());
                 });
                 ui.label(
@@ -2540,7 +2558,7 @@ impl ElecraftP3App {
                          N3FJP's own DX Spotting filters apply first.",
                     )
                     .small()
-                    .weak(),
+                    .dim(),
                 );
 
                 // DX cluster
@@ -2552,14 +2570,14 @@ impl ElecraftP3App {
                         .checkbox(
                             &mut on,
                             egui::RichText::new("DX cluster (DXSpider / AR-Cluster / CC)")
-                                .color(src.color()),
+                                .color(widgets::readable(src.color())),
                         )
                         .changed()
                     {
                         self.set_feed(src, on);
                     }
                     let (dot, _) = self.feed_status(src);
-                    ui.colored_label(dot, "●");
+                    ui.colored_label(widgets::readable(dot), "●");
                 });
                 egui::Grid::new("cluster_grid")
                     .num_columns(2)
@@ -2632,7 +2650,7 @@ impl ElecraftP3App {
                         changed = true;
                     }
                     let (dot, status) = self.feed_status(spots::SpotSource::Cluster);
-                    ui.colored_label(dot, "●");
+                    ui.colored_label(widgets::readable(dot), "●");
                     ui.label(egui::RichText::new(status).small());
                 });
                 egui::CollapsingHeader::new("Cluster activity log")
@@ -2660,7 +2678,7 @@ impl ElecraftP3App {
                     if ui
                         .checkbox(
                             &mut on,
-                            egui::RichText::new("POTA activators").color(src.color()),
+                            egui::RichText::new("POTA activators").color(widgets::readable(src.color())),
                         )
                         .changed()
                     {
@@ -2679,13 +2697,13 @@ impl ElecraftP3App {
                         restart_pota = self.pota.is_running();
                     }
                     let (dot, status) = self.feed_status(spots::SpotSource::Pota);
-                    ui.colored_label(dot, "●");
+                    ui.colored_label(widgets::readable(dot), "●");
                     ui.label(egui::RichText::new(status).small());
                 });
                 ui.label(
                     egui::RichText::new("From api.pota.app, no login needed.")
                         .small()
-                        .weak(),
+                        .dim(),
                 );
 
                 ui.add_space(8.0);
@@ -2738,7 +2756,7 @@ impl ElecraftP3App {
                 ui.label(
                     egui::RichText::new(format!("Continents from {}.", dxcc::source_description()))
                         .small()
-                        .weak(),
+                        .dim(),
                 );
 
                 ui.add_space(4.0);
@@ -2794,7 +2812,7 @@ impl ElecraftP3App {
                     ui.label(
                         egui::RichText::new(format!("({} held)", self.spots.len()))
                             .small()
-                            .weak(),
+                            .dim(),
                     );
                     if ui.small_button("Clear spots").clicked() {
                         self.spots.clear();
@@ -2827,7 +2845,7 @@ impl ElecraftP3App {
         }
         if !self.config.gpa_used {
             ui.label(
-                egui::RichText::new("Off: no AMP button, no drive limit, and no Bluetooth connection.").small().weak(),
+                egui::RichText::new("Off: no AMP button, no drive limit, and no Bluetooth connection.").small().dim(),
             );
             return;
         }
@@ -2838,7 +2856,7 @@ impl ElecraftP3App {
                  connection at a time, so disconnect GPA100-Server or any other app from it first.",
             )
             .small()
-            .weak(),
+            .dim(),
         );
         ui.add_space(4.0);
 
@@ -2915,7 +2933,7 @@ impl ElecraftP3App {
             ui.label(
                 egui::RichText::new("No amp linked: click Scan, then Connect next to XG_GPA100.")
                     .small()
-                    .weak(),
+                    .dim(),
             );
         }
 
@@ -2945,7 +2963,7 @@ impl ElecraftP3App {
                  the amp's KEY jack to the radio's PTT output and leave this off.",
             )
             .small()
-            .weak(),
+            .dim(),
         );
 
         ui.add_space(4.0);
@@ -3089,7 +3107,7 @@ impl ElecraftP3App {
         if cfg!(windows) {
             ui.label("");
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("WSJT-X and VARA need a virtual cable:").small().weak());
+                ui.label(egui::RichText::new("WSJT-X and VARA need a virtual cable:").small().dim());
                 ui.hyperlink_to(egui::RichText::new("get VB-CABLE").small(), "https://vb-audio.com/Cable/");
             });
             ui.end_row();
@@ -3108,7 +3126,7 @@ impl ElecraftP3App {
             }
             let p = self.link.logger_problem();
             if !p.is_empty() && self.config.remote_logger {
-                ui.label(egui::RichText::new(p).small().color(egui::Color32::from_rgb(230, 170, 40)));
+                ui.label(egui::RichText::new(p).small().color(widgets::readable(egui::Color32::from_rgb(230, 170, 40))));
             }
         });
         ui.end_row();
@@ -3193,7 +3211,7 @@ impl ElecraftP3App {
                      right; PTT by CAT.",
                 )
                 .small()
-                .weak(),
+                .dim(),
             );
         });
         ui.end_row();
@@ -3224,7 +3242,7 @@ impl ElecraftP3App {
         });
         // (one thing at a time: the row is full)
         if let Some(p) = self.sound_problem().filter(|_| self.link.note().is_none()) {
-            ui.label(egui::RichText::new(format!("⚠ {}", p)).small().color(egui::Color32::from_rgb(230, 170, 40)));
+            ui.label(egui::RichText::new(format!("⚠ {}", p)).small().color(widgets::readable(egui::Color32::from_rgb(230, 170, 40))));
         }
     }
 
@@ -3261,7 +3279,7 @@ impl ElecraftP3App {
                  chosen in its Setup. One at a time.",
             )
             .small()
-            .weak(),
+            .dim(),
         );
         ui.add_space(4.0);
         let mut on = self.base.is_running();
@@ -3310,7 +3328,7 @@ impl ElecraftP3App {
         ui.label(
             egui::RichText::new("The remote hears \"Sound from the radio\" and talks through \"Sound to the radio\", both under Radio and video, at left.")
                 .small()
-                .weak(),
+                .dim(),
         );
         if self.base.is_running() {
             let c = &self.config;
@@ -3321,7 +3339,7 @@ impl ElecraftP3App {
                 (false, false) => "",
             };
             if !missing.is_empty() {
-                ui.label(egui::RichText::new(format!("\u{26a0} {}", missing)).small().color(egui::Color32::from_rgb(230, 150, 40)));
+                ui.label(egui::RichText::new(format!("\u{26a0} {}", missing)).small().color(widgets::readable(egui::Color32::from_rgb(230, 150, 40))));
             }
         }
         let (status, ok) = self.base.status();
@@ -3424,11 +3442,11 @@ impl ElecraftP3App {
                 .on_hover_text("App Audio Interface (Setup): WSJT-X, VARA and the like, through the cable");
             let clients = self.rigctl.client_count();
             if !self.rigctl.is_running() {
-                ui.label(small("Hamlib server is off (Setup)".into()).color(amber));
+                ui.label(small("Hamlib server is off (Setup)".into()).color(widgets::readable(amber)));
             } else if clients == 0 {
-                ui.label(small(format!("no app on Hamlib :{}", self.config.hamlib_port)).color(amber));
+                ui.label(small(format!("no app on Hamlib :{}", self.config.hamlib_port)).color(widgets::readable(amber)));
             } else {
-                ui.label(small(format!("{} on Hamlib", clients)).color(green));
+                ui.label(small(format!("{} on Hamlib", clients)).color(widgets::readable(green)));
             }
             ui.separator();
             ui.label(small("receive".into())).on_hover_text("The radio's sound going into the cable");
@@ -3442,9 +3460,9 @@ impl ElecraftP3App {
             );
             Self::level_bar(ui, v.level, 70.0);
             if v.keyed {
-                ui.label(small("PTT on, sending".into()).color(widgets::TX_COLOR));
+                ui.label(small("PTT on, sending".into()).color(widgets::readable(widgets::TX_COLOR)));
             } else {
-                ui.label(small("PTT off".into()).weak());
+                ui.label(small("PTT off".into()).dim());
             }
             // In receive what goes into the cable must come out of it
             if v.keyed || v.level > 0.001 || peak < 0.003 {
@@ -3465,7 +3483,7 @@ impl ElecraftP3App {
                 return;
             };
             ui.separator();
-            ui.label(small(format!("\u{26a0} {}", said)).color(amber));
+            ui.label(small(format!("\u{26a0} {}", said)).color(widgets::readable(amber)));
         });
     }
 
@@ -3476,7 +3494,7 @@ impl ElecraftP3App {
         }
         let was = (self.config.app_sound_to.clone(), self.config.app_sound_from.clone(), self.config.app_on_mic);
         ui.label(egui::RichText::new("App Audio Interface").strong());
-        ui.label(egui::RichText::new("for WSJT-X, VARA, fldigi...").small().weak()).on_hover_text(
+        ui.label(egui::RichText::new("for WSJT-X, VARA, fldigi...").small().dim()).on_hover_text(
             "The apps stay on a virtual cable whatever rig is in use; Radio Head carries the sound \
              to and from the radio's own sound devices, above. With None the apps use those devices \
              themselves, as before.",
@@ -3553,7 +3571,7 @@ impl ElecraftP3App {
                         self.config.app_sound_from, self.config.app_sound_to, self.config.hamlib_port
                     ))
                     .small()
-                    .weak(),
+                    .dim(),
                 );
             }
         });
@@ -3631,7 +3649,7 @@ impl ElecraftP3App {
         }
         let p = self.pc_out.problem();
         if !p.is_empty() && !self.config.pc_speaker.is_empty() {
-            ui.label(egui::RichText::new(format!("\u{26a0} {}", p)).small().color(egui::Color32::from_rgb(230, 150, 40)));
+            ui.label(egui::RichText::new(format!("\u{26a0} {}", p)).small().color(widgets::readable(egui::Color32::from_rgb(230, 150, 40))));
         }
     }
 
@@ -3864,10 +3882,10 @@ impl ElecraftP3App {
                                             let found = iq::rtl::find_rtl_tcp(&self.config.rtl_tcp_path);
                                             match found {
                                                 Some(p) => ui.label(
-                                                    egui::RichText::new(format!("Found: {}", p.display())).small().weak(),
+                                                    egui::RichText::new(format!("Found: {}", p.display())).small().dim(),
                                                 ),
                                                 None => ui.colored_label(
-                                                    egui::Color32::from_rgb(230, 150, 40),
+                                                    widgets::readable(egui::Color32::from_rgb(230, 150, 40)),
                                                     egui::RichText::new(format!(
                                                         "{} not found. Looked for:\n{}",
                                                         crate::platform::RTL_TCP_NAME,
@@ -3953,7 +3971,7 @@ impl ElecraftP3App {
                                              radio's IF output. This app always turns it off.",
                                         )
                                         .small()
-                                        .color(egui::Color32::from_rgb(230, 150, 40)),
+                                        .color(widgets::readable(egui::Color32::from_rgb(230, 150, 40))),
                                     );
                                     ui.end_row();
                                 }
@@ -4109,7 +4127,7 @@ impl ElecraftP3App {
                                     ui.label("Input check:");
                                     match self.iq.levels() {
                                         None => {
-                                            ui.label(egui::RichText::new("no audio yet").small().weak());
+                                            ui.label(egui::RichText::new("no audio yet").small().dim());
                                         }
                                         Some(lv) => {
                                             ui.vertical(|ui| {
@@ -4133,12 +4151,12 @@ impl ElecraftP3App {
                                                     Some(pr) => ui.add(
                                                         egui::Label::new(
                                                             egui::RichText::new(format!("⚠ {}", pr))
-                                                                .color(egui::Color32::from_rgb(230, 150, 40)),
+                                                                .color(widgets::readable(egui::Color32::from_rgb(230, 150, 40))),
                                                         )
                                                         .wrap(),
                                                     ),
                                                     None => ui.colored_label(
-                                                        egui::Color32::from_rgb(50, 205, 50),
+                                                        widgets::readable(egui::Color32::from_rgb(50, 205, 50)),
                                                         "Looks like I/Q",
                                                     ),
                                                 };
@@ -4186,7 +4204,7 @@ impl ElecraftP3App {
                                             && self.config.rigctld_port == self.config.hamlib_port
                                         {
                                             ui.colored_label(
-                                                egui::Color32::from_rgb(255, 165, 0),
+                                                widgets::readable(egui::Color32::from_rgb(255, 165, 0)),
                                                 "Same port as this app's own Hamlib server",
                                             );
                                         }
@@ -4275,7 +4293,7 @@ impl ElecraftP3App {
                                      its rig interface set to None.",
                                 )
                                 .small()
-                                .weak(),
+                                .dim(),
                             );
                             ui.add_space(4.0);
 
@@ -4296,6 +4314,17 @@ impl ElecraftP3App {
                                      country, mode, power) under the panadapter / meters, with the \
                                      call's bearing, distance and continent. Tab / Shift+Tab move \
                                      between boxes, Enter logs, Esc clears.",
+                                )
+                                .changed()
+                            {
+                                self.config.save();
+                            }
+                            if ui
+                                .add_enabled(self.config.log_line_shown, egui::Checkbox::new(&mut self.config.log_power_auto, "Fill in POWER from the radio or amplifier"))
+                                .on_hover_text(
+                                    "The radio's power setting, or with the KPA500 in OPER the most it gave in \
+                                     the last transmission. A power you type stays for that contact. Turn it \
+                                     off for a contest in which the power is part of the exchange.",
                                 )
                                 .changed()
                             {
@@ -4336,7 +4365,7 @@ impl ElecraftP3App {
                                 ui.label(
                                     egui::RichText::new(format!("{} spot(s) held", self.spots.len()))
                                         .small()
-                                        .weak(),
+                                        .dim(),
                                 );
                             });
 
@@ -4380,7 +4409,7 @@ impl ElecraftP3App {
                                  This app keeps the only serial connection to the radio.",
                             )
                             .small()
-                            .weak(),
+                            .dim(),
                         );
                         ui.add_space(4.0);
 
@@ -4445,7 +4474,7 @@ impl ElecraftP3App {
                                 self.config.hamlib_port
                             ))
                             .small()
-                            .weak(),
+                            .dim(),
                         );
 
                         ui.add_space(4.0);
@@ -4588,7 +4617,7 @@ impl ElecraftP3App {
         } else if self.config.rig_radio_differs() {
             ui.horizontal(|ui| {
                 ui.colored_label(
-                    egui::Color32::from_rgb(230, 160, 40),
+                    widgets::readable(egui::Color32::from_rgb(230, 160, 40)),
                     "Radio changed and not saved: use Save as for a new rig, or",
                 );
                 if ui.small_button("change this rig").clicked() {
@@ -4877,7 +4906,8 @@ impl ElecraftP3App {
                 sub_on: self.sub_on,
                 s_bars,
                 pwr_bars,
-                swr: self.meters.smooth_swr,
+                // (the radio's own display: its SWR, with an amplifier too)
+                swr: self.rig_state.lock().unwrap().swr_val,
                 ant,
                 agc_slow,
                 preamp,
@@ -5326,6 +5356,7 @@ impl ElecraftP3App {
     }
 
     fn apply_theme(ctx: &egui::Context, dark_mode: bool) {
+        widgets::set_dark(dark_mode);
         if dark_mode {
             let mut visuals = egui::Visuals::dark();
             visuals.panel_fill = egui::Color32::from_rgb(24, 26, 30);
@@ -5333,12 +5364,18 @@ impl ElecraftP3App {
             visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(44, 48, 56);
             visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(62, 68, 80);
             visuals.widgets.active.bg_fill = egui::Color32::from_rgb(0, 120, 215);
+            // (egui's own text is a mid gray)
+            visuals.widgets.noninteractive.fg_stroke.color = egui::Color32::from_gray(212);
+            visuals.widgets.inactive.fg_stroke.color = egui::Color32::from_gray(222);
             ctx.set_visuals(visuals);
         } else {
             let mut visuals = egui::Visuals::light();
             visuals.panel_fill = egui::Color32::from_rgb(240, 243, 247);
             visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(222, 226, 233);
             visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(202, 209, 220);
+            visuals.widgets.noninteractive.fg_stroke.color = egui::Color32::from_gray(38);
+            visuals.hyperlink_color = egui::Color32::from_rgb(0, 90, 170);
+            visuals.widgets.inactive.fg_stroke.color = egui::Color32::from_gray(30);
             ctx.set_visuals(visuals);
         }
     }
@@ -5497,7 +5534,7 @@ impl ElecraftP3App {
                              frequency in that band unless you type one above.",
                         )
                         .small()
-                        .weak(),
+                        .dim(),
                     );
                 }
 
@@ -5529,12 +5566,12 @@ impl ElecraftP3App {
                 ui.label(
                     egui::RichText::new("Tip: double-click a band or mode to apply it right away.")
                         .small()
-                        .weak(),
+                        .dim(),
                 );
 
                 if let Some(err) = &dlg.error {
                     ui.add_space(4.0);
-                    ui.colored_label(egui::Color32::from_rgb(230, 70, 70), err);
+                    ui.colored_label(widgets::readable(egui::Color32::from_rgb(230, 70, 70)), err);
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -5865,7 +5902,7 @@ impl ElecraftP3App {
                     .fill(ui.visuals().panel_fill.gamma_multiply(0.93))
                     .inner_margin(egui::Margin::symmetric(10.0, 6.0))
                     .show(ui, |ui| {
-                        ui.label(egui::RichText::new(title).size(15.0).strong().color(accent));
+                        ui.label(egui::RichText::new(title).size(15.0).strong().color(widgets::readable(accent)));
                         ui.add_space(2.0);
                         egui::Grid::new("call_history_grid")
                             .num_columns(5)
@@ -5873,7 +5910,7 @@ impl ElecraftP3App {
                             .striped(true)
                             .show(ui, |ui| {
                                 for head in ["Call", "Date", "UTC", "Band", "Mode"] {
-                                    ui.label(egui::RichText::new(head).small().weak());
+                                    ui.label(egui::RichText::new(head).small().dim());
                                 }
                                 ui.end_row();
                                 let cell = |ui: &mut egui::Ui, t: &str| {
@@ -6061,18 +6098,18 @@ impl ElecraftP3App {
                                         egui::RichText::new(rotator::fmt_heading(az))
                                             .monospace()
                                             .size(15.0)
-                                            .color(rotator::ACTUAL),
+                                            .color(widgets::readable(rotator::ACTUAL)),
                                     )
                                     .on_hover_text("Antenna heading");
                                     ui.label(
                                         egui::RichText::new(rotator::fmt_heading(target))
                                             .monospace()
                                             .size(15.0)
-                                            .color(rotator::TARGET),
+                                            .color(widgets::readable(rotator::TARGET)),
                                     )
                                     .on_hover_text("Bearing to turn to");
                                     if az.is_none() {
-                                        ui.label(egui::RichText::new("no data").small().weak())
+                                        ui.label(egui::RichText::new("no data").small().dim())
                                             .on_hover_text(&status);
                                     }
                                 },
@@ -6143,7 +6180,7 @@ impl ElecraftP3App {
                  computers. Its reports come back on port + 1, which must be free here.",
             )
             .small()
-            .weak(),
+            .dim(),
         );
         let mut rot_on = self.rotator.is_running();
         if ui.checkbox(&mut rot_on, "Enable rotator compass").changed() {
@@ -6203,7 +6240,7 @@ impl ElecraftP3App {
             };
             status_line(ui, col, &self.rotator.status());
             if let Some(sent) = self.rotator.last_sent() {
-                ui.label(egui::RichText::new(sent).small().weak());
+                ui.label(egui::RichText::new(sent).small().dim());
             }
         }
     }
@@ -6492,7 +6529,7 @@ impl ElecraftP3App {
                 ("", false, _) => "the radio's own decoder".to_string(),
                 (d, ..) => format!("by ear, from {}", d),
             };
-            ui.label(egui::RichText::new(from).weak())
+            ui.label(egui::RichText::new(from).dim())
                 .on_hover_text("It listens to \"Sound from the radio\", above. With None, a K3 or KX3 shows its own decoder's text: turn on text decode (TEXT DEC) at the radio.");
         });
         ui.end_row();
@@ -6509,10 +6546,10 @@ impl ElecraftP3App {
                 ui.label(
                     egui::RichText::new("Listens in CW with CW Decode on; the level shows here then")
                         .small()
-                        .weak(),
+                        .dim(),
                 );
             } else if !st.ok {
-                ui.label(egui::RichText::new(st.text).small().color(amber));
+                ui.label(egui::RichText::new(st.text).small().color(widgets::readable(amber)));
             } else {
                 let db = st.heard.level_db;
                 let (note, bad) = match db {
@@ -6521,7 +6558,7 @@ impl ElecraftP3App {
                     _ => (": good", false),
                 };
                 let text = egui::RichText::new(format!("Level {:.0} dBFS{}", db, note)).small();
-                ui.label(if bad { text.color(amber) } else { text });
+                ui.label(if bad { text.color(widgets::readable(amber)) } else { text });
             }
         });
         ui.end_row();
@@ -6613,7 +6650,7 @@ impl ElecraftP3App {
                 } else {
                     egui::Color32::from_rgb(230, 160, 40)
                 };
-                ui.label(egui::RichText::new(note.as_str()).small().color(col));
+                ui.label(egui::RichText::new(note.as_str()).small().color(widgets::readable(col)));
             }
         }
         let r = ui
@@ -6990,13 +7027,13 @@ impl ElecraftP3App {
                 ui.label(
                     egui::RichText::new(n)
                         .small()
-                        .color(egui::Color32::from_rgb(230, 160, 40)),
+                        .color(widgets::readable(egui::Color32::from_rgb(230, 160, 40))),
                 );
             } else if !self.cw.pending().is_empty() {
                 ui.label(
                     egui::RichText::new(format!("sending… {} to go", self.cw.pending().len()))
                         .small()
-                        .weak(),
+                        .dim(),
                 );
             }
         });
@@ -7026,14 +7063,14 @@ impl ElecraftP3App {
                         .changed();
                     if self.config.cw_my_call.trim().is_empty() {
                         ui.colored_label(
-                            egui::Color32::from_rgb(230, 160, 40),
+                            widgets::readable(egui::Color32::from_rgb(230, 160, 40)),
                             "Enter your call: messages with {MYCALL} are not sent without it",
                         );
                     } else {
                         ui.label(
                             egui::RichText::new("(sent for {MYCALL})")
                                 .small()
-                                .weak(),
+                                .dim(),
                         );
                     }
                 });
@@ -7135,7 +7172,7 @@ impl ElecraftP3App {
                             )
                         ))
                         .small()
-                        .weak(),
+                        .dim(),
                     );
                 });
                 ui.add_space(4.0);
@@ -7154,7 +7191,7 @@ impl ElecraftP3App {
                          PSK31 text.",
                     )
                     .small()
-                    .weak(),
+                    .dim(),
                 );
             });
         if !open {
@@ -7238,7 +7275,7 @@ impl ElecraftP3App {
                     }
                     if !self.cw_mode_ok() {
                         ui.colored_label(
-                            egui::Color32::from_rgb(230, 160, 40),
+                            widgets::readable(egui::Color32::from_rgb(230, 160, 40)),
                             "Not in CW or DATA mode",
                         );
                     }
@@ -7312,7 +7349,7 @@ impl ElecraftP3App {
         let title = if !on {
             egui::RichText::new("Lightning: off ⏷")
         } else if recent {
-            egui::RichText::new("⚡ Lightning ⏷").color(egui::Color32::from_rgb(255, 80, 60))
+            egui::RichText::new("⚡ Lightning ⏷").color(widgets::readable(egui::Color32::from_rgb(255, 80, 60)))
         } else {
             egui::RichText::new("Lightning: on ⏷")
         };
@@ -7325,7 +7362,7 @@ impl ElecraftP3App {
             {
                 self.set_lightning(enabled);
             }
-            ui.label(egui::RichText::new(self.lightning_status_text()).small().weak());
+            ui.label(egui::RichText::new(self.lightning_status_text()).small().dim());
             ui.separator();
             if ui.button("Lightning settings…").clicked() {
                 self.lightning_settings_open = true;
@@ -7420,7 +7457,7 @@ impl ElecraftP3App {
                         ))
                         .size(22.0)
                         .strong()
-                        .color(red),
+                        .color(widgets::readable(red)),
                     );
                     ui.add_space(6.0);
                     ui.label(
@@ -7442,7 +7479,7 @@ impl ElecraftP3App {
                     ui.label(
                         egui::RichText::new("Consider disconnecting antennas.")
                             .small()
-                            .weak(),
+                            .dim(),
                     );
                     ui.add_space(8.0);
                     if ui
@@ -7456,7 +7493,7 @@ impl ElecraftP3App {
                     ui.label(
                         egui::RichText::new(format!("Closes in {} s", left))
                             .small()
-                            .weak(),
+                            .dim(),
                     );
                 });
             });
@@ -7511,12 +7548,12 @@ impl ElecraftP3App {
                                     ui.label(
                                         egui::RichText::new(format!("{:.3}, {:.3}", lat, lon))
                                             .small()
-                                            .weak(),
+                                            .dim(),
                                     );
                                 }
                                 Some(_) => {
                                     ui.colored_label(
-                                        egui::Color32::from_rgb(230, 160, 40),
+                                        widgets::readable(egui::Color32::from_rgb(230, 160, 40)),
                                         "Outside GLM coverage (the Americas)",
                                     );
                                 }
@@ -7524,7 +7561,7 @@ impl ElecraftP3App {
                                     ui.label(
                                         egui::RichText::new("4 or 6 characters, e.g. EM69wx")
                                             .small()
-                                            .weak(),
+                                            .dim(),
                                     );
                                 }
                             }
@@ -7604,7 +7641,7 @@ impl ElecraftP3App {
                          safety device.",
                     )
                     .small()
-                    .weak(),
+                    .dim(),
                 );
             });
         if !open {
@@ -7786,12 +7823,23 @@ impl eframe::App for ElecraftP3App {
         // 3. Update Meter Ballistics & Peak Hold (matching K3 Triple Meter logic)
         // On 2 m a K3 (K144XV) gives 10 W at most; a KX3 keeps its HF scale there
         let on_vhf = comms::is_vhf(rigctl::band_of_hz(freq));
-        self.meters.full_scale_w = match (self.config.radio, on_vhf) {
+        let radio_scale = match (self.config.radio, on_vhf) {
             (Radio::K3, false) | (Radio::FT710 | Radio::FT891, _) => meters::K3_FULL_SCALE_W,
             (Radio::K3, true) => meters::K3_VHF_FULL_SCALE_W,
             (Radio::KX3, _) => meters::KX3_FULL_SCALE_W,
         };
-        let readings = self.meters.update(is_tx, s_bars, pwr_watts, swr_val);
+        // With the KPA500 in operate the power meters show what it gives
+        let amp_now = self.kpa_view().filter(|v| v.on && v.operate);
+        let amp_out = amp_now.as_ref().map(|v| v.watts as f32);
+        // (it has an SWR only while it gives power)
+        let swr_val = amp_now.map_or(swr_val, |v| if v.swr >= 1.0 { v.swr } else { self.meters.smooth_swr });
+        self.meters.set_full_scale(amp_out.map_or(radio_scale, |_| meters::AMP_FULL_SCALE_W));
+        let readings = self.meters.update(is_tx, s_bars, amp_out.unwrap_or(pwr_watts), swr_val);
+        let (set_w, band) = {
+            let st = self.rig_state.lock().unwrap();
+            (st.power.filter(|_| st.connected), st.band_a)
+        };
+        self.log_power_now = self.log_power.step(amp_out, set_w, is_tx, band, Instant::now());
         let live = Live {
             freq,
             freq_b,
@@ -8229,7 +8277,7 @@ impl eframe::App for ElecraftP3App {
                         align,
                         widgets::format_freq(h_freq),
                         egui::FontId::monospace(11.0),
-                        ui.visuals().weak_text_color(),
+                        widgets::dim(),
                     );
                 }
             }
@@ -8255,7 +8303,7 @@ impl eframe::App for ElecraftP3App {
                         egui::Align2::LEFT_BOTTOM,
                         format!("Cursor: {}", widgets::format_freq(h_freq)),
                         egui::FontId::monospace(11.0),
-                        ui.visuals().weak_text_color(),
+                        widgets::dim(),
                     );
                 }
             }
@@ -8292,7 +8340,7 @@ impl eframe::App for ElecraftP3App {
                             v if v.operate => (egui::Color32::from_rgb(60, 190, 110), "KPA500: OPER"),
                             _ => (egui::Color32::from_rgb(230, 170, 40), "KPA500: STBY"),
                         };
-                        let text = egui::RichText::new(" AMP ").color(if self.kpa_open { egui::Color32::WHITE } else { color });
+                        let text = egui::RichText::new(" AMP ").color(if self.kpa_open { ui.visuals().strong_text_color() } else { color });
                         if ui.selectable_label(self.kpa_open, text).on_hover_text(tip).clicked() {
                             self.kpa_open = !self.kpa_open;
                             if !self.kpa_open {
@@ -8347,7 +8395,7 @@ impl eframe::App for ElecraftP3App {
                             None => "ATU-100 tuner over Bluetooth: link it in Setup first".to_string(),
                             Some(_) => format!("ATU-100 tuner: {}", self.atu.status_text()),
                         };
-                        let color = if self.atu_open { egui::Color32::WHITE } else { self.atu_color() };
+                        let color = if self.atu_open { ui.visuals().strong_text_color() } else { widgets::readable(self.atu_color()) };
                         let text = egui::RichText::new(" Tuner ").color(color);
                         if ui.selectable_label(self.atu_open, text).on_hover_text(tip).clicked() {
                             if self.config.atu_address.is_none() {
@@ -8495,9 +8543,12 @@ impl eframe::App for ElecraftP3App {
 
             // Log line: N3FJP's entry boxes, while linked to N3FJP
             if self.config.log_line_shown && self.n3fjp.is_connected() {
+                // (a laptop fills in POWER itself, through the same link)
+                let fill = self.config.log_power_auto && self.base.peer().is_none();
+                let power = self.log_power_now.clone().filter(|_| fill);
                 let ev = self
                     .log_line
-                    .show(ui, &self.n3fjp, &mut self.config.log_exch_boxes);
+                    .show(ui, &self.n3fjp, &mut self.config.log_exch_boxes, power);
                 if ev.took_key {
                     self.log_line_took_key = true;
                 }
@@ -8520,7 +8571,7 @@ impl eframe::App for ElecraftP3App {
                     egui::RichText::new(
                         "CW and TUNE are off here: tick \"The remote may transmit\" in Setup at the base (under Remote)",
                     )
-                    .color(egui::Color32::from_rgb(230, 170, 40)),
+                    .color(widgets::readable(egui::Color32::from_rgb(230, 170, 40))),
                 );
                 ui.add_space(2.0);
             }
@@ -8671,12 +8722,12 @@ impl eframe::App for ElecraftP3App {
                 } else {
                     format!("COM {} @ {}", self.config.comm_port, self.config.comm_rate)
                 };
-                ui.label(egui::RichText::new(place).small().weak());
+                ui.label(egui::RichText::new(place).small().dim());
                 if self.config.remote_on || (!self.config.pc_speaker.is_empty() && !self.config.cw_audio_in.is_empty()) {
                     self.sound_controls(ui);
                 }
                 if let Some(note) = self.link.note().filter(|_| self.config.remote_on) {
-                    ui.label(egui::RichText::new(note).small().color(egui::Color32::from_rgb(230, 170, 40)));
+                    ui.label(egui::RichText::new(note).small().color(widgets::readable(egui::Color32::from_rgb(230, 170, 40))));
                 }
                 if self.base.is_running() {
                     ui.separator();
@@ -8685,7 +8736,7 @@ impl eframe::App for ElecraftP3App {
                             Some(k) => (k.label(), widgets::TX_COLOR),
                             None => ("", egui::Color32::from_rgb(60, 190, 110)),
                         };
-                        ui.label(egui::RichText::new(format!("Remote: {} {}", peer, what)).small().color(color));
+                        ui.label(egui::RichText::new(format!("Remote: {} {}", peer, what)).small().color(widgets::readable(color)));
                         if ui
                             .small_button("Disconnect remote")
                             .on_hover_text("Send it away and keep it out until allowed again")
@@ -8702,7 +8753,7 @@ impl eframe::App for ElecraftP3App {
                             self.base.hold(false);
                         }
                     } else {
-                        ui.label(egui::RichText::new("Shared, no remote").small().weak());
+                        ui.label(egui::RichText::new("Shared, no remote").small().dim());
                     }
                 }
                 if self.rigctl.is_running() {
@@ -8719,7 +8770,7 @@ impl eframe::App for ElecraftP3App {
                             }
                         ))
                         .small()
-                        .color(egui::Color32::from_rgb(60, 190, 110)),
+                        .color(widgets::readable(egui::Color32::from_rgb(60, 190, 110))),
                     );
                 }
                 if self.n3fjp.is_running() {
@@ -8729,7 +8780,7 @@ impl eframe::App for ElecraftP3App {
                     } else {
                         ("N3FJP waiting", egui::Color32::from_rgb(230, 170, 40))
                     };
-                    ui.label(egui::RichText::new(text).small().color(color))
+                    ui.label(egui::RichText::new(text).small().color(widgets::readable(color)))
                         .on_hover_text(self.n3fjp.status());
                 }
                 for (feed, name) in [(&self.cluster, "DXC"), (&self.pota, "POTA")] {
@@ -8740,7 +8791,7 @@ impl eframe::App for ElecraftP3App {
                         } else {
                             (format!("{} waiting", name), egui::Color32::from_rgb(230, 170, 40))
                         };
-                        ui.label(egui::RichText::new(text).small().color(color))
+                        ui.label(egui::RichText::new(text).small().color(widgets::readable(color)))
                             .on_hover_text(feed.status());
                     }
                 }
@@ -8763,8 +8814,8 @@ impl eframe::App for ElecraftP3App {
                     } else {
                         egui::Color32::from_rgb(220, 60, 60)
                     };
-                    ui.label(egui::RichText::new(&status_msg).small().weak());
-                    ui.colored_label(cat_dot, "●");
+                    ui.label(egui::RichText::new(&status_msg).small().dim());
+                    ui.colored_label(widgets::readable(cat_dot), "●");
 
                     // Video capture status indicator (P3 only)
                     if self.config.p3_present {
@@ -8774,8 +8825,8 @@ impl eframe::App for ElecraftP3App {
                         } else {
                             egui::Color32::from_rgb(230, 150, 40)
                         };
-                        ui.label(egui::RichText::new(&self.video_status_msg).small().weak());
-                        ui.colored_label(vid_dot, "●");
+                        ui.label(egui::RichText::new(&self.video_status_msg).small().dim());
+                        ui.colored_label(widgets::readable(vid_dot), "●");
                     } else if self.config.iq_active() {
                         ui.separator();
                         let (msg, ok) = self.iq.status();
@@ -8784,8 +8835,8 @@ impl eframe::App for ElecraftP3App {
                         } else {
                             egui::Color32::from_rgb(230, 150, 40)
                         };
-                        ui.label(egui::RichText::new(msg).small().weak());
-                        ui.colored_label(dot, "●");
+                        ui.label(egui::RichText::new(msg).small().dim());
+                        ui.colored_label(widgets::readable(dot), "●");
                     }
                 });
             });
@@ -8943,7 +8994,7 @@ impl eframe::App for ElecraftP3App {
                             ui.label(
                                 egui::RichText::new(format!("image −{:.0} dB", -db))
                                     .small()
-                                    .weak(),
+                                    .dim(),
                             );
                         }
                         }
