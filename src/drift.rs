@@ -30,7 +30,7 @@ const SLICE: i32 = 500;
 /// The two may be this far apart in time, seconds
 const APART: f32 = 0.8;
 /// A match stands this far above the average, and above the next best shift (in power)
-const CLEAR: f32 = 45.0;
+const CLEAR: f32 = 30.0;
 const BEST: f32 = 1.6;
 /// Measurements that agree are this close, Hz; how many it takes, and for how long they count
 const AGREE: f32 = 6.0;
@@ -590,6 +590,17 @@ mod tests {
         // Nothing on either
         let got = Matcher::new().compare(&vec![Complex32::default(); IQ * SECS], &vec![0.0; SND * SECS], &t, 0, 330);
         assert!(got.is_none());
+    }
+
+    /// WWV with nothing else in common: the dongle's noise is its own
+    #[test]
+    fn a_carrier_alone_will_do() {
+        let t = cw(true);
+        for seed in 1..6 {
+            let c = band(&[(0.0, 0.1, 0.0)], 0.0, seed);
+            let got = Matcher::new().compare(&dongle(&c, 11.6, 0.01), &radio(&c, &t, 0.1, 0.02), &t, 0, 330);
+            assert!(got.is_some_and(|g| (g.hz - 11.6).abs() < 0.5), "{:?}", got);
+        }
     }
 
     #[test]

@@ -9910,6 +9910,7 @@ impl eframe::App for ElecraftP3App {
                         self.config.save();
                     }
                     self.iq.set_trims(self.iq_trims());
+                    self.iq.set_span(self.span_hz);
                     let spec = self.iq.spectrum();
                     let (status, _) = self.iq.status();
                     if self.config.iq_source == IqSource::Scope {

@@ -27,6 +27,12 @@ fn fft_size(rate: u32) -> usize {
         .clamp(1024, 32_768)
 }
 
+/// Zoomed in to this half span or closer, the spectrum is worked out at this many times as many
+/// points. It is no finer for that (the same piece of signal), but a carrier is drawn where it is
+/// and not on the nearest of steps some 8 Hz apart.
+const FINE_SPAN_HZ: i64 = 10_000;
+const FINE: usize = 4;
+
 /// Averaging of successive spectra (power): 1 = none. Smaller is steadier.
 const AVG_ALPHA: f32 = 0.3;
 /// How often the channel levels / correlation are reported, in samples per channel.
@@ -112,6 +118,15 @@ impl Spectrum {
             .map(|(k, &db)| (-half + k as f64 * bw, db))
             .filter(|(f, _)| *f >= lo && *f <= hi && f.abs() > gap)
             .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(f, db)| {
+                // Between the bins, by the parabola through the three around it
+                let k = ((f + half) / bw).round() as usize;
+                let Some(&[a, b, c]) = k.checked_sub(1).and_then(|k| self.db.get(k..k + 3)).and_then(|s| s.first_chunk::<3>()) else {
+                    return (f, db);
+                };
+                let bend = (a - 2.0 * b + c) as f64;
+                (if bend < -0.01 { f + (0.5 * (a - c) as f64 / bend).clamp(-0.5, 0.5) * bw } else { f }, db)
+            })
     }
 
     /// The typical (median) level: the noise floor, near enough.
@@ -191,6 +206,8 @@ struct Shared {
     skim: Option<crate::skimmer::Feed>,
     /// ... and what measures an RTL-SDR's drift
     drift: Option<crate::skimmer::Feed>,
+    /// The display is zoomed in
+    close: bool,
 }
 
 impl Shared {
@@ -207,6 +224,7 @@ impl Shared {
             image_note: String::new(),
             skim: None,
             drift: None,
+            close: false,
         }
     }
 }
@@ -293,6 +311,11 @@ impl IqMonitor {
 
     pub fn set_drift_meter(&self, feed: Option<crate::skimmer::Feed>) {
         self.shared.lock().unwrap().drift = feed;
+    }
+
+    /// Half the span on screen
+    pub fn set_span(&self, half_hz: i64) {
+        self.shared.lock().unwrap().close = half_hz <= FINE_SPAN_HZ;
     }
 
     pub fn set_trims(&self, trims: Trims) {
@@ -812,6 +835,8 @@ pub struct Processor {
     norm: f32,
     buf: Vec<Complex32>,
     work: Vec<Complex32>,
+    /// The larger transform for the zoomed display, when it is on
+    fine: Option<Arc<dyn rustfft::Fft<f32>>>,
     out: Vec<Complex32>,
     avg: Vec<f32>,
     have_avg: bool,
@@ -853,6 +878,7 @@ impl Processor {
             norm: 1.0 / (wsum * wsum),
             buf: Vec::with_capacity(n * 2),
             work: vec![z; n],
+            fine: None,
             out: vec![z; n],
             avg: vec![0.0; n],
             have_avg: false,
@@ -868,6 +894,14 @@ impl Processor {
             sqq: 0.0,
             siq: 0.0,
             cnt: 0,
+        }
+    }
+
+    /// More points for the zoomed display, or not
+    pub fn set_fine(&mut self, on: bool) {
+        if on != self.fine.is_some() {
+            self.fine = on.then(|| FftPlanner::<f32>::new().plan_fft_forward(self.n * FINE));
+            self.have_avg = false;
         }
     }
 
@@ -909,11 +943,19 @@ impl Processor {
 
         let n = self.n;
         while self.buf.len() >= n {
-            for k in 0..n {
-                self.work[k] = self.buf[k] * self.win[k];
-            }
+            // (the image canceller works bin by bin, at its own size)
+            let fine = self.fine.as_ref().filter(|_| !(trims.auto || self.canceller.learning));
+            let points = if fine.is_some() { n * FINE } else { n };
+            self.work.clear();
+            self.work.extend(self.buf.iter().zip(&self.win).map(|(s, w)| s * w));
+            self.work.resize(points, Complex32::new(0.0, 0.0));
             self.buf.drain(..self.hop);
-            self.fft.process(&mut self.work);
+            fine.unwrap_or(&self.fft).process(&mut self.work);
+            if self.avg.len() != points {
+                self.avg = vec![0.0; points];
+                self.have_avg = false;
+            }
+            let n = points;
             let spec: &[Complex32] = if trims.auto || self.canceller.learning {
                 self.canceller.process(&self.work, &mut self.out);
                 &self.out
@@ -1056,6 +1098,8 @@ fn run(
     if !is_sound {
         // (the dongle's own DC is filtered out before)
         proc.copy_dc = 0.0;
+        // ... and a carrier in the very middle (WWV, put right) is not to be taken for it
+        proc.dc_alpha = 0.0;
     }
     let mut seq = 0u64;
     let mut got_audio = false;
@@ -1094,9 +1138,9 @@ fn run(
                 sh.status = status_ok.clone();
             }
         }
-        let (trims, req, skim, drift) = {
+        let (trims, req, skim, drift, close) = {
             let mut sh = shared.lock().unwrap();
-            (sh.trims, sh.learn_req.take(), sh.skim.clone(), sh.drift.clone())
+            (sh.trims, sh.learn_req.take(), sh.skim.clone(), sh.drift.clone(), sh.close)
         };
         match req {
             Some(true) => proc.start_learning(),
@@ -1104,6 +1148,7 @@ fn run(
             None => {}
         }
         let mut latest = None;
+        proc.set_fine(close && !is_sound);
         proc.copy = (skim.is_some() || drift.is_some()).then(Vec::new);
         proc.push(&block, trims, |db| latest = Some(db));
         if let Some(samples) = proc.copy.take() {
@@ -2113,5 +2158,34 @@ mod tests {
         println!("status after the server left: {}", status);
         assert!(status.contains("RTL-SDR") && (status.contains("retrying") || status.contains("connect")));
         drop(reader);
+    }
+
+    /// Zoomed in, a carrier is drawn where it is, at the same strength
+    #[test]
+    fn zoomed_in_a_carrier_is_in_its_place() {
+        let rate = 256_000;
+        let trims = Trims { swap: false, gain: 1.0, phase_deg: 0.0, auto: false };
+        for hz in [-11.6f64, -4.0, 0.0, 3.0, 1234.5] {
+            let block: Vec<f32> = (0..rate as usize / 2)
+                .flat_map(|i| {
+                    let a = (hz * i as f64 / rate as f64).fract() * std::f64::consts::TAU;
+                    [0.1 * a.cos() as f32, 0.1 * a.sin() as f32]
+                })
+                .collect();
+            let mut p = Processor::new(rate, trims, None);
+            p.dc_alpha = 0.0;
+            for fine in [true, false, true] {
+                p.set_fine(fine);
+                let mut last = None;
+                p.push(&block, trims, |db| last = Some(db));
+                let s = Spectrum { db: last.unwrap(), rate, seq: 0, center_hz: None };
+                let k = (0..s.db.len()).max_by(|&a, &b| s.db[a].total_cmp(&s.db[b])).unwrap();
+                let at = k as f64 * s.bin_hz() - rate as f64 / 2.0;
+                assert!((at - hz).abs() <= if fine { 1.0 } else { 4.0 }, "{} drawn at {}", hz, at);
+                assert!((s.db[k] + 20.0).abs() < if fine { 0.2 } else { 1.6 }, "{} dB", s.db[k]);
+                let (at, _) = s.strongest(-3_000.0, 3_000.0, -1.0).unwrap();
+                assert!((at - hz).abs() < 0.7, "{} found at {}", hz, at);
+            }
+        }
     }
 }
