@@ -1890,6 +1890,8 @@ pub struct Link {
     program_level: Arc<AtomicU32>,
     /// Samples a second for the sound sent from here (0: as the sound card)
     low: Arc<AtomicU32>,
+    /// Where the Audio deck gets the radio's sound
+    scope: Arc<Mutex<Option<Scoped>>>,
     ctx: egui::Context,
 }
 
@@ -1903,7 +1905,12 @@ struct Ear {
     keyed: AtomicBool,
     /// How the radio's sound fares on its way here
     stats: Mutex<SoundStats>,
+    /// The Audio deck, when it is on screen
+    scope: Arc<Mutex<Option<Scoped>>>,
 }
+
+/// Hands the Audio deck a piece of sound and its rate
+pub type Scoped = Box<dyn Fn(&[f32], u32) + Send>;
 
 /// The remote's UDP thread: knock and hand the sound that comes to the players, and tell the
 /// base that something is still keyed (TCP may hold that up on a poor Wi-Fi).
@@ -1949,6 +1956,9 @@ fn hear(udp: &UdpSocket, base: SocketAddr, token: &str, players: &[Arc<Mutex<Pla
         for p in players {
             p.lock().unwrap().push(sound.iter().copied(), rate);
         }
+        if let Some(f) = ear.scope.lock().unwrap().as_ref() {
+            f(&sound, rate);
+        }
         *last.lock().unwrap() = Some(Instant::now());
     }
 }
@@ -1964,7 +1974,7 @@ impl Drop for StopOnDrop {
 
 impl Link {
     pub fn new(pan: iq::Tap, players: [Arc<Mutex<Player>>; 2], monitor: Arc<Mutex<Player>>, ctx: egui::Context) -> Self {
-        Link { shared: Arc::default(), pan, players, monitor, level: Arc::default(), program_level: Arc::default(), low: Arc::default(), ctx }
+        Link { shared: Arc::default(), scope: Arc::default(), pan, players, monitor, level: Arc::default(), program_level: Arc::default(), low: Arc::default(), ctx }
     }
 
     /// Sound has arrived from the base within the last second or so
@@ -1985,6 +1995,11 @@ impl Link {
 
     pub fn is_connected(&self) -> bool {
         self.shared.lock().unwrap().connected
+    }
+
+    /// The Audio deck gets the sound that arrives; None: it is not on screen
+    pub fn set_scope(&self, scope: Option<Scoped>) {
+        *self.scope.lock().unwrap() = scope;
     }
 
     pub fn set_wants(&self, wants: Wants) {
@@ -2187,7 +2202,7 @@ impl Link {
         let token = sound_token(password.trim(), &theirs, &mine);
         let low = Arc::clone(&self.low);
         let sound_at = Arc::clone(&self.shared.lock().unwrap().sound_at);
-        let ear = StopOnDrop(Arc::default());
+        let ear = StopOnDrop(Arc::new(Ear { scope: Arc::clone(&self.scope), ..Default::default() }));
         let udp = UdpSocket::bind("0.0.0.0:0").map_err(|e| io_text(&e))?;
         udp.set_read_timeout(Some(Duration::from_millis(20))).map_err(|e| io_text(&e))?;
         {

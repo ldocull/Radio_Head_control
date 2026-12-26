@@ -28,6 +28,15 @@ pub struct AppConfig {
     // older configs, where the LCD shows, with the meters if show_meters is on.
     #[serde(default)]
     pub bare_deck: Option<DeckView>,
+    /// The Audio deck, over what the two above say. Apart from them, because a version that
+    /// does not know a deck's name could not read its settings file at all.
+    #[serde(default)]
+    pub pan_audio: bool,
+    #[serde(default)]
+    pub bare_audio: bool,
+    /// Seconds of sound the Audio deck shows (scope::SECONDS)
+    #[serde(default = "default_audio_secs")]
+    pub audio_secs: f32,
     // The classic meter in the upper left corner, whatever the deck shows (None: off)
     #[serde(default)]
     pub classic_meter: Option<ClassicMeter>,
@@ -517,6 +526,10 @@ fn default_kpa_drive() -> f32 {
     24.0
 }
 
+fn default_audio_secs() -> f32 {
+    3.0
+}
+
 fn default_kpa15_rate() -> u32 {
     crate::kpa500::kpa1500::RATES[0]
 }
@@ -611,6 +624,9 @@ impl Default for AppConfig {
             p3_present: true,
             p3_deck: None,
             bare_deck: None,
+            pan_audio: false,
+            bare_audio: false,
+            audio_secs: default_audio_secs(),
             classic_meter: None,
             mic_line_in: None,
             two_speakers: None,
@@ -848,12 +864,13 @@ pub struct Rig {
 
 /// The settings a rig keeps, with everything that starts "iq_", "rtl_" or "remote_". The rest (window,
 /// logger, spots, CW messages, rotator, amplifier, ...) is the same for every rig.
-const RIG_SETTINGS: [&str; 30] = [
+const RIG_SETTINGS: [&str; 32] = [
     "radio", "comm_port", "comm_rate", "cat_link", "rigctld_host", "rigctld_port", "video_source",
     "p3_present", "p3_deck", "bare_deck", "show_meters", "mic_line_in", "two_speakers", "has_2m",
     "scope_avg", "classic_meter", "cw_audio_in", "radio_sound_out", "kpa_port", "kpa_rate",
     "pc_speaker", "kpa_used", "gpa_used", "atu_used", "app_sound_to", "app_sound_from",
     "app_on_mic", "switch_used", "kat_used", "kpa15_used",
+    "pan_audio", "bare_audio",
 ];
 
 /// What goes with a make of radio: its COM port and the way its spectrum is shown.
@@ -909,6 +926,8 @@ pub enum DeckView {
     Lcd,
     /// The LCD with the meters under it (no panadapter only)
     LcdMeters,
+    /// The radio's sound close up (scope.rs). Never stored as this: see `bare_audio`.
+    Audio,
 }
 
 impl DeckView {
@@ -918,6 +937,7 @@ impl DeckView {
             DeckView::Meters => "3-Meters",
             DeckView::Lcd => "K3 LCD",
             DeckView::LcdMeters => "LCD + 3-Meters",
+            DeckView::Audio => "Audio",
         }
     }
 
@@ -1030,6 +1050,8 @@ impl AppConfig {
         all.insert("gpa_used".into(), false.into());
         all.insert("atu_used".into(), false.into());
         all.insert("switch_used".into(), false.into());
+        all.insert("pan_audio".into(), false.into());
+        all.insert("bare_audio".into(), false.into());
         all.insert("kpa15_used".into(), false.into());
         all.insert("kat_used".into(), false.into());
         all.insert("remote_spectrum".into(), default_remote_spectrum().into());
@@ -1190,6 +1212,9 @@ impl AppConfig {
     /// The deck choice for the current panadapter setting (each remembers its own),
     /// falling back to the older meters checkbox.
     pub fn deck_view(&self) -> DeckView {
+        if if self.pan_shown() { self.pan_audio } else { self.bare_audio } {
+            return DeckView::Audio;
+        }
         if self.pan_shown() {
             match self.p3_deck {
                 Some(DeckView::LcdMeters) => DeckView::Lcd,
@@ -1208,25 +1233,34 @@ impl AppConfig {
 
     /// Set the deck for the current panadapter setting.
     pub fn set_deck_view(&mut self, v: DeckView) {
-        if self.pan_shown() {
-            self.p3_deck = Some(v);
+        let (deck, audio) = if self.pan_shown() {
+            (&mut self.p3_deck, &mut self.pan_audio)
         } else {
-            self.bare_deck = Some(v);
+            (&mut self.bare_deck, &mut self.bare_audio)
+        };
+        *audio = v == DeckView::Audio;
+        if !*audio {
+            *deck = Some(v);
         }
     }
 
     /// The deck choices for the current panadapter setting.
     pub fn deck_choices(&self) -> &'static [DeckView] {
         if self.pan_shown() {
-            &[DeckView::None, DeckView::Meters, DeckView::Lcd]
+            &[DeckView::None, DeckView::Meters, DeckView::Lcd, DeckView::Audio]
         } else {
-            &[DeckView::None, DeckView::Meters, DeckView::Lcd, DeckView::LcdMeters]
+            &[DeckView::None, DeckView::Meters, DeckView::Lcd, DeckView::LcdMeters, DeckView::Audio]
         }
     }
 
     /// The K3 LCD is on screen: in the deck, or filling the window with no panadapter.
     pub fn lcd_shown(&self) -> bool {
         self.deck_view().has_lcd()
+    }
+
+    /// The Audio deck is on screen: it needs the radio's sound and its filter
+    pub fn audio_shown(&self) -> bool {
+        self.deck_view() == DeckView::Audio
     }
 
     /// The I/Q panadapter is in use (no P3).
@@ -1276,7 +1310,7 @@ impl AppConfig {
     /// Rig meter readings (BG; / SW;) are needed: by the meters or by the LCD bargraph.
     /// With Deck: None and no classic meter nothing is, so the radio is polled least.
     pub fn meters_polled(&self) -> bool {
-        self.deck_view() != DeckView::None || self.classic_meter.is_some()
+        !matches!(self.deck_view(), DeckView::None | DeckView::Audio) || self.classic_meter.is_some()
     }
 
     /// The panadapter spot filter from these settings.
@@ -1461,6 +1495,27 @@ mod tests {
         assert!(c.set_radio(Radio::K3) && c.comm_port == "COM4");
         assert_eq!((c.rtl_if_hz, c.rtl_direct, c.rtl_swap, c.rtl_offsets.clone()), k3);
         assert!(c.set_radio(Radio::FT891) && c.comm_port == "COM20" && c.rtl_if_hz == 69_451_000);
+    }
+
+    /// The Audio deck is remembered, and a version without it still reads the settings
+    #[test]
+    fn audio_deck_does_not_break_older_versions() {
+        let mut c = AppConfig { p3_present: false, iq_pan: false, ..AppConfig::default() };
+        c.set_deck_view(DeckView::LcdMeters);
+        c.set_deck_view(DeckView::Audio);
+        assert!(c.audio_shown() && !c.meters_polled() && !c.lcd_shown());
+        let text = serde_json::to_string(&c).unwrap();
+        assert!(!text.contains("\"Audio\"") && text.contains("\"bare_deck\":\"LcdMeters\""));
+        let mut c = AppConfig::read(&text).unwrap();
+        assert!(c.audio_shown());
+        // With a panadapter it is a choice of its own
+        c.iq_pan = true;
+        assert!(!c.audio_shown());
+        c.set_deck_view(DeckView::Audio);
+        c.set_deck_view(DeckView::Meters);
+        assert!(!c.audio_shown() && c.deck_view() == DeckView::Meters);
+        c.iq_pan = false;
+        assert!(c.audio_shown());
     }
 
     #[test]

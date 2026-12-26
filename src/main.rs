@@ -31,6 +31,7 @@ mod programs;
 mod remote;
 mod rigctl;
 mod rotator;
+mod scope;
 mod spotparse;
 mod spots;
 mod station;
@@ -524,6 +525,8 @@ const MIN_WIN_H_FLOOR: f32 = 300.0;
 
 /// Height of the K3 LCD when it sits in the bottom deck beside the P3.
 const DECK_LCD_H: f32 = 150.0;
+/// ... and of the Audio deck there
+const DECK_AUDIO_H: f32 = 170.0;
 
 struct ElecraftP3App {
     config: AppConfig,
@@ -624,6 +627,9 @@ struct ElecraftP3App {
     iq_devices: Vec<String>,
     // CW decoded from the radio's audio (see sync_cw_decode)
     cw_listener: cwlisten::CwListener,
+    scope: scope::Scope,
+    /// At a remote the link hands its sound to `scope`
+    scope_on_link: bool,
     // Result of the last "Centre on carrier" (shown in Setup)
     iq_note: String,
     // I/Q display markers A and B (the app keeps them; with a P3 the P3 does): where each
@@ -935,6 +941,8 @@ impl ElecraftP3App {
             iq_view: iq::IqView::new(),
             iq_devices: Vec::new(),
             cw_listener: Default::default(),
+            scope: Default::default(),
+            scope_on_link: false,
             iq_note: String::new(),
             iq_mkr: [None, None],
             iq_mkr_shown: [false, false],
@@ -2451,9 +2459,11 @@ impl ElecraftP3App {
             self.link.set_wants(remote::Wants {
                 meters: shown && self.config.meters_polled(),
                 lcd: shown && self.config.lcd_shown(),
-                passband: shown && self.config.iq_active(),
+                passband: shown && (self.config.iq_active() || self.config.audio_shown()),
                 cw_decode: self.config.cw_decode_enabled,
-                sound: !self.config.remote_mute || !self.config.remote_feed.is_empty(),
+                sound: !self.config.remote_mute
+                    || !self.config.remote_feed.is_empty()
+                    || (shown && self.config.audio_shown()),
                 station: self.station.any_open(),
                 half_span: self.span_hz,
                 on_b: self.tune_target == TuneTarget::B,
@@ -5075,7 +5085,7 @@ impl ElecraftP3App {
         if lcd && !lcd_was {
             self.send_cat(comms::LCD_STATUS_QUERY);
         }
-        let iq = self.config.iq_active() || self.base_wants.passband;
+        let iq = self.config.iq_active() || self.config.audio_shown() || self.base_wants.passband;
         let passband_was = self.passband_active.swap(iq, Ordering::Relaxed);
         if iq && !passband_was && !lcd {
             self.send_cat(comms::PASSBAND_QUERY);
@@ -5146,6 +5156,11 @@ impl ElecraftP3App {
             }
             _ => {}
         }
+        if deck == DeckView::Audio {
+            self.min_win_h = (chrome_h + DECK_AUDIO_H).ceil().clamp(MIN_WIN_H_FLOOR, MIN_WIN_H);
+            self.audio_deck(ui, ctx, area, live.is_tx);
+            return;
+        }
         let with_meters = deck == DeckView::LcdMeters;
         // The meters grow with the window, up to what their column width allows; the LCD
         // takes the rest.
@@ -5188,6 +5203,51 @@ impl ElecraftP3App {
                 meter_h,
             );
         }
+    }
+
+    /// The Audio deck: read the radio's sound while it is on screen
+    fn sync_scope(&mut self, ctx: &egui::Context) {
+        let on = self.config.audio_shown() && !self.minimized;
+        let far = on && self.config.remote_on;
+        let input = Some(self.config.cw_audio_in.as_str()).filter(|_| on && !far);
+        self.scope.set(input, &self.rig_state, ctx);
+        if far != self.scope_on_link {
+            self.scope_on_link = far;
+            self.link.set_scope(far.then(|| {
+                self.scope.sink = Default::default();
+                let (sink, rig, ctx) = (self.scope.sink.clone(), Arc::clone(&self.rig_state), ctx.clone());
+                Box::new(move |sound: &[f32], rate: u32| {
+                    let is_tx = rig.lock().unwrap().is_tx;
+                    if sink.push(sound, rate, is_tx) {
+                        ctx.request_repaint();
+                    }
+                }) as remote::Scoped
+            }));
+        }
+    }
+
+    fn audio_deck(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, rect: egui::Rect, is_tx: bool) {
+        let mode = self.vfo_band_mode(TuneTarget::A).1;
+        let view = {
+            let st = self.rig_state.lock().unwrap();
+            scope::View::new(mode, st.center_hz, st.bw_hz, st.cw_pitch_hz)
+        };
+        let missing = if self.config.remote_on {
+            (!self.link.is_connected()).then_some("Not connected to the shack PC")
+        } else {
+            self.config.cw_audio_in.is_empty().then_some("Pick \"Sound from the radio\" in Setup")
+        };
+        let r = ui.allocate_rect(rect, egui::Sense::hover());
+        let corner = egui::Rect::from_min_size(rect.right_top() - egui::vec2(100.0, 0.0), egui::vec2(100.0, 26.0));
+        ui.interact(corner, ui.id().with("audio_secs"), egui::Sense::hover())
+            .on_hover_text("Mouse wheel over this deck: more or less time, from 10 seconds down to a tenth");
+        let notches = if r.hovered() { wheel_notches(ctx) } else { 0 };
+        if notches != 0 {
+            let now = scope::SECONDS.iter().position(|&s| s == self.config.audio_secs).unwrap_or(3) as i64;
+            let to = (now - notches.signum()).clamp(0, scope::SECONDS.len() as i64 - 1);
+            self.config.audio_secs = scope::SECONDS[to as usize]; // (saved at the end)
+        }
+        self.scope.draw(ui, rect, view, self.config.audio_secs, is_tx, missing);
     }
 
     /// The K3 LCD in `rect`, with mouse-wheel tuning and double-click entry on its digits.
@@ -8143,6 +8203,7 @@ impl eframe::App for ElecraftP3App {
             self.read_filter_b();
         }
         self.sync_cw_decode(ctx);
+        self.sync_scope(ctx);
         self.bset_tick();
         if read_filter && matches!(self.config.radio, Radio::K3 | Radio::KX3) && self.cw_decode_mode() {
             // XFIL's light: DUAL PB (K3) or APF (KX3) on or off for this band / mode
@@ -8882,6 +8943,12 @@ impl eframe::App for ElecraftP3App {
                             egui::vec2(r.width(), DECK_LCD_H),
                         );
                         self.lcd_widget(ui, ctx, rect, live);
+                        ui.add_space(4.0);
+                    }
+                    DeckView::Audio => {
+                        let r = ui.available_rect_before_wrap();
+                        let rect = egui::Rect::from_min_size(r.min, egui::vec2(r.width(), DECK_AUDIO_H));
+                        self.audio_deck(ui, ctx, rect, live.is_tx);
                         ui.add_space(4.0);
                     }
                     DeckView::None => {}

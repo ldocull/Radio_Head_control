@@ -352,6 +352,16 @@ Each panadapter setting remembers its own deck choice.
 
 ### The gauge
 
+**Deck: Audio** is a close-up of the radio's sound, with or without a panadapter:
+
+- On the left the passband: its spectrum, the radio's filter shaded behind it, and a waterfall. In
+  CW it closes in on the filter and marks your pitch, so you see how close a station is to zero beat
+  and what else is in there.
+- On the right the sound itself over the last seconds: the keying in CW, the modulation otherwise.
+  The mouse wheel goes from 10 seconds down to a tenth, where single cycles show.
+- It is what you hear, after the radio's filter, noise reduction and AGC. It holds while you
+  transmit. It needs **Sound from the radio** in Setup; at a laptop it uses the sound of the link.
+
 **Gauge**, next to **Deck**, puts a classic one-needle meter in the upper left corner of the
 window, with any deck. In receive it shows the signal. In transmit it shows:
 
@@ -1195,6 +1205,7 @@ src/
   lcd.rs        K3-style LCD display
   meters.rs     Analog S / power / SWR meters and peak hold
   widgets.rs    VFO cards and buttons
+  scope.rs      The Audio deck: passband and keying or modulation
   station.rs    Antenna switch and KAT500, each with its window
   amp.rs        Xiegu GPA100 amplifier over Bluetooth LE (from gpa100_server)
   kpa500.rs     KPA500, and what the KPA amplifiers share

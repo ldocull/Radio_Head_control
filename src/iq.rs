@@ -1522,7 +1522,7 @@ pub mod rtl {
 }
 
 /// Waterfall colours: black, blue, cyan, yellow, red, white as the level rises.
-fn heat(t: f32) -> egui::Color32 {
+pub fn heat(t: f32) -> egui::Color32 {
     const STOPS: [(f32, [u8; 3]); 6] = [
         (0.00, [0, 0, 0]),
         (0.25, [0, 0, 160]),
