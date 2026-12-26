@@ -115,6 +115,11 @@ impl Lengths {
     fn last(&self) -> usize {
         self.first + self.ln_p.len() - 1
     }
+
+    fn oldest_first(mut self) -> Self {
+        self.ln_p.reverse();
+        self
+    }
 }
 
 /// A finished character in a reading, linked to the one before.
@@ -132,6 +137,56 @@ struct Link {
 
 const LINKS: usize = 1 << 14;
 
+/// The last `len` values of something, to be read as one slice: every value is kept twice.
+struct Ring<T> {
+    v: Vec<T>,
+    len: usize,
+}
+
+impl<T: Copy> Ring<T> {
+    fn new(empty: T, len: usize) -> Self {
+        Ring { v: vec![empty; 2 * len], len }
+    }
+
+    /// `now` is the step modulo `len`
+    fn put(&mut self, now: usize, x: T) {
+        self.v[now] = x;
+        self.v[now + self.len] = x;
+    }
+
+    /// That of `age` steps ago
+    fn at(&self, now: usize, age: usize) -> T {
+        self.v[now + self.len - age]
+    }
+
+    /// Those of `last` to `first` steps ago, the oldest first
+    fn span(&self, now: usize, first: usize, last: usize) -> &[T] {
+        &self.v[now + self.len - last..=now + self.len - first]
+    }
+}
+
+/// The largest sum of two values side by side, and where.
+fn best_sum(a: &[f64], b: &[f64]) -> (f64, usize) {
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+    // (four at a time, which the compiler turns into vector instructions)
+    let mut top = [f64::MIN; 4];
+    let mut four = a.chunks_exact(4).zip(b.chunks_exact(4));
+    for (x, y) in &mut four {
+        for k in 0..4 {
+            let s = x[k] + y[k];
+            top[k] = if s > top[k] { s } else { top[k] };
+        }
+    }
+    let mut max = top[0].max(top[1]).max(top[2].max(top[3]));
+    for k in n / 4 * 4..n {
+        max = max.max(a[k] + b[k]);
+    }
+    // (the newest of equals, as they are read oldest first)
+    let at = (0..n).rev().find(|&k| a[k] + b[k] == max).unwrap_or(0);
+    (max, at)
+}
+
 /// The best readings at one speed.
 struct Reader {
     /// Length of a dit, in steps of the signal
@@ -139,16 +194,17 @@ struct Reader {
     /// It works in steps this many times longer, about seven to a dit (less work)
     every: u64,
     wpm: f32,
-    /// History of `depth` steps: score and link at the start of the character, per node, of
-    /// readings whose mark just ended, and whose gap inside a character just ended
-    depth: usize,
-    mark: Vec<(f64, u64)>,
-    gap: Vec<(f64, u64)>,
-    /// Best complete character just ended: score, link, node
-    done: Vec<(f64, u64, usize)>,
+    /// Its step
+    t: u64,
+    /// Lately, per node: score and link at the start of the character, of readings whose
+    /// mark just ended, and whose gap inside a character just ended
+    mark: Vec<(Ring<f64>, Ring<u64>)>,
+    gap: Vec<(Ring<f64>, Ring<u64>)>,
     /// Best reading that can start a character here, and nothing being sent
-    start: Vec<(f64, u64)>,
+    start: (Ring<f64>, Ring<u64>),
     idle: (f64, u64),
+    /// Best complete character just ended: score; link and node
+    done: (Ring<f64>, Ring<(u64, usize)>),
     /// Readings in the middle of a mark that follows each node
     on: Vec<(f64, u64)>,
     links: Vec<Link>,
@@ -159,6 +215,14 @@ struct Reader {
     letters: Lengths,
     words: Lengths,
     idle_after: usize,
+    /// For this step: what a dit and a dah of each length are worth, the longest first
+    dit_worth: Vec<f64>,
+    dah_worth: Vec<f64>,
+    /// Readings this much worse than the best are not followed further (the skimmer's
+    /// decoders), and the last step each node had one that is, as in `mark` and `gap`
+    beam: f64,
+    mark_good: Vec<u64>,
+    gap_good: Vec<u64>,
     /// Best score now, and how much better than the rest it has been lately
     best: (f64, u64),
     merit: f64,
@@ -166,7 +230,7 @@ struct Reader {
 }
 
 impl Reader {
-    fn new(wpm: f32, rate: f32, nodes: usize, links: usize) -> Self {
+    fn new(wpm: f32, rate: f32, nodes: usize, links: usize, beam: f64) -> Self {
         let dit = 1.2 / wpm * rate;
         let every = ((dit / 6.5) as u64).max(1);
         let own = dit / every as f32;
@@ -176,26 +240,33 @@ impl Reader {
         let letters = Lengths::new(3.1, own, every, SPREAD_LETTER);
         let words = Lengths::new(7.0, own, every, SPREAD_WORD);
         let idle_after = words.last();
-        let depth = idle_after + 2;
+        let near = dits.last().max(dahs.last()).max(gaps.last()) + 1;
+        let both = |len| (Ring::new(NONE, len), Ring::new(NO_LINK, len));
+        assert!(links.is_power_of_two());
         Reader {
             dit,
             every,
             wpm,
-            depth,
-            mark: vec![(NONE, NO_LINK); depth * nodes],
-            gap: vec![(NONE, NO_LINK); depth * nodes],
-            done: vec![(NONE, NO_LINK, 0); depth],
-            start: vec![(NONE, NO_LINK); depth],
+            t: 0,
+            mark: (0..nodes).map(|_| both(near)).collect(),
+            gap: (0..nodes).map(|_| both(near)).collect(),
+            start: both(near),
             idle: (0.0, NO_LINK),
+            done: (Ring::new(NONE, idle_after + 2), Ring::new((NO_LINK, 0), idle_after + 2)),
             on: vec![(NONE, NO_LINK); nodes],
             links: vec![Link { prev: NO_LINK, ch: ' ', space: false, end: 0, dits: (0, 0) }; links],
             made: 0,
+            dit_worth: vec![0.0; dits.ln_p.len()],
+            dah_worth: vec![0.0; dahs.ln_p.len()],
             dits,
             dahs,
-            gaps,
-            letters,
-            words,
+            gaps: gaps.oldest_first(),
+            letters: letters.oldest_first(),
+            words: words.oldest_first(),
             idle_after,
+            beam,
+            mark_good: vec![0; nodes],
+            gap_good: vec![0; nodes],
             best: (0.0, NO_LINK),
             merit: 0.0,
             recent: 0.0,
@@ -205,128 +276,127 @@ impl Reader {
     fn link(&mut self, l: Link) -> u64 {
         let id = self.made;
         let n = self.links.len();
-        self.links[id as usize % n] = l;
+        self.links[id as usize & (n - 1)] = l;
         self.made += 1;
         id
     }
 
     fn get(&self, id: u64) -> Option<Link> {
         let n = self.links.len();
-        (id != NO_LINK && id + n as u64 > self.made).then(|| self.links[id as usize % n])
+        (id != NO_LINK && id + n as u64 > self.made).then(|| self.links[id as usize & (n - 1)])
     }
 
-    /// Go on to its step `t`. `sum` is the running total of the evidence for "tone on" (its last
-    /// `depth` values and more), as (total before step t - d) = sum[t - d].
-    fn step(&mut self, t: u64, tree: &Tree, sum: &impl Fn(u64) -> f64) {
+    /// Go on to its next step. `sum` is the running total of the evidence for "tone on" (its last
+    /// values), as (total before step t) = sum(t).
+    fn step(&mut self, tree: &Tree, sum: &impl Fn(u64) -> f64) {
         let nodes = tree.from.len();
-        let d = self.depth as u64;
-        let now = (t % d) as usize;
-        // Scores at `t` describe what ended right before step t's end
+        let t = self.t;
+        self.t += 1;
         let k = self.every;
         let sum = |t: u64| sum(t * k);
+        // Scores at `t` describe what ended right before step t's end
+        let now = (t % self.start.0.len as u64) as usize;
+        let slow = (t % self.done.0.len as u64) as usize;
         let total = sum(t + 1);
-        let at = |age: usize| (((t + d) - age as u64) % d) as usize;
-        let far = (t + 1).min(d - 1) as usize;
-        let last = at(1);
         let gained = total - sum(t);
         for n in 0..nodes {
-            let from = if n == 0 { self.start[last] } else { self.gap[last * nodes + n] };
+            let r = if n == 0 { &self.start } else { &self.gap[n] };
+            let from = r.0.at(now, 1);
             let on = &mut self.on[n];
-            if from.0 > on.0 {
-                *on = from;
+            if from > on.0 {
+                *on = (from, r.1.at(now, 1));
             }
             on.0 += gained;
         }
 
+        // A mark that ends now, by its length: the same for every character
+        for (worth, len) in [(&mut self.dit_worth, &self.dits), (&mut self.dah_worth, &self.dahs)] {
+            let last = len.last();
+            for (i, w) in worth.iter_mut().enumerate() {
+                let age = (last - i) as u64;
+                *w = len.ln_p[last - i - len.first] + if age <= t + 1 { total - sum(t + 1 - age) } else { 0.0 };
+            }
+        }
+        let bar = self.best.0 - self.beam;
         let mut done = (NONE, NO_LINK, 0);
         for n in 1..nodes {
             let (parent, dah) = tree.from[n];
-            let len = if dah { &self.dahs } else { &self.dits };
-            let mut best = (NONE, NO_LINK);
-            for (i, p) in len.ln_p.iter().enumerate() {
-                let age = len.first + i;
-                if age > far {
-                    break;
-                }
-                let k = at(age);
-                let from = if parent == 0 { self.start[k] } else { self.gap[k * nodes + parent] };
-                if from.0 <= NONE {
-                    continue;
-                }
-                let s = from.0 + p + total - sum(t + 1 - age as u64);
-                if s > best.0 {
-                    best = (s, from.1);
-                }
+            if parent != 0 && self.gap_good[parent] + self.start.0.len as u64 <= t {
+                self.mark[n].0.put(now, NONE);
+                continue;
             }
-            self.mark[now * nodes + n] = best;
+            let (len, worth) = if dah { (&self.dahs, &self.dah_worth) } else { (&self.dits, &self.dit_worth) };
+            let from = if parent == 0 { &self.start } else { &self.gap[parent] };
+            let (s, i) = best_sum(from.0.span(now, len.first, len.last()), worth);
+            let best = if s > NONE { (s, from.1.at(now, len.last() - i)) } else { (NONE, NO_LINK) };
+            self.mark[n].0.put(now, best.0);
+            self.mark[n].1.put(now, best.1);
+            if best.0 > bar {
+                self.mark_good[n] = t;
+            }
             if let Some((_, prior)) = tree.ch[n] {
                 if best.0 + prior > done.0 {
                     done = (best.0 + prior, best.1, n);
                 }
             }
         }
-        self.done[now] = done;
+        self.done.0.put(slow, done.0);
+        self.done.1.put(slow, (done.1, done.2));
         for n in 1..nodes {
-            let mut best = (NONE, NO_LINK);
-            for (i, p) in self.gaps.ln_p.iter().enumerate() {
-                let age = self.gaps.first + i;
-                if age > far {
-                    break;
-                }
-                let m = self.mark[at(age) * nodes + n];
-                if m.0 + p > best.0 {
-                    best = (m.0 + p, m.1);
-                }
+            let (mark, gap) = (&self.mark[n], &mut self.gap[n]);
+            if self.mark_good[n] + (self.gaps.last() as u64) < t {
+                gap.0.put(now, NONE);
+                continue;
             }
-            self.gap[now * nodes + n] = best;
+            let (s, i) = best_sum(mark.0.span(now, self.gaps.first, self.gaps.last()), &self.gaps.ln_p);
+            let best = if s > NONE { (s, mark.1.at(now, self.gaps.last() - i)) } else { (NONE, NO_LINK) };
+            gap.0.put(now, best.0);
+            gap.1.put(now, best.1);
+            if best.0 > bar {
+                self.gap_good[n] = t;
+            }
         }
 
         // Between characters: a letter gap, a word gap, or silence
         let pick = |len: &Lengths, share: f64| {
-            let mut best = (NONE, 0usize);
-            for (i, p) in len.ln_p.iter().enumerate() {
-                let age = len.first + i;
-                if age > far {
-                    break;
-                }
-                let s = self.done[at(age)].0 + p + share;
-                if s > best.0 {
-                    best = (s, age);
-                }
-            }
-            best
+            let (s, i) = best_sum(self.done.0.span(slow, len.first, len.last()), &len.ln_p);
+            if s > NONE { (s + share, len.last() - i) } else { (NONE, 0) }
         };
         let letter = pick(&self.letters, (0.78f64).ln());
         let word = pick(&self.words, (0.20f64).ln());
-        let long = if self.idle_after <= far { self.done[at(self.idle_after)].0 - 4.0 } else { NONE };
+        let long = self.done.0.at(slow, self.idle_after) - 4.0;
         let mut start = (self.idle.0 + ONSET, self.idle.1);
         let (gap, space) = if letter.0 >= word.0 { (letter, false) } else { (word, true) };
         if gap.0 > start.0 {
-            let (_, prev, n) = self.done[at(gap.1)];
+            let (prev, n) = self.done.1.at(slow, gap.1);
             let ch = tree.ch[n].map_or(' ', |c| c.0);
             let id = self.link(Link { prev, ch, space, end: (t - gap.1 as u64) * self.every, dits: tree.dits[n] });
             start = (gap.0, id);
         }
-        self.start[now] = start;
+        self.start.0.put(now, start.0);
+        self.start.1.put(now, start.1);
         if long > self.idle.0 {
-            let (_, prev, n) = self.done[at(self.idle_after)];
+            let (prev, n) = self.done.1.at(slow, self.idle_after);
             let ch = tree.ch[n].map_or(' ', |c| c.0);
             let id = self.link(Link { prev, ch, space: true, end: (t - self.idle_after as u64) * self.every, dits: tree.dits[n] });
             self.idle = (long, id);
         }
 
         let mut best = if start.0 > self.idle.0 { start } else { self.idle };
-        for age in 0..=self.idle_after.min(far) {
-            let c = self.done[at(age)];
-            if c.0 > best.0 {
-                best = (c.0, c.1);
+        for age in 0..=self.idle_after {
+            let c = self.done.0.at(slow, age);
+            if c > best.0 {
+                best = (c, self.done.1.at(slow, age).0);
             }
         }
         for n in 0..nodes {
-            for c in [self.mark[now * nodes + n], self.gap[now * nodes + n], self.on[n]] {
-                if c.0 > best.0 {
-                    best = c;
+            for r in [&self.mark[n], &self.gap[n]] {
+                if r.0.at(now, 0) > best.0 {
+                    best = (r.0.at(now, 0), r.1.at(now, 0));
                 }
+            }
+            if self.on[n].0 > best.0 {
+                best = self.on[n];
             }
         }
         self.best = best;
@@ -474,16 +544,16 @@ const SUMS: usize = 1 << 11;
 
 impl CwDecoder {
     pub fn new(sample_rate: u32) -> Self {
-        Self::with(sample_rate, TONE_RANGE, LINKS)
+        Self::with(sample_rate, TONE_RANGE, LINKS, f64::MAX)
     }
 
     /// For the skimmer, which brings each signal to the pitch itself: it looks only close
-    /// by, and takes less memory.
+    /// by, and takes less memory and time.
     pub fn for_one_signal(sample_rate: u32) -> Self {
-        Self::with(sample_rate, 50.0, LINKS / 4)
+        Self::with(sample_rate, 50.0, LINKS / 4, 25.0)
     }
 
-    fn with(sample_rate: u32, range: f32, links: usize) -> Self {
+    fn with(sample_rate: u32, range: f32, links: usize, beam: f64) -> Self {
         let keep = ((sample_rate as f32 / 4000.0).round() as usize).max(1);
         let rate = sample_rate as f32 / keep as f32;
         let narrow_keep = (rate / STEP_RATE).round().max(1.0) as usize;
@@ -492,7 +562,7 @@ impl CwDecoder {
         let mut readers = Vec::new();
         let mut wpm = SPEED_MIN;
         while wpm <= SPEED_MAX {
-            readers.push(Reader::new(wpm, step_rate, tree.from.len(), links));
+            readers.push(Reader::new(wpm, step_rate, tree.from.len(), links, beam));
             wpm *= SPEED_STEP;
         }
         let current = readers.iter().position(|r| r.wpm > 20.0).unwrap_or(0);
@@ -726,11 +796,12 @@ impl CwDecoder {
         let keep_recent = 1.0 - 1.0 / (2.0 * self.step_rate as f64);
         self.clear = (self.clear.0 * keep_recent + on * on, self.clear.1 * keep_recent + on);
         for r in &mut self.readers {
-            if (i + 1) % r.every != 0 {
+            // (its step t is complete with the signal's step (t + 1) * every - 1)
+            if i + 1 < (r.t + 1) * r.every {
                 continue;
             }
             let before = r.best.0;
-            r.step(i / r.every, &self.tree, &sum);
+            r.step(&self.tree, &sum);
             let gain = r.best.0 - before;
             r.merit = r.merit * keep.powi(r.every as i32) + gain;
             r.recent = r.recent * keep_recent.powi(r.every as i32) + gain;

@@ -5,11 +5,14 @@
 //! that stand out and are as narrow as CW get a decoder each (cwdecode.rs); what reads as
 //! text gets a line, and keeps that line while it lasts, so nothing moves under the mouse.
 //! Receive only: while the radio transmits everything waits.
+//!
+//! Spots help: a signal on the frequency of a fresh CW spot gets its line, with the spotted
+//! call, before anything is read. They never touch the text: what is shown as read was read.
 
 use crate::audio;
 use crate::comms::RigState;
 use crate::cwdecode::{CwDecoder, Decimator};
-use rustfft::{num_complex::Complex32, Fft, FftPlanner};
+use rustfft::{num_complex::{Complex32, Complex64}, Fft, FftPlanner};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::f32::consts::PI;
@@ -39,6 +42,10 @@ const STAY: f64 = 25.0;
 const FRESH: f64 = 6.0;
 const PROVE: f64 = 16.0;
 const SHUN: f64 = 60.0;
+/// A spot belongs to a signal this close, Hz (they are rounded to 100, or typed by hand)
+const SPOT_HZ: f64 = 200.0;
+/// ... and is of use this long
+pub const SPOT_AGE: Duration = Duration::from_secs(20 * 60);
 /// The receiver settles this long after transmitting
 const AFTER_TX: Duration = Duration::from_millis(250);
 
@@ -52,6 +59,19 @@ pub struct Line {
     /// Nothing new for a while
     #[serde(default)]
     pub quiet: bool,
+    /// Who it is, and whether that was read (otherwise a spot says so)
+    #[serde(default)]
+    pub who: Option<String>,
+    #[serde(default)]
+    pub read: bool,
+}
+
+/// A CW spot
+#[derive(Clone, Debug, PartialEq)]
+pub struct Known {
+    pub call: String,
+    pub hz: i64,
+    pub age: Duration,
 }
 
 /// How the samples relate to the band: rf = base + sign * x, with x their own frequency.
@@ -108,14 +128,29 @@ impl Place {
 
 /// Moves a signal in frequency, `hz` up, sample by sample.
 struct Mixer {
-    phase: f64,
     rate: f64,
+    hz: f64,
+    /// Where it is on the circle, and how far it turns per sample
+    at: Complex64,
+    turn: Complex64,
 }
 
 impl Mixer {
+    fn new(rate: f64) -> Self {
+        let one = Complex64::new(1.0, 0.0);
+        Mixer { rate, hz: 0.0, at: one, turn: one }
+    }
+
     fn next(&mut self, hz: f64) -> Complex32 {
-        self.phase = (self.phase + hz / self.rate).fract();
-        Complex32::from_polar(1.0, (self.phase * std::f64::consts::TAU) as f32)
+        if hz != self.hz {
+            self.hz = hz;
+            self.turn = Complex64::from_polar(1.0, hz / self.rate * std::f64::consts::TAU);
+            // (it creeps off the circle by rounding only, far too little to matter in a day;
+            // still, a new start each time)
+            self.at /= self.at.norm();
+        }
+        self.at *= self.turn;
+        Complex32::new(self.at.re as f32, self.at.im as f32)
     }
 }
 
@@ -136,6 +171,10 @@ struct Channel {
     seen: f64,
     proven: bool,
     shown_hz: f64,
+    /// The call a spot gives for it, one that was wrong, and the one read
+    spot: Option<String>,
+    wrong: Option<String>,
+    who: Option<String>,
 }
 
 impl Channel {
@@ -146,10 +185,10 @@ impl Channel {
         Channel {
             id,
             rf,
-            mixer: Mixer { phase: 0.0, rate },
+            mixer: Mixer::new(rate),
             first: Decimator::new(rate as f32, 900.0, keep, keep * 8 + 1),
             second: Decimator::new(slow as f32, 120.0, 1, 97),
-            tone: Mixer { phase: 0.0, rate: slow },
+            tone: Mixer::new(slow),
             gain: 0.1 / level.max(1e-12),
             decoder: CwDecoder::for_one_signal(slow.round() as u32),
             text: String::new(),
@@ -158,6 +197,9 @@ impl Channel {
             seen: now,
             proven: false,
             shown_hz: rf,
+            spot: None,
+            wrong: None,
+            who: None,
         }
     }
 
@@ -179,8 +221,22 @@ impl Channel {
                 self.text.push(c);
             }
         }
-        if !new.trim().is_empty() {
-            self.spoke = now;
+        if new.trim().is_empty() {
+            return;
+        }
+        self.spoke = now;
+        // Who sends: the last one to sign whose call was read twice, or as the spot has it
+        let (signed, all) = calls_in(&self.text);
+        if let Some(spot) = &self.spot {
+            if all.contains(spot) {
+                self.who = Some(spot.clone());
+            } else if signed.last().is_some_and(|c| !alike(c, spot)) {
+                // Somebody else is on the frequency
+                self.wrong = self.spot.take();
+            }
+        }
+        if let Some(c) = signed.iter().rev().find(|c| all.iter().filter(|a| a == c).count() >= 2) {
+            self.who = Some(c.clone());
         }
         let over = self.text.chars().count().saturating_sub(KEEP_TEXT);
         if over > 0 {
@@ -198,8 +254,8 @@ impl Channel {
 }
 
 /// Words that show it is CW (a voice's overtones also read as letters now and then)
-const USUAL: [&str; 38] = [
-    "CQ", "DE", "TU", "UR", "FB", "73", "TEST", "RST", "599", "5NN", "579", "559", "589", "QTH", "NAME", "THE", "AND",
+const USUAL: [&str; 39] = [
+    "CQ", "DE", "DX", "TU", "UR", "FB", "73", "TEST", "RST", "599", "5NN", "579", "559", "589", "QTH", "NAME", "THE", "AND",
     "TNX", "TKS", "FER", "RIG", "ANT", "CPY", "AGN", "PSE", "QRZ", "QRZ?", "QSL", "QRL", "QRL?", "YOU", "FOR", "ARE",
     "SKCC", "POTA", "SOTA", "PWR", "QSO",
 ];
@@ -212,9 +268,42 @@ fn is_cw(text: &str) -> bool {
     }
     let w = words(text);
     let calls: Vec<String> = w.iter().filter_map(|w| call_in(w.1)).collect();
-    w.iter().any(|w| USUAL.contains(&w.1) || w.1.starts_with("CQ"))
+    w.iter().any(|w| USUAL.contains(&w.1) || ["CQ", "5NN", "599", "POTA"].iter().any(|u| w.1.contains(u)))
         || calls.iter().enumerate().any(|(i, c)| c.len() >= 4 && calls[i + 1..].contains(c))
         || text.len() >= 60
+}
+
+/// The calls in a text: those sent as the sender's own (after DE or CQ), and all of them.
+fn calls_in(text: &str) -> (Vec<String>, Vec<String>) {
+    let (mut signed, mut all) = (Vec::new(), Vec::new());
+    let mut own = false;
+    // (not the last word: it may not be complete)
+    let end = text.rfind(' ').unwrap_or(0);
+    for (_, w) in words(&text[..end]) {
+        match call_in(w) {
+            Some(c) => {
+                if own || w.starts_with("DE") && !w.ends_with(&format!("DE{}", &c[2.min(c.len())..])) || w.starts_with("CQ") {
+                    signed.push(c.clone());
+                }
+                all.push(c);
+                own = false;
+            }
+            // CQ TEST W1AW, CQ POTA DE W1AW
+            None => own = matches!(w, "DE" | "CQ") || (own && w.len() >= 2 && w.chars().all(|c| c.is_ascii_alphabetic())),
+        }
+    }
+    (signed, all)
+}
+
+/// Whether two calls may be the same one, with a character misread or a /P added
+fn alike(a: &str, b: &str) -> bool {
+    if a.contains(b) || b.contains(a) {
+        return true;
+    }
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let same = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let back = a[same..].iter().rev().zip(b[same..].iter().rev()).take_while(|(x, y)| x == y).count();
+    a.len().max(b.len()) - same - back <= 1
 }
 
 /// Whether this looks like text. Data signals and noise that get through come out as short
@@ -254,6 +343,8 @@ pub struct Engine {
     peaks: Vec<f64>,
     shunned: Vec<(f64, f64)>,
     held: bool,
+    /// The CW spots around here
+    pub known: Arc<Vec<Known>>,
 }
 
 impl Engine {
@@ -265,7 +356,7 @@ impl Engine {
             from: (rate, is_iq),
             place,
             rate: slow,
-            mixer: Mixer { phase: 0.0, rate: rate as f64 },
+            mixer: Mixer::new(rate as f64),
             front: Decimator::new(rate as f32, 0.42 * slow as f32, keep, if keep == 1 { 1 } else { keep * 20 + 1 }),
             back: VecDeque::new(),
             fft: FftPlanner::new().plan_fft_forward(n),
@@ -282,6 +373,7 @@ impl Engine {
             peaks: Vec::new(),
             shunned: Vec::new(),
             held: false,
+            known: Arc::default(),
         }
     }
 
@@ -381,9 +473,12 @@ impl Engine {
         let near = (SAME_HZ / hz).round() as i64;
         let (skirt, reach) = ((50.0 / hz) as i64, (130.0 / hz) as i64);
         let mut found: Vec<(f64, f32)> = Vec::new();
+        // (where one is known to be, a weaker one will do)
+        let spots: Vec<f64> = self.known.iter().map(|k| self.place.x(k.hz as f64)).filter(|x| *x > lo - 200.0 && *x < hi + 200.0).collect();
         for i in 2..len - 2 {
             let v = all[i as usize];
-            if v < floor[i as usize / 8] + STAND_OUT {
+            let over = v - floor[i as usize / 8];
+            if over < STAND_OUT && (over < STAND_OUT - 2.5 || !spots.iter().any(|x| (x - (from + i) as f64 * hz).abs() < SPOT_HZ)) {
                 continue;
             }
             let range = |a: i64, b: i64| all[a.clamp(0, len) as usize..b.clamp(0, len) as usize].iter().copied();
@@ -420,10 +515,14 @@ impl Engine {
     fn look(&mut self) {
         let (now, place) = (self.now, self.place);
         let away = |rf: f64| (rf - place.vfo).abs();
+        let spots = Arc::clone(&self.known);
+        let spotted = |rf: f64| spots.iter().any(|k| (k.hz as f64 - rf).abs() <= SPOT_HZ);
+        // A spotted one gets a decoder before others as near
+        let turn = |rf: f64| if spotted(rf) { away(rf) * 0.5 } else { away(rf) };
         self.shunned.retain(|s| s.1 > now);
         if self.spectra as f64 * self.hop_secs() >= 1.0 {
             let mut found: Vec<(f64, f32)> = self.find().into_iter().map(|(x, v)| (place.rf(x), v)).collect();
-            found.sort_by(|a, b| away(a.0).total_cmp(&away(b.0)));
+            found.sort_by(|a, b| turn(a.0).total_cmp(&turn(b.0)));
             for c in &mut self.channels {
                 if let Some(rf) = found.iter().map(|f| f.0).find(|rf| (c.rf - rf).abs() < SAME_HZ) {
                     c.seen = now;
@@ -438,7 +537,7 @@ impl Engine {
                 if known(rf, &self.channels)
                     || self.shunned.iter().any(|s| (s.0 - rf).abs() < 30.0)
                     // (twice in a row: not a click)
-                    || !self.peaks.iter().any(|p| (p - rf).abs() < 25.0)
+                    || !(spotted(rf) || self.peaks.iter().any(|p| (p - rf).abs() < 25.0))
                 {
                     continue;
                 }
@@ -446,8 +545,8 @@ impl Engine {
                     // The farthest that has no line makes room for a nearer one
                     let Some(far) = (0..self.channels.len())
                         .filter(|&i| !self.lines.contains(&Some(self.channels[i].id)))
-                        .max_by(|&a, &b| away(self.channels[a].rf).total_cmp(&away(self.channels[b].rf)))
-                        .filter(|&i| away(self.channels[i].rf) > away(rf) + 100.0)
+                        .max_by(|&a, &b| turn(self.channels[a].rf).total_cmp(&turn(self.channels[b].rf)))
+                        .filter(|&i| turn(self.channels[i].rf) > turn(rf) + 100.0)
                     else {
                         break;
                     };
@@ -473,7 +572,7 @@ impl Engine {
             };
             // Still there, and not CW: a carrier, a data signal
             if !keep && !c.proven && now - c.seen < 2.0 {
-                shunned.push((c.rf, now + SHUN));
+                shunned.push((c.rf, now + if spotted(c.rf) { SHUN / 4.0 } else { SHUN }));
             }
             keep
         });
@@ -486,14 +585,33 @@ impl Engine {
             let me = at[i - 1];
             !at[..i - 1].iter().any(|a| a.zip(me).is_some_and(|(a, b)| (a - b).abs() < 20.0))
         });
+        self.name();
         self.deal();
+    }
+
+    /// Give each signal the call of the spot on it: the newest of those it is nearest to.
+    fn name(&mut self) {
+        let at: Vec<f64> = self.channels.iter().map(|c| c.shown_hz).collect();
+        let mut best: Vec<Option<&Known>> = vec![None; at.len()];
+        for k in self.known.iter() {
+            let off = |i: usize| (at[i] - k.hz as f64).abs();
+            let Some(i) = (0..at.len()).min_by(|&a, &b| off(a).total_cmp(&off(b))).filter(|&i| off(i) <= SPOT_HZ) else {
+                continue;
+            };
+            if best[i].is_none_or(|b| k.age < b.age) {
+                best[i] = Some(k);
+            }
+        }
+        for (c, k) in self.channels.iter_mut().zip(best) {
+            c.spot = k.map(|k| k.call.clone()).filter(|k| c.wrong.as_ref() != Some(k));
+        }
     }
 
     /// Lines for the nearest signals that read as text. One keeps its line until it is gone,
     /// or for some time others have been nearer.
     fn deal(&mut self) {
         let mut near: Vec<(f64, u32)> =
-            self.channels.iter().filter(|c| c.proven).map(|c| ((c.rf - self.place.vfo).abs(), c.id)).collect();
+            self.channels.iter().filter(|c| c.proven || c.spot.is_some()).map(|c| ((c.rf - self.place.vfo).abs(), c.id)).collect();
         near.sort_by(|a, b| a.0.total_cmp(&b.0));
         let rank = |id: u32| near.iter().position(|c| c.1 == id);
         for l in &mut self.lines {
@@ -503,6 +621,8 @@ impl Engine {
         for l in self.lines.iter_mut().filter(|l| l.is_none()) {
             *l = want.pop_front();
         }
+        // (a line that is in use is only given up for one that is CW for sure)
+        want.retain(|id| self.channels.iter().any(|c| c.id == *id && c.proven));
         self.waiting = if want.is_empty() { 0 } else { self.waiting + 1 };
         if self.waiting as f64 * LOOK >= 4.0 {
             self.waiting = 0;
@@ -525,6 +645,8 @@ impl Engine {
                     wpm: c.decoder.heard().wpm.map(|w| w.round() as u8),
                     text: c.text.clone(),
                     quiet: self.now - c.spoke > FRESH,
+                    who: c.who.clone().or_else(|| c.spot.clone()),
+                    read: c.who.is_some(),
                 })
             })
             .collect()
@@ -647,9 +769,15 @@ pub struct Skimmer {
     running: Arc<AtomicBool>,
     /// The I/Q's middle against VFO A
     offset: Arc<AtomicI32>,
+    known: Arc<Mutex<Arc<Vec<Known>>>>,
 }
 
 impl Skimmer {
+    /// The CW spots around the VFO
+    pub fn set_known(&self, known: Vec<Known>) {
+        *self.known.lock().unwrap() = Arc::new(known);
+    }
+
     pub fn set_offset(&self, hz: i32) {
         self.offset.store(hz, Ordering::Relaxed);
     }
@@ -674,6 +802,7 @@ impl Skimmer {
             rig: Arc::clone(rig),
             ctx: ctx.clone(),
             offset: Arc::clone(&self.offset),
+            known: Arc::clone(&self.known),
             engine: None,
             tx_until: None,
             shown: Instant::now(),
@@ -733,6 +862,7 @@ struct Work {
     rig: Arc<Mutex<RigState>>,
     ctx: egui::Context,
     offset: Arc<AtomicI32>,
+    known: Arc<Mutex<Arc<Vec<Known>>>>,
     engine: Option<Engine>,
     tx_until: Option<Instant>,
     shown: Instant,
@@ -773,6 +903,7 @@ impl Work {
             self.engine = Some(Engine::new(rate, is_iq, place));
         }
         let engine = self.engine.as_mut().unwrap();
+        engine.known = Arc::clone(&self.known.lock().unwrap());
         if holding {
             engine.hold();
         } else {
@@ -807,8 +938,8 @@ mod tests {
     fn on_air(out: &mut Vec<Complex32>, text: &str, at: f64, gain: f32, wpm: f32, rate: u32) {
         // (keying only: the sound of a tone against itself)
         let keyed = audio(text, &Sent { wpm, snr: 90.0, tone: rate as f32 / 4.0, rate, ..PLAIN });
-        let mut m = Mixer { phase: 0.0, rate: rate as f64 };
-        let mut down = Mixer { phase: 0.0, rate: rate as f64 };
+        let mut m = Mixer::new(rate as f64);
+        let mut down = Mixer::new(rate as f64);
         let mut lp = Decimator::new(rate as f32, 400.0, 1, 201);
         if out.len() < keyed.len() {
             out.resize(keyed.len(), Complex32::new(0.0, 0.0));
@@ -851,7 +982,7 @@ mod tests {
         on_air(&mut air, B, 1230.0 - 5000.0, 0.1, 25.0, rate);
         on_air(&mut air, C, -2470.0 - 5000.0, 0.03, 30.0, rate);
         // A carrier that says nothing
-        let mut m = Mixer { phase: 0.0, rate: rate as f64 };
+        let mut m = Mixer::new(rate as f64);
         air.iter_mut().for_each(|o| *o += m.next(600.0 - 5000.0) * 0.05);
         noise(&mut air, 0.004);
         let place = Place::iq(VFO, 5000, rate);
@@ -960,7 +1091,7 @@ mod tests {
         let mut r = Rng(99);
         // FT8 the way it is sent: 8 tones 6.25 Hz apart, 0.16 s each, 12.6 s of every 15
         for (k, at) in [300.0, 700.0, 1500.0, 2050.0, -900.0, -1700.0].into_iter().enumerate() {
-            let mut m = Mixer { phase: 0.0, rate: rate as f64 };
+            let mut m = Mixer::new(rate as f64);
             let mut tone = 0.0;
             for (i, o) in air.iter_mut().enumerate() {
                 if i % 7680 == 0 {
@@ -973,7 +1104,7 @@ mod tests {
             }
         }
         // Voice: pitch harmonics that wander, in syllables
-        let mut ms: Vec<Mixer> = (0..18).map(|_| Mixer { phase: 0.0, rate: rate as f64 }).collect();
+        let mut ms: Vec<Mixer> = (0..18).map(|_| Mixer::new(rate as f64)).collect();
         let (mut f0, mut loud, mut to) = (120.0, 0.0f32, 0.0f32);
         for (i, o) in air.iter_mut().enumerate() {
             if i % 7000 == 0 {
@@ -988,7 +1119,7 @@ mod tests {
             }
         }
         for (at, a) in [(4000.0, 0.1), (5000.0, 0.01)] {
-            let mut m = Mixer { phase: 0.0, rate: rate as f64 };
+            let mut m = Mixer::new(rate as f64);
             air.iter_mut().for_each(|o| *o += m.next(at) * a);
         }
         noise(&mut air, 0.004);
@@ -1004,6 +1135,65 @@ mod tests {
             }
         }
         assert_eq!(worst, 0);
+    }
+
+    /// A spotted signal has its line at once, and the call turns into one that was read. A
+    /// spot with another call than what is sent there is dropped; one where nothing is does
+    /// nothing; and signals without a spot are read as ever.
+    #[test]
+    fn spots_bring_lines_sooner() {
+        let rate = 48_000;
+        let mut air = Vec::new();
+        on_air(&mut air, "R R TU FER CALL OM = CQ CQ DE W1AW W1AW K CQ DE W1AW", 300.0, 0.1, 20.0, rate);
+        on_air(&mut air, "CQ CQ DE N0AX N0AX K CQ CQ DE N0AX N0AX K", -900.0, 0.1, 22.0, rate);
+        on_air(&mut air, "CQ TEST VE3NEA VE3NEA TEST CQ TEST VE3NEA TEST", 2000.0, 0.1, 25.0, rate);
+        noise(&mut air, 0.004);
+        let place = Place::iq(VFO, 0, rate);
+        let spot = |call: &str, off: i64, min: u64| Known { call: call.into(), hz: VFO + off, age: Duration::from_secs(min * 60) };
+        let known = Arc::new(vec![spot("K1OLD", 350, 15), spot("W1AW", 400, 2), spot("JA1XYZ", -900, 1), spot("DL1ABC", 5000, 1)]);
+        let mut first = Vec::new();
+        for with in [false, true] {
+            let mut e = Engine::new(rate, true, place);
+            if with {
+                e.known = Arc::clone(&known);
+            }
+            let mut seen = [0.0f64; 2];
+            for b in air.chunks(960) {
+                e.push(b, place);
+                let l = e.lines().into_iter().flatten().find(|l| (l.hz - VFO - 300).abs() < 20);
+                if let Some(l) = l {
+                    if seen[0] == 0.0 {
+                        seen[0] = e.now;
+                        assert_eq!((l.who.as_deref(), l.read), if with { (Some("W1AW"), false) } else { (None, false) });
+                    }
+                    if l.read && seen[1] == 0.0 {
+                        seen[1] = e.now;
+                    }
+                }
+            }
+            println!("line, call read: {:?}", seen);
+            first.push(seen);
+            let mut l: Vec<Line> = e.lines().into_iter().flatten().collect();
+            l.sort_by_key(|l| l.hz);
+            let who: Vec<_> = l.iter().map(|l| (l.who.as_deref().unwrap_or(""), l.read)).collect();
+            assert_eq!(who, [("N0AX", true), ("W1AW", true), ("VE3NEA", true)]);
+            assert!(errors("CQ CQ DE N0AX N0AX K CQ CQ DE N0AX N0AX K", l[0].text.trim()) < 0.2);
+        }
+        assert!(first[1][0] < 2.6 && first[1][0] + 2.0 < first[0][0], "{:?}", first);
+        assert!(first[1][1] > 0.0 && first[1][1] <= first[0][1]);
+    }
+
+    #[test]
+    fn tells_who_sends() {
+        let signed = |t: &str| calls_in(t).0;
+        assert_eq!(signed("CQ CQ DE W1AW W1AW K "), ["W1AW"]);
+        assert_eq!(signed("CQ TEST VE3NEA VE3NEA TEST "), ["VE3NEA"]);
+        assert_eq!(signed("CQ POTA DE K4SWL K "), ["K4SWL"]);
+        assert_eq!(signed("CQDEW1AW K DEN0AX K "), ["W1AW", "N0AX"]);
+        // The other station's call, and one that is not complete yet
+        assert!(signed("K9CT 5NN K9CT TU DE W1A").is_empty());
+        assert!(signed("DE1ABC 5NN ").is_empty());
+        assert!(alike("K9CT", "K9CE") && alike("K9CT", "K9T") && alike("W1AW", "W1AW/4") && !alike("K9CT", "N0AX"));
     }
 
     #[test]

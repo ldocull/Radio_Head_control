@@ -371,8 +371,11 @@ Each panadapter setting remembers its own deck choice.
 - With an RTL-SDR or I/Q it hears 10 kHz each side of the VFO, whatever the filter is set to. With
   the P3's picture or the FT-710's own scope it listens to **Sound from the radio**, so it reads what
   is within the filter: open that up to read more stations.
-- A signal gets a line once it is sure to be CW: a usual word (CQ, DE, 599...), or the same call
-  twice. It holds while you transmit. At a laptop the shack PC does the work, and both need v2.8.0.
+- Beside the text is who it is. **Blue** is from a spot (N3FJP, DX cluster or POTA, 20 minutes old
+  at most, within 200 Hz); it turns **yellow** once the call has been copied, and goes when somebody
+  else turns out to be there. Click it like any call. Spots never change the text itself.
+- A signal on a CW spot has its line at once. Others get one when they are sure to be CW: a usual
+  word (CQ, DE, DX, TU, 5NN, POTA...), or the same call twice. It holds while you transmit. At a laptop the shack PC does the work, and both need v2.8.0.
 
 ### The gauge
 

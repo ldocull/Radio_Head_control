@@ -633,6 +633,8 @@ struct ElecraftP3App {
     cw_listener: cwlisten::CwListener,
     scope: scope::Scope,
     skimmer: skimmer::Skimmer,
+    /// When it was last given the spots
+    skim_spots: Instant,
     /// At a remote the link hands its sound to `scope`
     scope_on_link: bool,
     // Result of the last "Centre on carrier" (shown in Setup)
@@ -948,6 +950,7 @@ impl ElecraftP3App {
             cw_listener: Default::default(),
             scope: Default::default(),
             skimmer: Default::default(),
+            skim_spots: Instant::now(),
             scope_on_link: false,
             iq_note: String::new(),
             iq_mkr: [None, None],
@@ -5254,6 +5257,18 @@ impl ElecraftP3App {
             Some(self.config.cw_audio_in.clone()).filter(|d| !d.is_empty()).map(skimmer::Ear::Sound)
         };
         self.skimmer.set_offset(self.config.iq_offset());
+        if on && self.skim_spots.elapsed() >= Duration::from_secs(1) {
+            // The spots it can use (whichever flags are hidden on the panadapter)
+            self.skim_spots = Instant::now();
+            let vfo = self.rig_state.lock().unwrap().frequency;
+            let age = self.config.spot_max_age().min(skimmer::SPOT_AGE);
+            let known = self.spots.current(self.config.spot_max_age()).into_iter().filter_map(|s| {
+                let old = s.received.elapsed();
+                ((s.freq_hz - vfo).abs() < 50_000 && old < age && spot_mode(&s).eq_ignore_ascii_case("CW"))
+                    .then_some(skimmer::Known { call: s.call, hz: s.freq_hz, age: old })
+            });
+            self.skimmer.set_known(known.collect());
+        }
         let is_iq = ear == Some(skimmer::Ear::Iq);
         let deaf = on && ear.is_none();
         if let Some(feed) = self.skimmer.set(ear, &self.rig_state, ctx) {
@@ -5330,6 +5345,7 @@ impl ElecraftP3App {
                 p.rect_stroke(row.shrink(0.5), 4.0, egui::Stroke::new(1.0_f32, widgets::dim()));
             }
             let (left, text) = row.shrink2(egui::vec2(8.0, 0.0)).split_left_right_at_x(row.left() + 178.0 * k);
+            let (who, text) = text.split_left_right_at_x(text.left() + 96.0 * k);
             let color = if l.quiet { fresh.gamma_multiply(0.62) } else { fresh };
             let mono = egui::FontId::monospace(15.0 * k);
             let khz = format!("{}.{:02}", l.hz / 1000, l.hz % 1000 / 10);
@@ -5340,6 +5356,22 @@ impl ElecraftP3App {
             let tuned = ui.interact(left, id.with("hz"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
             if tuned.clicked() {
                 todo = Some((l.hz, None));
+            }
+            // Who it is: from a spot in blue, yellow like the calls beside it once read
+            if let Some(call) = &l.who {
+                let color = widgets::readable(if l.read { rgb(255, 196, 70) } else { rgb(70, 180, 255) });
+                let area = who.with_max_x(who.right() - 6.0);
+                let r = ui.interact(area, id.with("who"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                if r.hovered() {
+                    p.rect_filled(area.expand2(egui::vec2(3.0, -1.0)), 3.0, color.gamma_multiply(0.28));
+                }
+                let mut font = egui::FontId::monospace(15.0 * k);
+                font.size *= (9.0 / call.chars().count().max(9) as f32).max(0.6);
+                p.with_clip_rect(area).text(area.left_center(), egui::Align2::LEFT_CENTER, call, font, color);
+                let r = if l.read { r } else { r.on_hover_text("From a spot. It turns yellow once the call has been copied.") };
+                if r.clicked() {
+                    todo = Some((l.hz, Some(call.clone())));
+                }
             }
             match widgets::cw_line(ui, text, id, &l.text, 15.0 * k, color, true, true) {
                 Some(widgets::Clicked::Call(c)) => todo = Some((l.hz, Some(c))),
