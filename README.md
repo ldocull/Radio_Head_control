@@ -969,7 +969,7 @@ as N3FJP's rig interface.
 - **Log line** (needs the link; **Show log line** in Setup turns it off): N3FJP's entry
   boxes, centred under the panadapter / meters: **CALL, SENT, REC, three EXCH columns,
   NAME, STATE, COUNTY, COUNTRY, MODE, POWER**. N3FJP fills in band, frequency, date and time itself.
-  POWER follows the radio's power setting, or with the KPA500 in OPER the most it gave in the
+  POWER follows the radio's power setting, or with a KPA500 or KPA1500 in OPER the most it gave in the
   last transmission (to 10 W). One you type stays for that contact. Setup > N3FJP turns this
   off, for contests in which the power is part of the exchange.
   - The line and N3FJP stay in step both ways: what N3FJP fills in (or you type there)
