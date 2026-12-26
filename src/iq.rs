@@ -187,6 +187,8 @@ struct Shared {
     coef_update: Option<Option<ImageCoef>>,
     /// Last thing the learning did, for the UI
     image_note: String,
+    /// The CW skimmer listens to the I/Q too
+    skim: Option<crate::skimmer::Feed>,
 }
 
 impl Shared {
@@ -201,6 +203,7 @@ impl Shared {
             learn_req: None,
             coef_update: None,
             image_note: String::new(),
+            skim: None,
         }
     }
 }
@@ -279,6 +282,10 @@ impl IqMonitor {
 
     pub fn tap(&self) -> Tap {
         Tap(Arc::clone(&self.shared))
+    }
+
+    pub fn set_skimmer(&self, feed: Option<crate::skimmer::Feed>) {
+        self.shared.lock().unwrap().skim = feed;
     }
 
     pub fn set_trims(&self, trims: Trims) {
@@ -806,6 +813,12 @@ pub struct Processor {
     dc_alpha: f32,
     trims: Option<Trims>,
     canceller: ImageCanceller,
+    /// The samples as corrected, for the CW skimmer when it listens. With their own DC
+    /// removal: the one above follows within a tenth of a second, which takes the keying
+    /// off a signal in the very middle. `copy_dc`: how fast (0: there is none to remove)
+    copy: Option<Vec<Complex32>>,
+    copy_dc: f32,
+    slow: (f32, f32),
     // Channel statistics (after DC removal, before the trims)
     sii: f64,
     sqq: f64,
@@ -841,6 +854,9 @@ impl Processor {
             dc_alpha: 1.0 / (rate as f32 * 0.1),
             trims: Some(trims),
             canceller,
+            copy: None,
+            copy_dc: 1.0 / (rate as f32 * 4.0),
+            slow: (0.0, 0.0),
             sii: 0.0,
             sqq: 0.0,
             siq: 0.0,
@@ -860,6 +876,15 @@ impl Processor {
         let (sin_p, cos_p) = trims.phase_deg.to_radians().sin_cos();
         for pair in block.chunks_exact(2) {
             let (mut i, mut q) = (pair[0], pair[1]);
+            if let Some(c) = &mut self.copy {
+                self.slow.0 += (i - self.slow.0) * self.copy_dc;
+                self.slow.1 += (q - self.slow.1) * self.copy_dc;
+                let (mut i, mut q) = (i - self.slow.0, q - self.slow.1);
+                if trims.swap {
+                    std::mem::swap(&mut i, &mut q);
+                }
+                c.push(Complex32::new(i, (q * trims.gain - i * sin_p) / cos_p));
+            }
             self.mi += (i - self.mi) * self.dc_alpha;
             self.mq += (q - self.mq) * self.dc_alpha;
             i -= self.mi;
@@ -1021,6 +1046,10 @@ fn run(
 
     let trims = shared.lock().unwrap().trims;
     let mut proc = Processor::new(rate, trims, image.as_ref());
+    if !is_sound {
+        // (the dongle's own DC is filtered out before)
+        proc.copy_dc = 0.0;
+    }
     let mut seq = 0u64;
     let mut got_audio = false;
     let status_ok = format!("I/Q: {} {} Hz", dev_label, rate);
@@ -1058,9 +1087,9 @@ fn run(
                 sh.status = status_ok.clone();
             }
         }
-        let (trims, req) = {
+        let (trims, req, skim) = {
             let mut sh = shared.lock().unwrap();
-            (sh.trims, sh.learn_req.take())
+            (sh.trims, sh.learn_req.take(), sh.skim.clone())
         };
         match req {
             Some(true) => proc.start_learning(),
@@ -1068,7 +1097,11 @@ fn run(
             None => {}
         }
         let mut latest = None;
+        proc.copy = skim.is_some().then(Vec::new);
         proc.push(&block, trims, |db| latest = Some(db));
+        if let Some((feed, samples)) = skim.zip(proc.copy.take()) {
+            feed.send(samples, rate);
+        }
 
         let levels = proc.take_levels();
         let event = proc.take_image_event();
@@ -1522,7 +1555,7 @@ pub mod rtl {
 }
 
 /// Waterfall colours: black, blue, cyan, yellow, red, white as the level rises.
-fn heat(t: f32) -> egui::Color32 {
+pub fn heat(t: f32) -> egui::Color32 {
     const STOPS: [(f32, [u8; 3]); 6] = [
         (0.00, [0, 0, 0]),
         (0.25, [0, 0, 160]),

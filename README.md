@@ -350,6 +350,33 @@ With **Panadapter: None**, the deck fills the window instead, and has one more c
 
 Each panadapter setting remembers its own deck choice.
 
+**Deck: Audio** is a close-up of the radio's sound, with or without a panadapter:
+
+- On the left the passband: its spectrum, the radio's filter shaded behind it, and a waterfall. In
+  CW it closes in on the filter and marks your pitch, so you see how close a station is to zero beat
+  and what else is in there.
+- On the right the sound itself over the last seconds: the keying in CW, the modulation otherwise.
+  The mouse wheel goes from 20 seconds down to a tenth, where single cycles show.
+- It is what you hear, after the radio's filter, noise reduction and AGC. It holds while you
+  transmit. It needs **Sound from the radio** in Setup; at a laptop it uses the sound of the link.
+
+**Deck: CW Skimmer** reads up to five CW signals at once, the nearest to your VFO:
+
+- Each has a line with its frequency, speed and text, and keeps that line while it lasts. It goes
+  dim after a few seconds of silence, and away after 25.
+- Click a **call** in a line (they stand out in yellow): the radio tunes to that signal and the call
+  goes into the log line, which starts N3FJP's lookup. Click anywhere else in the line to tune only.
+- A call in the **CW decode** line can be clicked as well; that fills in the log line and leaves the
+  VFO alone. A line stands still while the mouse moves over it, so a word is easy to hit.
+- With an RTL-SDR or I/Q it hears 10 kHz each side of the VFO, whatever the filter is set to. With
+  the P3's picture or the FT-710's own scope it listens to **Sound from the radio**, so it reads what
+  is within the filter: open that up to read more stations.
+- Beside the text is who it is. **Blue** is from a spot (N3FJP, DX cluster or POTA, 20 minutes old
+  at most, within 200 Hz); it turns **yellow** once the call has been copied, and goes when somebody
+  else turns out to be there. Click it like any call. Spots never change the text itself.
+- A signal on a CW spot has its line at once. Others get one when they are sure to be CW: a usual
+  word (CQ, DE, DX, TU, 5NN, POTA...), or the same call twice. It holds while you transmit. At a laptop the shack PC does the work, and both need v2.8.0.
+
 ### The gauge
 
 **Gauge**, next to **Deck**, puts a classic one-needle meter in the upper left corner of the
@@ -1195,6 +1222,8 @@ src/
   lcd.rs        K3-style LCD display
   meters.rs     Analog S / power / SWR meters and peak hold
   widgets.rs    VFO cards and buttons
+  scope.rs      The Audio deck: passband and keying or modulation
+  skimmer.rs    The CW Skimmer deck: finds the CW signals near the VFO and reads them
   station.rs    Antenna switch and KAT500, each with its window
   amp.rs        Xiegu GPA100 amplifier over Bluetooth LE (from gpa100_server)
   kpa500.rs     KPA500, and what the KPA amplifiers share

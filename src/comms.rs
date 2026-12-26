@@ -392,6 +392,10 @@ pub struct RigState {
 
     // CW / Data Text Decode buffer (TB;)
     pub cw_text: String,
+    /// The CW skimmer's lines (None: an empty one), and what is wrong with it: "" nothing,
+    /// None it does not run (or the base is too old to have one)
+    pub skim: Vec<Option<crate::skimmer::Line>>,
+    pub skim_note: Option<String>,
 
     // Front-panel status for the K3-style LCD (polled only when no P3 is fitted)
     pub ant: Option<u8>,        // AN; 1 or 2
@@ -468,6 +472,8 @@ impl Default for RigState {
             pwr_watts: 0.0,
             swr_val: 1.0,
             cw_text: String::new(),
+            skim: Vec::new(),
+            skim_note: None,
             ant: None,
             agc_slow: None,
             preamp: None,
