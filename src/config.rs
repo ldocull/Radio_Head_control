@@ -189,6 +189,23 @@ pub struct AppConfig {
     pub kat_window_px: Option<[f32; 2]>,
     #[serde(default)]
     pub kat_on_top: bool,
+    /// Elecraft KPA1500 (this rig has it, kept per rig), by its USB port or over the network.
+    /// It shares the KPA500's window and button: a rig has one or the other.
+    #[serde(default)]
+    pub kpa15_used: bool,
+    #[serde(default)]
+    pub kpa15_net: bool,
+    #[serde(default)]
+    pub kpa15_port: String,
+    #[serde(default = "default_kpa15_rate")]
+    pub kpa15_rate: u32,
+    #[serde(default)]
+    pub kpa15_host: String,
+    #[serde(default = "default_kpa15_tcp")]
+    pub kpa15_tcp: u16,
+    /// The most drive it gets in operate, watts
+    #[serde(default = "default_kpa15_drive")]
+    pub kpa15_drive: f32,
     /// Where the KPA500 window was last, in the screen's pixels
     #[serde(default)]
     pub kpa_window_px: Option<[f32; 2]>,
@@ -497,6 +514,19 @@ fn default_kpa_drive() -> f32 {
     24.0
 }
 
+fn default_kpa15_rate() -> u32 {
+    crate::kpa500::kpa1500::RATES[0]
+}
+
+fn default_kpa15_tcp() -> u16 {
+    crate::kpa500::kpa1500::TCP_PORT
+}
+
+/// (Larry's choice. Elecraft gives 50-60 W for 1500 W out, and less is needed on some bands.)
+fn default_kpa15_drive() -> f32 {
+    40.0
+}
+
 fn default_gpa_drive() -> f32 {
     5.0
 }
@@ -643,6 +673,13 @@ impl Default for AppConfig {
             kat_used: false,
             kat_window_px: None,
             kat_on_top: false,
+            kpa15_used: false,
+            kpa15_net: false,
+            kpa15_port: String::new(),
+            kpa15_rate: default_kpa15_rate(),
+            kpa15_host: String::new(),
+            kpa15_tcp: default_kpa15_tcp(),
+            kpa15_drive: default_kpa15_drive(),
             kpa_window_px: None,
             kpa_on_top: false,
             kpa_power_before: Vec::new(),
@@ -807,12 +844,12 @@ pub struct Rig {
 
 /// The settings a rig keeps, with everything that starts "iq_", "rtl_" or "remote_". The rest (window,
 /// logger, spots, CW messages, rotator, amplifier, ...) is the same for every rig.
-const RIG_SETTINGS: [&str; 29] = [
+const RIG_SETTINGS: [&str; 30] = [
     "radio", "comm_port", "comm_rate", "cat_link", "rigctld_host", "rigctld_port", "video_source",
     "p3_present", "p3_deck", "bare_deck", "show_meters", "mic_line_in", "two_speakers", "has_2m",
     "scope_avg", "classic_meter", "cw_audio_in", "radio_sound_out", "kpa_port", "kpa_rate",
     "pc_speaker", "kpa_used", "gpa_used", "atu_used", "app_sound_to", "app_sound_from",
-    "app_on_mic", "switch_used", "kat_used",
+    "app_on_mic", "switch_used", "kat_used", "kpa15_used",
 ];
 
 /// What goes with a make of radio: its COM port and the way its spectrum is shown.
@@ -915,6 +952,11 @@ pub enum CatLink {
 }
 
 impl AppConfig {
+    /// The most drive for the KPA amplifier this rig has
+    pub fn kpa_most(&self) -> f32 {
+        if self.kpa15_used { self.kpa15_drive } else { self.kpa_drive }
+    }
+
     fn rig_settings(&self) -> serde_json::Map<String, serde_json::Value> {
         let Ok(serde_json::Value::Object(all)) = serde_json::to_value(self) else {
             return Default::default();
@@ -984,6 +1026,7 @@ impl AppConfig {
         all.insert("gpa_used".into(), false.into());
         all.insert("atu_used".into(), false.into());
         all.insert("switch_used".into(), false.into());
+        all.insert("kpa15_used".into(), false.into());
         all.insert("kat_used".into(), false.into());
         all.insert("remote_spectrum".into(), default_remote_spectrum().into());
         all.insert("remote_sound_rate".into(), 0.into());

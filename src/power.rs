@@ -213,15 +213,17 @@ pub struct PeakHold {
     peak: f32,
     held: Instant,
     last: Instant,
+    /// Watts per second on the way down
+    pub fall: f32,
 }
 
 impl PeakHold {
     const HOLD: Duration = Duration::from_millis(1500);
-    /// Watts per second on the way down
-    const FALL: f32 = 150.0;
+    /// (for the KPA500)
+    pub const FALL: f32 = 150.0;
 
     pub fn new(now: Instant) -> Self {
-        Self { peak: 0.0, held: now, last: now }
+        Self { peak: 0.0, held: now, last: now, fall: Self::FALL }
     }
 
     pub fn step(&mut self, watts: f32, now: Instant) -> f32 {
@@ -230,7 +232,7 @@ impl PeakHold {
         if watts >= self.peak {
             (self.peak, self.held) = (watts, now);
         } else if now.saturating_duration_since(self.held) > Self::HOLD {
-            self.peak = (self.peak - Self::FALL * dt).max(watts);
+            self.peak = (self.peak - self.fall * dt).max(watts);
         }
         self.peak
     }

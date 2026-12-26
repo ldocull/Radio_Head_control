@@ -19,6 +19,9 @@
 //! rates would send it rubbish. The one P goes out for a click on ON, by itself, and only
 //! after the boot loader has said who it is.
 
+#[path = "kpa1500.rs"]
+pub mod kpa1500;
+
 use crate::station::RigNow;
 use eframe::egui;
 use serde::{Deserialize, Serialize};
@@ -60,6 +63,62 @@ pub enum Ask {
     /// (a remote sends these two only to a base whose view has `can_power`)
     PowerOn,
     PowerOff,
+    /// The KPA1500's tuner (a remote sends these only to a base whose view has a `tuner`):
+    /// antenna 1 or 2, in line or bypassed, a full search started or stopped
+    Antenna(u8),
+    Inline(bool),
+    Tune(bool),
+}
+
+impl Ask {
+    /// It leads to transmitting: from a remote only if it may transmit
+    pub fn needs_tx(self) -> bool {
+        matches!(self, Ask::Operate | Ask::PowerOn | Ask::Tune(true))
+    }
+}
+
+/// Which amplifier (kpa500.rs and kpa1500.rs)
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Model {
+    #[default]
+    Kpa500,
+    Kpa1500,
+}
+
+impl Model {
+    pub fn name(self) -> &'static str {
+        match self {
+            Model::Kpa500 => "KPA500",
+            Model::Kpa1500 => "KPA1500",
+        }
+    }
+}
+
+/// ... and how it is reached: a COM port and rate, or an address and TCP port
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Kind {
+    #[default]
+    Kpa500,
+    Com1500,
+    Net1500,
+}
+
+impl Kind {
+    pub fn model(self) -> Model {
+        if self == Kind::Kpa500 { Model::Kpa500 } else { Model::Kpa1500 }
+    }
+}
+
+/// The tuner in a KPA1500 (None: not heard yet)
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+pub struct Tuner {
+    pub antenna: Option<u8>,
+    /// Its mode: in line, or bypassed
+    pub inline: Option<bool>,
+    /// It has a network in the line now (in line, a good SWR may need none)
+    pub matching: Option<bool>,
+    pub tuning: bool,
+    pub note: String,
 }
 
 /// The amplifier as it is shown, here or at a remote
@@ -92,10 +151,15 @@ pub struct AmpView {
     /// The program at the amplifier knows how to turn it on and off
     #[serde(default)]
     pub can_power: bool,
+    #[serde(default)]
+    pub kind: Model,
+    #[serde(default)]
+    pub tuner: Option<Tuner>,
 }
 
 #[derive(Default)]
 struct State {
+    kind: Kind,
     port: Option<(String, u32)>,
     view: AmpView,
     queue: Vec<&'static str>,
@@ -112,6 +176,9 @@ struct State {
     power_on: bool,
     /// The P went out: it starts up
     starting: Option<Instant>,
+    /// Something for the KPA1500's tuner, waiting for the radio to receive
+    relays: Option<(Ask, Instant)>,
+    tuner_note: Option<(String, Instant)>,
 }
 
 impl State {
@@ -160,7 +227,10 @@ impl State {
     }
 
     fn gone(&mut self, status: String) {
-        self.view = AmpView { status, can_power: true, ..Default::default() };
+        let kind = self.kind.model();
+        self.view = AmpView { status, can_power: true, kind, ..Default::default() };
+        self.view.tuner = (kind == Model::Kpa1500).then(Tuner::default);
+        self.relays = None;
         self.queue.clear();
         self.sent = None;
         self.off_at = None;
@@ -182,9 +252,16 @@ impl Kpa {
     }
 
     /// The amplifier's COM port and rate (None: there is none)
+    #[cfg(test)]
     pub fn set_port(&self, port: Option<(&str, u32)>) {
+        self.set_link(Kind::Kpa500, port);
+    }
+
+    /// Which amplifier, and where: its COM port and rate, or its address and TCP port
+    pub fn set_link(&self, kind: Kind, port: Option<(&str, u32)>) {
         let mut st = self.0.lock().unwrap();
-        if st.port.as_ref().map(|p| (p.0.as_str(), p.1)) != port {
+        if st.kind != kind || st.port.as_ref().map(|p| (p.0.as_str(), p.1)) != port {
+            st.kind = kind;
             st.port = port.map(|p| (p.0.to_string(), p.1));
             st.gone(String::new());
         }
@@ -221,6 +298,17 @@ impl Kpa {
                 self.0.lock().unwrap().off_at = Some(Instant::now());
             }
             Ask::PowerOn => {}
+            Ask::Antenna(_) | Ask::Inline(_) | Ask::Tune(_) => {
+                let Some(t) = st.view.tuner.as_mut() else { return };
+                if ask == Ask::Tune(false) {
+                    t.tuning = false;
+                    st.relays = None;
+                    st.queue.push("^FE;");
+                } else if !matches!(ask, Ask::Antenna(n) if !(1..=2).contains(&n)) {
+                    st.tuner_note = None;
+                    st.relays = Some((ask, Instant::now()));
+                }
+            }
             Ask::Standby => {
                 drop(st);
                 self.standby("");
@@ -275,12 +363,47 @@ impl Kpa {
     /// A wish for operate waits for the radio to receive: its state must be read afresh
     pub fn is_holding(&self) -> bool {
         let st = self.0.lock().unwrap();
-        st.held.is_some() || st.off_at.is_some()
+        st.held.is_some() || st.off_at.is_some() || st.relays.is_some()
     }
 
     /// On its way to operate
     pub fn wants_operate(&self) -> bool {
         self.0.lock().unwrap().held.is_some()
+    }
+
+    /// Every frame: what is asked of the KPA1500's tuner, as soon as no power goes through it.
+    /// `quiet` is asked last; from then on the remote cannot key for a moment.
+    pub fn serve_tuner(&self, rig: RigNow, quiet: impl Fn() -> bool) {
+        let mut st = self.0.lock().unwrap();
+        let mut waits = String::new();
+        if let Some((ask, at)) = st.relays {
+            let (what, cmd) = match ask {
+                Ask::Antenna(1) => ("ANT 1", "^AN1;"),
+                Ask::Antenna(_) => ("ANT 2", "^AN2;"),
+                Ask::Inline(true) => ("ATU in line", "^AMI;"),
+                Ask::Inline(false) => ("ATU bypass", "^AMB;"),
+                _ => ("TUNE", "^FT;"),
+            };
+            if at.elapsed() >= ASK_LASTS {
+                st.relays = None;
+                st.tuner_note = Some((format!("{} not done: the radio kept transmitting", what), Instant::now()));
+            } else if at.elapsed() < LOOK {
+                waits = format!("{}: asked for", what);
+            } else if rig.tx || st.view.watts > 0 || !quiet() {
+                waits = format!("{}: waits for the end of the transmission", what);
+            } else {
+                st.relays = None;
+                st.queue.push(cmd);
+                if let (Ask::Tune(_), Some(t)) = (ask, st.view.tuner.as_mut()) {
+                    t.tuning = true; // (until it says otherwise)
+                }
+            }
+        }
+        st.tuner_note.take_if(|n| n.1.elapsed() >= NOTE_LASTS);
+        let note = if waits.is_empty() { st.tuner_note.as_ref().map_or(String::new(), |n| n.0.clone()) } else { waits };
+        if let Some(t) = st.view.tuner.as_mut() {
+            t.note = note;
+        }
     }
 
     /// Every frame: operate as soon as it may. `may_switch` is asked last; from then on the
@@ -340,23 +463,37 @@ impl Kpa {
 
     fn work(&self, running: &AtomicBool, ctx: &egui::Context) {
         while running.load(Ordering::SeqCst) {
-            let Some(at) = self.0.lock().unwrap().port.clone() else {
+            let (kind, at) = {
+                let st = self.0.lock().unwrap();
+                (st.kind, st.port.clone())
+            };
+            let Some(at) = at else {
                 thread::sleep(Duration::from_millis(200));
                 continue;
             };
-            match serialport::new(&at.0, at.1).timeout(Duration::from_millis(20)).open() {
-                Ok(mut p) => self.session(&at, &mut *p, running, ctx),
-                Err(e) => {
-                    let mut st = self.0.lock().unwrap();
-                    if st.port.as_ref() == Some(&at) {
-                        st.gone(format!("Cannot open {}: {}", at.0, e));
-                    }
-                    drop(st);
-                    ctx.request_repaint();
-                    thread::sleep(Duration::from_secs(2));
+            if kind == Kind::Net1500 {
+                match kpa1500::connect(&at.0, at.1 as u16) {
+                    Ok(mut s) => self.session_1500(&at, kind, &mut s, &running, ctx),
+                    Err(e) => self.not_open(kind, &at, format!("Cannot reach {} port {}: {}", at.0, at.1, e), ctx),
                 }
+                continue;
+            }
+            match serialport::new(&at.0, at.1).timeout(Duration::from_millis(20)).open() {
+                Ok(mut p) if kind == Kind::Com1500 => self.session_1500(&at, kind, &mut *p, running, ctx),
+                Ok(mut p) => self.session(&at, &mut *p, running, ctx),
+                Err(e) => self.not_open(kind, &at, format!("Cannot open {}: {}", at.0, e), ctx),
             }
         }
+    }
+
+    fn not_open(&self, kind: Kind, at: &(String, u32), why: String, ctx: &egui::Context) {
+        let mut st = self.0.lock().unwrap();
+        if st.port.as_ref() == Some(at) && st.kind == kind {
+            st.gone(why);
+        }
+        drop(st);
+        ctx.request_repaint();
+        thread::sleep(Duration::from_secs(2));
     }
 
     /// Talk to it until the port changes or fails.
@@ -378,7 +515,7 @@ impl Kpa {
         while running.load(Ordering::SeqCst) {
             let (orders, on, wake) = {
                 let mut st = self.0.lock().unwrap();
-                if st.port.as_ref() != Some(at) {
+                if st.port.as_ref() != Some(at) || st.kind != Kind::Kpa500 {
                     return;
                 }
                 if heard.elapsed() >= SILENT {
@@ -525,6 +662,17 @@ impl Kpa {
         st.port = Some(("TEST".into(), 38400));
         st.view.on = true;
         lines.iter().for_each(|l| st.line(l));
+    }
+
+    #[cfg(test)]
+    pub fn pretend_1500(&self, lines: &[&str]) {
+        let mut st = self.0.lock().unwrap();
+        if st.port.is_none() {
+            (st.kind, st.port) = (Kind::Com1500, Some(("TEST".into(), 230400)));
+            st.gone(String::new());
+        }
+        st.view.on = true;
+        lines.iter().for_each(|l| st.line_1500(l));
     }
 
     #[cfg(test)]

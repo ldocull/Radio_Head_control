@@ -292,21 +292,83 @@ fn atu_panel(ui: &mut egui::Ui, st: Option<&atu::AtuStatus>) -> Option<atu::Ask>
     ask
 }
 
+/// The KPA1500's tuner: antenna, in line or bypassed, and a full search
+fn kpa_tuner(ui: &mut egui::Ui, t: &kpa500::Tuner, on: bool, may_tx: bool) -> Option<kpa500::Ask> {
+    use kpa500::Ask;
+    let (green, amber) = (egui::Color32::from_rgb(60, 190, 110), egui::Color32::from_rgb(230, 170, 40));
+    let button = |text: &str, lit: bool, color: egui::Color32| {
+        let t = egui::RichText::new(text).size(13.0).strong();
+        let b = egui::Button::new(if lit { t.color(egui::Color32::BLACK) } else { t });
+        (if lit { b.fill(color) } else { b }).min_size(egui::vec2(50.0, 26.0))
+    };
+    let mut ask = None;
+    ui.add_space(2.0);
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        let off = "The amplifier does not answer";
+        for n in [1, 2] {
+            let r = ui.add_enabled(on, button(&format!("ANT {}", n), on && t.antenna == Some(n), green));
+            if r.on_hover_text("Changes over once the radio is receiving").on_disabled_hover_text(off).clicked() {
+                ask = Some(Ask::Antenna(n));
+            }
+        }
+        for (text, inline, tip) in [
+            ("ATU", true, "The tuner in line: it uses what it saved for the frequency"),
+            ("BYP", false, "The tuner bypassed"),
+        ] {
+            let lit = on && t.inline == Some(inline);
+            let r = ui.add_enabled(on, button(text, lit, if inline { green } else { amber }));
+            if r.on_hover_text(tip).on_disabled_hover_text(off).clicked() {
+                ask = Some(Ask::Inline(inline));
+            }
+        }
+        let tuning = on && t.tuning;
+        let r = ui.add_enabled(on && (may_tx || tuning), button(if tuning { "STOP" } else { "TUNE" }, tuning, amber));
+        let r = r.on_hover_text(if tuning {
+            "Stops the search"
+        } else {
+            "Starts a full search for a match. Then key the radio yourself, with 20 to 50 W, until it is done"
+        });
+        if r.on_disabled_hover_text(if on { "The shack PC does not let the remote transmit (its Setup)" } else { off }).clicked() {
+            ask = Some(Ask::Tune(!tuning));
+        }
+    });
+    let text = if !t.note.is_empty() {
+        t.note.clone()
+    } else if on && t.tuning {
+        "TUNING: key the radio with 20 to 50 W until this ends".into()
+    } else if let Some(n) = t.antenna.filter(|n| on && *n > 2) {
+        format!("Antenna {} (chosen at the amplifier or its switch)", n)
+    } else {
+        String::new()
+    };
+    if !text.is_empty() {
+        ui.label(egui::RichText::new(text).color(widgets::readable(amber)));
+    } else if let Some(m) = t.matching.filter(|_| on) {
+        ui.label(egui::RichText::new(if m { "The tuner is matching the antenna" } else { "The tuner is out of the line" }).small().dim());
+    }
+    ask
+}
+
 /// The KPA500's power, in the same colours on the dark and the light theme: mid gray, filled
-/// green to 500 W, yellow to 600 and red above, with bold black figures in the middle.
+/// green to 500 W, yellow to 600 and red above (a KPA1500: 1500 and 1700), with bold black figures in the middle.
 /// `None`: the amplifier does not answer.
 /// `peak`: the highest of late, a line across the bar; the figures are the peak's.
-fn kpa_power_bar(ui: &mut egui::Ui, watts: Option<f32>, peak: f32) {
-    const FULL: f32 = 700.0; // (as the amplifier's own bar)
+fn kpa_power_bar(ui: &mut egui::Ui, model: kpa500::Model, watts: Option<f32>, peak: f32) {
+    let (rated, high, full) = match model {
+        kpa500::Model::Kpa500 => (500.0, 600.0, meters::AMP_FULL_SCALE_W), // (as its own bar)
+        kpa500::Model::Kpa1500 => (1500.0, 1700.0, meters::AMP15_FULL_SCALE_W),
+    };
     let zones = [
-        (0.0, 500.0, egui::Color32::from_rgb(70, 200, 110)),
-        (500.0, 600.0, egui::Color32::from_rgb(245, 205, 60)),
-        (600.0, FULL, egui::Color32::from_rgb(240, 95, 80)),
+        (0.0, rated, egui::Color32::from_rgb(70, 200, 110)),
+        (rated, high, egui::Color32::from_rgb(245, 205, 60)),
+        (high, full, egui::Color32::from_rgb(240, 95, 80)),
     ];
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::hover());
     let p = ui.painter();
     p.rect_filled(rect, 4.0, egui::Color32::from_gray(150));
-    let x = |w: f32| rect.left() + rect.width() * (w / FULL).clamp(0.0, 1.0);
+    let x = |w: f32| rect.left() + rect.width() * (w / full).clamp(0.0, 1.0);
     let now = watts.unwrap_or(0.0);
     for (from, to, color) in zones {
         if now > from {
@@ -316,7 +378,7 @@ fn kpa_power_bar(ui: &mut egui::Ui, watts: Option<f32>, peak: f32) {
             if from == 0.0 {
                 (r.nw, r.sw) = (4.0, 4.0);
             }
-            if now >= FULL && to == FULL {
+            if now >= full && to == full {
                 (r.ne, r.se) = (4.0, 4.0);
             }
             p.rect_filled(part, r, color);
@@ -583,6 +645,8 @@ struct ElecraftP3App {
     kpa_open: bool,
     /// Its window's inner height, and frames left in which it is put to its place
     kpa_height: f32,
+    /// The KPA1500's address while it is typed in Setup
+    kpa15_host: Option<String>,
     kpa_settle: u8,
     // Setup window (serial / video settings + optional Hamlib server)
     setup_open: bool,
@@ -782,7 +846,7 @@ impl ElecraftP3App {
             Arc::clone(&radio_out.player),
             Arc::clone(&app_out.player),
         );
-        let power_kept = power::Kept::new(config.kpa_power_before.clone(), config.kpa_drive);
+        let power_kept = power::Kept::new(config.kpa_power_before.clone(), config.kpa_most());
         let mut app = Self {
             config,
             rig_state,
@@ -874,6 +938,7 @@ impl ElecraftP3App {
             kpa: Default::default(),
             kpa_open: false,
             kpa_height: 140.0,
+            kpa15_host: None,
             kpa_settle: KPA_SETTLE,
             setup_open: false,
             rig_name: None,
@@ -1345,14 +1410,25 @@ impl ElecraftP3App {
         });
     }
 
-    /// The KPA500's COM port. It is never the radio's, and at a remote it is the base's.
+    /// Where the KPA500 or KPA1500 is. Its COM port is never the radio's, and at a remote it is the
+    /// base's.
     fn kpa_port(&self) {
         let c = &self.config;
+        let radios = |port: &str| port == c.comm_port && c.cat_link != config::CatLink::Hamlib;
+        if c.kpa15_used && !c.remote_on {
+            let host = c.kpa15_host.trim();
+            return if c.kpa15_net {
+                self.kpa.set_link(kpa500::Kind::Net1500, (!host.is_empty()).then_some((host, c.kpa15_tcp as u32)))
+            } else {
+                let ours = !c.kpa15_port.is_empty() && !radios(&c.kpa15_port);
+                self.kpa.set_link(kpa500::Kind::Com1500, ours.then_some((c.kpa15_port.as_str(), c.kpa15_rate)))
+            };
+        }
         let ours = !c.remote_on
             && c.kpa_used
             && !c.kpa_port.is_empty()
-            && (c.kpa_port != c.comm_port || c.cat_link == config::CatLink::Hamlib);
-        self.kpa.set_port(ours.then_some((c.kpa_port.as_str(), c.kpa_rate)));
+            && !radios(&c.kpa_port);
+        self.kpa.set_link(kpa500::Kind::Kpa500, ours.then_some((c.kpa_port.as_str(), c.kpa_rate)));
     }
 
     /// The KPA500 to show: ours, or the base's
@@ -1372,8 +1448,8 @@ impl ElecraftP3App {
         if self.kpa.is_set_up() {
             let v = self.kpa.view();
             if v.on && (v.operate || self.kpa.wants_operate()) {
-                let most = self.config.kpa_drive;
-                return Some(power::Amp { name: "KPA500", most, lower_to: most, standby: true });
+                let most = self.config.kpa_most();
+                return Some(power::Amp { name: v.kind.name(), most, lower_to: most, standby: true });
             }
         }
         if self.config.gpa_used && self.config.amp_enabled {
@@ -1386,7 +1462,7 @@ impl ElecraftP3App {
     /// The drive limit as the readout shows it: here, or the shack's KPA500 at the laptop
     fn power_limit(&self) -> Option<(f32, &'static str)> {
         if self.config.remote_on {
-            return self.kpa_view().filter(|v| v.on && v.operate && v.most > 0.0).map(|v| (v.most, "KPA500"));
+            return self.kpa_view().filter(|v| v.on && v.operate && v.most > 0.0).map(|v| (v.most, v.kind.name()));
         }
         self.power_amp().map(|a| (a.most, a.name))
     }
@@ -1403,7 +1479,7 @@ impl ElecraftP3App {
                 _ => {}
             }
         }
-        self.kpa.set_most(self.config.kpa_drive);
+        self.kpa.set_most(self.config.kpa_most());
         let amp = self.power_amp();
         power::set_cap(amp.as_ref().map(|a| a.most));
         let (watts, band, receives) = {
@@ -1420,16 +1496,17 @@ impl ElecraftP3App {
             Some(power::Act::Set(w)) => {
                 let name = amp.as_ref().map_or("", |a| a.name);
                 // (not for the GPA100: with the AMP button off it may still be amplifying)
-                if let Some(from) = watts.filter(|_| name == "KPA500") {
+                if let Some(from) = watts.filter(|_| name.starts_with("KPA")) {
                     self.power_kept.lowered(band, from, w);
                 }
                 self.send_cat(&power::set(self.config.radio, w, vhf));
                 self.power_note = Some((format!("Power lowered to {} for the {}", power::text(w), name), Instant::now()));
             }
             Some(power::Act::Standby) => {
-                let most = self.config.kpa_drive;
+                let most = self.config.kpa_most();
+                let name = self.kpa.view().kind.name();
                 self.kpa.standby(&format!("STBY: the radio's power went above {}", power::text(most)));
-                self.power_note = Some((format!("KPA500 to STBY: power above {}", power::text(most)), Instant::now()));
+                self.power_note = Some((format!("{} to STBY: power above {}", name, power::text(most)), Instant::now()));
             }
             None => {}
         }
@@ -1440,7 +1517,7 @@ impl ElecraftP3App {
                 Some(power::Back::Ask) => self.send_cat(power::ask(self.config.radio)),
                 Some(power::Back::Set(w)) => {
                     self.send_cat(&power::set(self.config.radio, w, vhf));
-                    self.power_note = Some((format!("Power back to {}: the KPA500 is out of OPER", power::text(w)), Instant::now()));
+                    self.power_note = Some((format!("Power back to {}: the {} is out of OPER", power::text(w), v.kind.name()), Instant::now()));
                 }
                 None => {}
             }
@@ -1505,7 +1582,7 @@ impl ElecraftP3App {
         let unit = p.text(rect.right_center() - egui::vec2(5.0, -1.0), egui::Align2::RIGHT_CENTER, "W", egui::FontId::proportional(10.0), widgets::dim());
         p.text(egui::pos2(unit.left() - 2.0, rect.center().y), egui::Align2::RIGHT_CENTER, digits, egui::FontId::monospace(15.0), color);
         if let Some((_, name)) = limit {
-            let tag = if name == "KPA500" { "KPA" } else { "GPA" };
+            let tag = if name.starts_with("KPA") { "KPA" } else { "GPA" };
             p.text(rect.left_top() + egui::vec2(4.0, 1.0), egui::Align2::LEFT_TOP, tag, egui::FontId::proportional(8.0), amber);
         }
         let mut tip = format!(
@@ -1546,7 +1623,7 @@ impl ElecraftP3App {
     /// OPER, STBY or clearing a fault was clicked
     fn kpa_ask(&self, ask: kpa500::Ask) {
         if self.config.remote_on {
-            if !matches!(ask, kpa500::Ask::Operate | kpa500::Ask::PowerOn) || self.remote_may_tx(true) {
+            if !ask.needs_tx() || self.remote_may_tx(true) {
                 self.link.ask_amp(ask);
             }
         } else {
@@ -1574,9 +1651,10 @@ impl ElecraftP3App {
         self.kpa_asked = self.kpa.is_holding();
         // OPER waits until the radio's power is at or under the limit (lowered by
         // power_frame); then, with a laptop connected, until it is not sending
-        let most = self.config.kpa_drive;
+        let most = self.config.kpa_most();
         let power = self.rig_state.lock().unwrap().power;
         let drive_ok = power.is_none_or(|w| w <= most + 0.01);
+        self.kpa.serve_tuner(rig, || !self.base.is_running() || self.base.may_switch());
         self.kpa.serve(rig, || drive_ok && (!self.base.is_running() || self.base.may_switch()));
         if self.kpa_open || !self.kpa.view().note.is_empty() {
             self.egui_ctx.request_repaint_after(Duration::from_millis(250));
@@ -1594,7 +1672,14 @@ impl ElecraftP3App {
         let mut open = true;
         let mut ask = None;
         // Its own window, like Antennas: it can go to another screen, and opens where it was
-        let title = if self.config.remote_on { "KPA500 in the shack" } else { "KPA500" };
+        let title = match (v.kind, self.config.remote_on) {
+            (kpa500::Model::Kpa500, false) => "KPA500",
+            (kpa500::Model::Kpa500, true) => "KPA500 in the shack",
+            (kpa500::Model::Kpa1500, false) => "KPA1500",
+            (kpa500::Model::Kpa1500, true) => "KPA1500 in the shack",
+        };
+        let big = v.kind == kpa500::Model::Kpa1500;
+        self.kpa_peak.fall = power::PeakHold::FALL * if big { 3.0 } else { 1.0 };
         let mut builder = egui::ViewportBuilder::default()
             .with_title(title)
             .with_inner_size([KPA_W, self.kpa_height])
@@ -1671,6 +1756,8 @@ impl ElecraftP3App {
                             });
                             let r = r.on_disabled_hover_text(if v.may_on {
                                 "The shack PC does not let the remote transmit (its Setup)"
+                            } else if big {
+                                "The amplifier does not answer"
                             } else {
                                 "The amplifier does not answer: its rear switch has to be on"
                             });
@@ -1682,17 +1769,18 @@ impl ElecraftP3App {
                 });
                 ui.add_space(6.0);
                 if v.fault != 0 {
-                    ui.label(
-                        egui::RichText::new(format!("FAULT {:02}: the amplifier's own display says what it is", v.fault))
-                            .color(widgets::readable(red))
-                            .strong(),
-                    );
+                    let text = if big {
+                        format!("FAULT {:02X}: {}", v.fault, kpa500::kpa1500::fault_text(v.fault))
+                    } else {
+                        format!("FAULT {:02}: the amplifier's own display says what it is", v.fault)
+                    };
+                    ui.label(egui::RichText::new(text).color(widgets::readable(red)).strong());
                 }
                 let peak = self.kpa_peak.step(if v.on { v.watts as f32 } else { 0.0 }, Instant::now());
                 if peak > v.watts as f32 {
                     ctx.request_repaint(); // (it is on its way down)
                 }
-                kpa_power_bar(ui, v.on.then_some(v.watts as f32), peak);
+                kpa_power_bar(ui, v.kind, v.on.then_some(v.watts as f32), peak);
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
                     let swr = if v.swr >= 1.0 { format!("{:.1}", v.swr) } else { "--".into() };
@@ -1707,6 +1795,10 @@ impl ElecraftP3App {
                 });
                 if !v.note.is_empty() {
                     ui.label(egui::RichText::new(&v.note).color(widgets::readable(amber)));
+                }
+                if let Some(t) = &v.tuner {
+                    let may = !self.config.remote_on || self.remote_may_tx(false);
+                    ask = kpa_tuner(ui, t, v.on, may).or(ask);
                 }
                 ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
@@ -2065,6 +2157,7 @@ impl ElecraftP3App {
             .on_hover_text("Each saved rig has its own: tick it for the rig the KPA500 is connected to")
             .changed()
         {
+            self.config.kpa15_used &= !self.config.kpa_used; // (one amplifier at a time)
             self.config.save();
         }
         if !self.config.kpa_used {
@@ -2118,11 +2211,117 @@ impl ElecraftP3App {
                  before OPER. Turned above it at the radio's own knob: the amplifier goes to STBY.",
             );
         });
-        if self.kpa.is_set_up() {
+        if self.kpa.is_set_up() && self.kpa.view().kind == kpa500::Model::Kpa500 {
             let v = self.kpa.view();
             let color = if v.on { egui::Color32::from_rgb(60, 190, 110) } else { egui::Color32::from_rgb(230, 170, 40) };
             status_line(ui, color, if v.status.is_empty() { "Looking for it..." } else { &v.status });
         } else if !self.config.kpa_port.is_empty() {
+            ui.label(weak("That is the radio's COM port: pick the amplifier's."));
+        }
+    }
+
+    /// Setup: the KPA1500, by USB or the network
+    fn kpa15_setup(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("Amplifier and tuner: Elecraft KPA1500 (USB or network, optional)").strong());
+        let weak = |s: &str| egui::RichText::new(s).small().dim();
+        if self.config.remote_on {
+            ui.label(weak("The amplifier is the shack PC's: the AMP button shows it when it has one."));
+            return;
+        }
+        let mut save = false;
+        if ui
+            .checkbox(&mut self.config.kpa15_used, "Use with this rig")
+            .on_hover_text("Each saved rig has its own: tick it for the rig the KPA1500 is connected to. It takes the KPA500's place there")
+            .changed()
+        {
+            self.config.kpa_used &= !self.config.kpa15_used;
+            save = true;
+        }
+        if !self.config.kpa15_used {
+            if save {
+                self.config.save();
+            }
+            ui.label(weak("Off: no AMP button, no drive limit, and no connection."));
+            return;
+        }
+        ui.label(weak(
+            "New, from Elecraft's documents: not yet tried on a real KPA1500. Try it at low power into a \
+             dummy load first, with a hand on the amplifier. The radio keys it as before.",
+        ));
+        ui.horizontal(|ui| {
+            ui.label("Connection:");
+            save |= ui.radio_value(&mut self.config.kpa15_net, false, "USB").on_hover_text("A USB cable from this PC to its Host PC port").changed();
+            save |= ui
+                .radio_value(&mut self.config.kpa15_net, true, "Network")
+                .on_hover_text("It takes one program at a time this way: end KPA1500 Utility's network connection first")
+                .changed();
+        });
+        if self.config.kpa15_net {
+            ui.horizontal(|ui| {
+                ui.label("Address:");
+                // (taken once it is typed: half an address may be another device's)
+                let mut host = self.kpa15_host.take().unwrap_or_else(|| self.config.kpa15_host.clone());
+                let r = ui
+                    .add(egui::TextEdit::singleline(&mut host).desired_width(130.0).hint_text("192.168.1.50"))
+                    .on_hover_text("The amplifier's IP address: KPA1500 Utility's Network tab shows it");
+                if r.lost_focus() {
+                    self.config.kpa15_host = host.trim().to_string();
+                    save = true;
+                } else if r.has_focus() {
+                    self.kpa15_host = Some(host);
+                }
+                ui.label("Port:");
+                save |= ui.add(egui::DragValue::new(&mut self.config.kpa15_tcp).range(1..=65535).speed(0.1)).changed();
+            });
+        } else {
+            ui.horizontal(|ui| {
+                ui.label("COM port:");
+                let was = (self.config.kpa15_port.clone(), self.config.kpa15_rate);
+                egui::ComboBox::from_id_salt("kpa15_port_combo")
+                    .selected_text(if was.0.is_empty() { "None" } else { &was.0 })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.config.kpa15_port, String::new(), "None");
+                        for p in self.available_ports.iter().filter(|p| **p != self.config.comm_port) {
+                            ui.selectable_value(&mut self.config.kpa15_port, p.clone(), p);
+                        }
+                    });
+                if ui.button("Rescan").clicked() {
+                    self.available_ports =
+                        serialport::available_ports().unwrap_or_default().into_iter().map(|p| p.port_name).collect();
+                }
+                egui::ComboBox::from_id_salt("kpa15_rate_combo")
+                    .width(70.0)
+                    .selected_text(was.1.to_string())
+                    .show_ui(ui, |ui| {
+                        for r in kpa500::kpa1500::RATES {
+                            ui.selectable_value(&mut self.config.kpa15_rate, r, r.to_string());
+                        }
+                    })
+                    .response
+                    .on_hover_text("Its Host PC speed: 230400 unless it was changed");
+                save |= was != (self.config.kpa15_port.clone(), self.config.kpa15_rate);
+            });
+        }
+        ui.horizontal(|ui| {
+            ui.label("Most drive in OPER:");
+            let r = ui.add(egui::DragValue::new(&mut self.config.kpa15_drive).range(10.0..=100.0).speed(0.2).suffix(" W"));
+            save |= r.changed();
+            r.on_hover_text(
+                "While the KPA1500 is in OPER, or about to go there, no power above this reaches the \
+                 radio from anywhere (this PC, Hamlib, the laptop). A higher power is lowered to it \
+                 before OPER. Turned above it at the radio's own knob: the amplifier goes to STBY.",
+            );
+        });
+        ui.label(weak("Full output takes 50 to 60 W on some bands (10 and 6 m above all): raise it once you know what yours needs."));
+        if save {
+            self.config.save();
+            self.kpa_port();
+        }
+        if self.kpa.is_set_up() && self.kpa.view().kind == kpa500::Model::Kpa1500 {
+            let v = self.kpa.view();
+            let color = if v.on { egui::Color32::from_rgb(60, 190, 110) } else { egui::Color32::from_rgb(230, 170, 40) };
+            status_line(ui, color, if v.status.is_empty() { "Looking for it..." } else { &v.status });
+        } else if !self.config.kpa15_net && !self.config.kpa15_port.is_empty() {
             ui.label(weak("That is the radio's COM port: pick the amplifier's."));
         }
     }
@@ -4362,7 +4561,7 @@ impl ElecraftP3App {
                             if ui
                                 .add_enabled(self.config.log_line_shown, egui::Checkbox::new(&mut self.config.log_power_auto, "Fill in POWER from the radio or amplifier"))
                                 .on_hover_text(
-                                    "The radio's power setting, or with the KPA500 in OPER the most it gave in \
+                                    "The radio's power setting, or with a KPA500 or KPA1500 in OPER the most it gave in \
                                      the last transmission. A power you type stays for that contact. Turn it \
                                      off for a contest in which the power is part of the exchange.",
                                 )
@@ -4545,6 +4744,8 @@ impl ElecraftP3App {
                         ui.add_space(4.0);
                         self.station_setup(ui);
                         self.kpa_setup(ui);
+                        ui.add_space(8.0);
+                        self.kpa15_setup(ui);
                         ui.add_space(8.0);
                         self.amp_setup(ui);
                         ui.add_space(8.0);
@@ -7869,12 +8070,16 @@ impl eframe::App for ElecraftP3App {
             (Radio::K3, true) => meters::K3_VHF_FULL_SCALE_W,
             (Radio::KX3, _) => meters::KX3_FULL_SCALE_W,
         };
-        // With the KPA500 in operate the power meters show what it gives
+        // With the KPA500 or KPA1500 in operate the power meters show what it gives
         let amp_now = self.kpa_view().filter(|v| v.on && v.operate);
         let amp_out = amp_now.as_ref().map(|v| v.watts as f32);
+        let amp_scale = amp_now.as_ref().map(|v| match v.kind {
+            kpa500::Model::Kpa500 => meters::AMP_FULL_SCALE_W,
+            kpa500::Model::Kpa1500 => meters::AMP15_FULL_SCALE_W,
+        });
         // (it has an SWR only while it gives power)
         let swr_val = amp_now.map_or(swr_val, |v| if v.swr >= 1.0 { v.swr } else { self.meters.smooth_swr });
-        self.meters.set_full_scale(amp_out.map_or(radio_scale, |_| meters::AMP_FULL_SCALE_W));
+        self.meters.set_full_scale(amp_scale.unwrap_or(radio_scale));
         let readings = self.meters.update(is_tx, s_bars, amp_out.unwrap_or(pwr_watts), swr_val);
         let (set_w, band) = {
             let st = self.rig_state.lock().unwrap();
@@ -8376,12 +8581,13 @@ impl eframe::App for ElecraftP3App {
                     let kpa = self.kpa_view();
                     if let Some(v) = &kpa {
                         let (color, tip) = match v {
-                            v if !v.on => (egui::Color32::GRAY, "KPA500: does not answer"),
-                            v if v.fault != 0 => (egui::Color32::from_rgb(230, 70, 70), "KPA500: FAULT"),
-                            v if v.operate => (egui::Color32::from_rgb(60, 190, 110), "KPA500: OPER"),
-                            _ => (egui::Color32::from_rgb(230, 170, 40), "KPA500: STBY"),
+                            v if !v.on => (egui::Color32::GRAY, "does not answer"),
+                            v if v.fault != 0 => (egui::Color32::from_rgb(230, 70, 70), "FAULT"),
+                            v if v.operate => (egui::Color32::from_rgb(60, 190, 110), "OPER"),
+                            _ => (egui::Color32::from_rgb(230, 170, 40), "STBY"),
                         };
                         let text = egui::RichText::new(" AMP ").color(if self.kpa_open { ui.visuals().strong_text_color() } else { color });
+                        let tip = format!("{}: {}", v.kind.name(), tip);
                         if ui.selectable_label(self.kpa_open, text).on_hover_text(tip).clicked() {
                             self.kpa_open = !self.kpa_open;
                             if !self.kpa_open {
