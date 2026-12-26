@@ -15,6 +15,7 @@ mod config;
 mod cw;
 mod cwdecode;
 mod cwlisten;
+mod drift;
 mod dxcc;
 mod feeds;
 mod ft710;
@@ -633,6 +634,9 @@ struct ElecraftP3App {
     cw_listener: cwlisten::CwListener,
     scope: scope::Scope,
     skimmer: skimmer::Skimmer,
+    drift: drift::DriftMeter,
+    /// The last of its results that was used
+    drift_used: u64,
     /// When it was last given the spots
     skim_spots: Instant,
     /// At a remote the link hands its sound to `scope`
@@ -950,6 +954,8 @@ impl ElecraftP3App {
             cw_listener: Default::default(),
             scope: Default::default(),
             skimmer: Default::default(),
+            drift: Default::default(),
+            drift_used: 0,
             skim_spots: Instant::now(),
             scope_on_link: false,
             iq_note: String::new(),
@@ -2573,6 +2579,10 @@ impl ElecraftP3App {
 
     /// (Re)start the I/Q panadapter with the Setup choices, and show its span.
     fn start_iq(&mut self) {
+        // (what was measured may not hold for other settings; it starts again by itself)
+        if let Some(feed) = self.drift.set(None, 0, &self.rig_state, &self.egui_ctx) {
+            self.iq.set_drift_meter(feed);
+        }
         let source = match self.config.iq_source {
             _ if self.config.remote_on => iq::Source::Remote,
             IqSource::Sound => iq::Source::Sound {
@@ -2627,6 +2637,7 @@ impl ElecraftP3App {
         let old = self.config.rtl_if_hz;
         self.config.rtl_if_hz = (old as f64 + step).round().clamp(1_000_000.0, 500_000_000.0) as u32;
         self.config.rtl_offsets.clear();
+        self.config.rtl_drift = 0;
         self.config.save();
         self.start_iq();
         format!(
@@ -5285,6 +5296,89 @@ impl ElecraftP3App {
         let mut st = self.rig_state.lock().unwrap();
         if st.skim_note.as_deref() != Some(note.as_str()) {
             st.skim_note = Some(note);
+        }
+    }
+
+    /// The RTL-SDR's drift: measured against the radio's sound in CW and SSB, and taken up
+    /// step by step when that is wanted.
+    fn sync_drift(&mut self, ctx: &egui::Context) {
+        let c = &self.config;
+        // (in data modes the sound input is left to the program that uses it)
+        let mode = self.vfo_band_mode(TuneTarget::A).1;
+        let on = c.has_iq() && c.iq_source == IqSource::Rtl && matches!(mode, Some(1) | Some(2) | Some(3) | Some(7));
+        let device = Some(c.cw_audio_in.as_str()).filter(|_| on);
+        let range = (c.rtl_if_hz as f64 * 40e-6).clamp(330.0, 1000.0) as i32;
+        self.drift.set_offset(c.iq_offset(), c.rtl_drift);
+        if let Some(feed) = self.drift.set(device, range, &self.rig_state, ctx) {
+            self.iq.set_drift_meter(feed);
+        }
+        // By itself only from CW, where the radio's IF does not depend on the filter
+        let Some(d) = self.drift.result().0.filter(|d| d.cw && d.number != self.drift_used) else { return };
+        self.drift_used = d.number;
+        if self.config.rtl_drift_auto {
+            if let Some(hz) = drift::next_step(self.config.rtl_drift, d.hz) {
+                self.config.rtl_drift = hz; // (saved at the end)
+            }
+        }
+    }
+
+    /// The drift, ZERO and continuous compensation, in the SPAN row
+    fn drift_row(&mut self, ui: &mut egui::Ui) {
+        ui.separator();
+        let (now, trouble) = self.drift.result();
+        let applied = self.config.rtl_drift;
+        let old = |d: &drift::Drift| d.at.elapsed() > Duration::from_secs(60);
+        let (text, color) = match &now {
+            Some(d) => (
+                // (always as wide, so ZERO stays in its place)
+                match (d.hz - applied as f32).round() as i32 {
+                    0 => "Drift:    0 Hz".to_string(),
+                    hz => format!("Drift: {:>+4} Hz", hz),
+                },
+                if old(d) { widgets::dim() } else { ui.visuals().text_color() },
+            ),
+            None => ("Drift:   -- Hz".to_string(), widgets::dim()),
+        };
+        let mut tip = String::from(
+            "How far the RTL-SDR shows signals from where the radio hears them, measured on \
+             whatever is in the radio's filter, in CW and SSB.",
+        );
+        if self.config.cw_audio_in.is_empty() {
+            tip += "\n\nIt needs \"Sound from the radio\" in Setup.";
+        } else if !trouble.is_empty() {
+            tip += &format!("\n\n{}", trouble);
+        } else if let Some(d) = &now {
+            tip += &format!("\n\nMeasured {} s ago, in {}.", d.at.elapsed().as_secs(), if d.cw { "CW" } else { "SSB" });
+        } else {
+            tip += "\n\nNothing sure yet: it takes about 20 s on one frequency, with the passband not shifted.";
+        }
+        tip += &format!("\nCorrection in use: {:+} Hz.", applied);
+        ui.label(egui::RichText::new(text).monospace().color(color)).on_hover_text(tip);
+        let zero = ui
+            .add_enabled(now.is_some(), egui::Button::new("ZERO"))
+            .on_hover_text("Put the display right by the drift shown, now")
+            .on_disabled_hover_text("Nothing measured yet");
+        if let Some(d) = now.filter(|_| zero.clicked()) {
+            self.config.rtl_drift = d.hz.round() as i32;
+            self.config.save();
+        }
+        if ui
+            .checkbox(&mut self.config.rtl_drift_auto, "Compensate")
+            .on_hover_text("Keep the display right by itself, a little at a time, from what is measured in CW")
+            .changed()
+        {
+            self.config.save();
+        }
+        if applied != 0 {
+            let r = ui
+                .add(egui::Label::new(egui::RichText::new(format!("(corrected {:+} Hz)", applied)).small().color(widgets::dim())).sense(egui::Sense::click()))
+                .on_hover_text("Click to take the correction out again")
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if r.clicked() {
+                self.config.rtl_drift = 0;
+                self.config.rtl_drift_auto = false;
+                self.config.save();
+            }
         }
     }
 
@@ -8387,6 +8481,7 @@ impl eframe::App for ElecraftP3App {
         self.sync_cw_decode(ctx);
         self.sync_scope(ctx);
         self.sync_skimmer(ctx);
+        self.sync_drift(ctx);
         self.bset_tick();
         if read_filter && matches!(self.config.radio, Radio::K3 | Radio::KX3) && self.cw_decode_mode() {
             // XFIL's light: DUAL PB (K3) or APF (KX3) on or off for this band / mode
@@ -9613,6 +9708,9 @@ impl eframe::App for ElecraftP3App {
                         }
                         if trims_changed {
                             self.config.save();
+                        }
+                        if rtl {
+                            self.drift_row(ui);
                         }
                     }
                 });

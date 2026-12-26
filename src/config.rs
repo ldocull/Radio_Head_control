@@ -429,6 +429,12 @@ pub struct AppConfig {
     // Per-mode centre offsets for the RTL-SDR source (as iq_offsets)
     #[serde(default)]
     pub rtl_offsets: std::collections::BTreeMap<String, i32>,
+    /// What the dongle has drifted since it was calibrated, Hz, on top of those in every mode
+    /// (drift.rs), and whether that is kept up to date by itself
+    #[serde(default)]
+    pub rtl_drift: i32,
+    #[serde(default)]
+    pub rtl_drift_auto: bool,
     // Start rtl_tcp when it is not running (this PC only), and where it is ("" = look in an
     // rtl-sdr folder beside the program, then beside the program)
     #[serde(default = "default_true")]
@@ -778,6 +784,8 @@ impl Default for AppConfig {
             rtl_agc: true,
             rtl_swap: false,
             rtl_offsets: Default::default(),
+            rtl_drift: 0,
+            rtl_drift_auto: false,
             rtl_autostart: true,
             rtl_tcp_path: String::new(),
         }
@@ -900,6 +908,8 @@ pub struct RtlSetup {
     pub direct: u8,
     pub swap: bool,
     pub offsets: std::collections::BTreeMap<String, i32>,
+    #[serde(default)]
+    pub drift: i32,
 }
 
 /// The K3's IF output, and the FT-891's first IF
@@ -1064,6 +1074,8 @@ impl AppConfig {
         all.insert("bare_audio".into(), false.into());
         all.insert("pan_skim".into(), false.into());
         all.insert("bare_skim".into(), false.into());
+        all.insert("rtl_drift".into(), 0.into());
+        all.insert("rtl_drift_auto".into(), false.into());
         all.insert("kpa15_used".into(), false.into());
         all.insert("kat_used".into(), false.into());
         all.insert("remote_spectrum".into(), default_remote_spectrum().into());
@@ -1105,6 +1117,7 @@ impl AppConfig {
                 direct: self.rtl_direct,
                 swap: self.rtl_swap,
                 offsets: self.rtl_offsets.clone(),
+                drift: self.rtl_drift,
             });
             let key = if self.radio.is_yaesu() { Radio::K3 } else { Radio::FT710 }.setup_key();
             self.setups.entry(key.into()).or_insert(old);
@@ -1124,6 +1137,7 @@ impl AppConfig {
                 direct: self.rtl_direct,
                 swap: self.rtl_swap,
                 offsets: self.rtl_offsets.clone(),
+                drift: self.rtl_drift,
             }),
         };
         // First time on this radio: the same port until another is picked
@@ -1143,6 +1157,7 @@ impl AppConfig {
                     direct: 0,
                     swap: true,
                     offsets: Default::default(),
+                    drift: 0,
                 }),
                 _ => now.rtl.clone(),
             },
@@ -1158,6 +1173,7 @@ impl AppConfig {
             self.rtl_direct = r.direct;
             self.rtl_swap = r.swap;
             self.rtl_offsets = r.offsets;
+            self.rtl_drift = r.drift;
         }
         self.setups.insert(from.into(), now);
         true
@@ -1303,7 +1319,7 @@ impl AppConfig {
             return 0; // it knows its own frequencies
         }
         if self.iq_source == IqSource::Rtl {
-            self.rtl_offsets.get(mode).copied().unwrap_or(rtl_default_offset(mode))
+            self.rtl_offsets.get(mode).copied().unwrap_or(rtl_default_offset(mode)) + self.rtl_drift
         } else {
             self.iq_offsets.get(mode).copied().unwrap_or(self.iq_offset_hz)
         }
@@ -1312,7 +1328,7 @@ impl AppConfig {
     /// Set the I/Q offset for `mode` (for the source in use).
     pub fn set_iq_offset(&mut self, mode: &str, hz: i32) {
         if self.iq_source == IqSource::Rtl {
-            self.rtl_offsets.insert(mode.to_string(), hz);
+            self.rtl_offsets.insert(mode.to_string(), hz - self.rtl_drift);
         } else {
             self.iq_offsets.insert(mode.to_string(), hz);
         }
@@ -1520,6 +1536,25 @@ mod tests {
         assert!(c.set_radio(Radio::K3) && c.comm_port == "COM4");
         assert_eq!((c.rtl_if_hz, c.rtl_direct, c.rtl_swap, c.rtl_offsets.clone()), k3);
         assert!(c.set_radio(Radio::FT891) && c.comm_port == "COM20" && c.rtl_if_hz == 69_451_000);
+    }
+
+    /// The drift moves every mode of the RTL-SDR and nothing else, and each radio and rig
+    /// keeps its own
+    #[test]
+    fn rtl_drift_is_on_top() {
+        let mut c = AppConfig { iq_source: IqSource::Rtl, iq_pan: true, p3_present: false, ..AppConfig::default() };
+        c.rtl_offsets.insert("CW".into(), 40);
+        c.rtl_drift = 85;
+        assert_eq!((c.iq_offset_in("CW"), c.iq_offset_in("USB")), (125, 1_585));
+        c.set_iq_offset("CW", 130);
+        assert_eq!((c.rtl_offsets["CW"], c.iq_offset_in("CW")), (45, 130));
+        let c2 = AppConfig::read(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(c2.iq_offset_in("CW"), 130);
+        assert!(c.set_radio(Radio::FT891) && c.rtl_drift == 0);
+        c.set_radio(Radio::K3);
+        assert_eq!(c.rtl_drift, 85);
+        c.iq_source = IqSource::Sound;
+        assert_eq!(c.iq_offset_in("CW"), 0);
     }
 
     /// The Audio deck is remembered, and a version without it still reads the settings

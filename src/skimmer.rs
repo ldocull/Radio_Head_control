@@ -749,6 +749,12 @@ pub fn words(text: &str) -> Vec<(usize, &str)> {
 pub struct Feed(mpsc::SyncSender<(Vec<Complex32>, u32)>);
 
 impl Feed {
+    /// One, and where it comes out
+    pub fn pair(blocks: usize) -> (Self, mpsc::Receiver<(Vec<Complex32>, u32)>) {
+        let (tx, rx) = mpsc::sync_channel(blocks);
+        (Feed(tx), rx)
+    }
+
     /// (Nothing waits for the skimmer: what it cannot keep up with is lost)
     pub fn send(&self, samples: Vec<Complex32>, rate: u32) {
         let _ = self.0.try_send((samples, rate));

@@ -757,6 +757,11 @@ Then calibrate:
    to a steady carrier such as WWV, ideally in CW, and click it. The IF frequency is
    corrected so the carrier sits on the centre line. This takes up the K3's and the
    dongle's small frequency errors (often around 100 Hz) for every mode at once.
+   A cheap dongle drifts as it warms up. The SPAN row shows by how much, measured all the time
+   against the radio's own sound on whatever is in your filter, in CW and SSB (it needs **Sound
+   from the radio** in Setup, and about 20 seconds on one frequency). **ZERO** puts the display
+   and the CW skimmer right at once. **Compensate** keeps them right by itself, from what it
+   measures in CW. A click on the correction beside it takes it out. The radio is never touched.
 3. **Centre on carrier** (per mode) is only for any small difference left in one mode.
 
 The per-mode offsets start at **+1500 Hz** for
@@ -1224,6 +1229,7 @@ src/
   widgets.rs    VFO cards and buttons
   scope.rs      The Audio deck: passband and keying or modulation
   skimmer.rs    The CW Skimmer deck: finds the CW signals near the VFO and reads them
+  drift.rs      An RTL-SDR's drift, measured against the radio's sound
   station.rs    Antenna switch and KAT500, each with its window
   amp.rs        Xiegu GPA100 amplifier over Bluetooth LE (from gpa100_server)
   kpa500.rs     KPA500, and what the KPA amplifiers share

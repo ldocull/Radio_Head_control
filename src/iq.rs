@@ -189,6 +189,8 @@ struct Shared {
     image_note: String,
     /// The CW skimmer listens to the I/Q too
     skim: Option<crate::skimmer::Feed>,
+    /// ... and what measures an RTL-SDR's drift
+    drift: Option<crate::skimmer::Feed>,
 }
 
 impl Shared {
@@ -204,6 +206,7 @@ impl Shared {
             coef_update: None,
             image_note: String::new(),
             skim: None,
+            drift: None,
         }
     }
 }
@@ -286,6 +289,10 @@ impl IqMonitor {
 
     pub fn set_skimmer(&self, feed: Option<crate::skimmer::Feed>) {
         self.shared.lock().unwrap().skim = feed;
+    }
+
+    pub fn set_drift_meter(&self, feed: Option<crate::skimmer::Feed>) {
+        self.shared.lock().unwrap().drift = feed;
     }
 
     pub fn set_trims(&self, trims: Trims) {
@@ -1087,9 +1094,9 @@ fn run(
                 sh.status = status_ok.clone();
             }
         }
-        let (trims, req, skim) = {
+        let (trims, req, skim, drift) = {
             let mut sh = shared.lock().unwrap();
-            (sh.trims, sh.learn_req.take(), sh.skim.clone())
+            (sh.trims, sh.learn_req.take(), sh.skim.clone(), sh.drift.clone())
         };
         match req {
             Some(true) => proc.start_learning(),
@@ -1097,10 +1104,15 @@ fn run(
             None => {}
         }
         let mut latest = None;
-        proc.copy = skim.is_some().then(Vec::new);
+        proc.copy = (skim.is_some() || drift.is_some()).then(Vec::new);
         proc.push(&block, trims, |db| latest = Some(db));
-        if let Some((feed, samples)) = skim.zip(proc.copy.take()) {
-            feed.send(samples, rate);
+        if let Some(samples) = proc.copy.take() {
+            if let Some(feed) = drift {
+                feed.send(samples.clone(), rate);
+            }
+            if let Some(feed) = skim {
+                feed.send(samples, rate);
+            }
         }
 
         let levels = proc.take_levels();
