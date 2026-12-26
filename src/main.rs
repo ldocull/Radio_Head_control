@@ -1444,7 +1444,9 @@ impl ElecraftP3App {
         let radios = |port: &str| port == c.comm_port && c.cat_link != config::CatLink::Hamlib;
         if c.kpa15_used && !c.remote_on {
             let host = c.kpa15_host.trim();
-            return if c.kpa15_net {
+            return if c.kpa15_sim {
+                self.kpa.set_link(kpa500::Kind::Sim1500, Some(("simulation", 0)))
+            } else if c.kpa15_net {
                 self.kpa.set_link(kpa500::Kind::Net1500, (!host.is_empty()).then_some((host, c.kpa15_tcp as u32)))
             } else {
                 let ours = !c.kpa15_port.is_empty() && !radios(&c.kpa15_port);
@@ -1681,6 +1683,7 @@ impl ElecraftP3App {
         let most = self.config.kpa_most();
         let power = self.rig_state.lock().unwrap().power;
         let drive_ok = power.is_none_or(|w| w <= most + 0.01);
+        self.kpa.sim_feed(rig.connected && rig.tx, power.unwrap_or(0.0));
         self.kpa.serve_tuner(rig, || !self.base.is_running() || self.base.may_switch());
         self.kpa.serve(rig, || drive_ok && (!self.base.is_running() || self.base.may_switch()));
         if self.kpa_open || !self.kpa.view().note.is_empty() {
@@ -1795,6 +1798,9 @@ impl ElecraftP3App {
                     }
                 });
                 ui.add_space(6.0);
+                if v.simulated {
+                    ui.label(egui::RichText::new("SIMULATION, not a real amplifier").color(widgets::readable(amber)).strong());
+                }
                 if v.fault != 0 {
                     let text = if big {
                         format!("FAULT {:02X}: {}", v.fault, kpa500::kpa1500::fault_text(v.fault))
@@ -2271,10 +2277,31 @@ impl ElecraftP3App {
             ui.label(weak("Off: no AMP button, no drive limit, and no connection."));
             return;
         }
+        save |= ui
+            .checkbox(&mut self.config.kpa15_sim, "Simulation (no amplifier needed)")
+            .on_hover_text(
+                "A pretend KPA1500 inside the program, to try its window. Leave it off with a real one. \
+                 It gives watts while the radio transmits, and ends a TUNE after 4 seconds of that.",
+            )
+            .changed();
         ui.label(weak(
             "New, from Elecraft's documents: not yet tried on a real KPA1500. Try it at low power into a \
              dummy load first, with a hand on the amplifier. The radio keys it as before.",
         ));
+        if self.config.kpa15_sim {
+            let t = "SIMULATION: nothing here is connected to an amplifier. Your radio is real: have any \
+                     real amplifier off, as this does not see or limit it.";
+            ui.add(egui::Label::new(egui::RichText::new(t).color(widgets::readable(egui::Color32::from_rgb(230, 170, 40)))).wrap());
+            ui.horizontal(|ui| {
+                ui.label("Show a fault:");
+                for (text, code) in [("High SWR", 0x91), ("Too much drive", 0x60), ("Too hot", 0x40)] {
+                    if ui.small_button(text).clicked() {
+                        self.kpa.sim_fault(code);
+                    }
+                }
+            });
+        }
+        ui.add_enabled_ui(!self.config.kpa15_sim, |ui| {
         ui.horizontal(|ui| {
             ui.label("Connection:");
             save |= ui.radio_value(&mut self.config.kpa15_net, false, "USB").on_hover_text("A USB cable from this PC to its Host PC port").changed();
@@ -2329,6 +2356,7 @@ impl ElecraftP3App {
                 save |= was != (self.config.kpa15_port.clone(), self.config.kpa15_rate);
             });
         }
+        });
         ui.horizontal(|ui| {
             ui.label("Most drive in OPER:");
             let r = ui.add(egui::DragValue::new(&mut self.config.kpa15_drive).range(10.0..=100.0).speed(0.2).suffix(" W"));
@@ -8132,6 +8160,7 @@ impl eframe::App for ElecraftP3App {
         // With the KPA500 or KPA1500 in operate the power meters show what it gives
         let amp_now = self.kpa_view().filter(|v| v.on && v.operate);
         let amp_out = amp_now.as_ref().map(|v| v.watts as f32);
+        let amp_simulated = amp_now.as_ref().is_some_and(|v| v.simulated);
         let amp_scale = amp_now.as_ref().map(|v| match v.kind {
             kpa500::Model::Kpa500 => meters::AMP_FULL_SCALE_W,
             kpa500::Model::Kpa1500 => meters::AMP15_FULL_SCALE_W,
@@ -8144,7 +8173,9 @@ impl eframe::App for ElecraftP3App {
             let st = self.rig_state.lock().unwrap();
             (st.power.filter(|_| st.connected), st.band_a)
         };
-        self.log_power_now = self.log_power.step(amp_out, set_w, is_tx, band, Instant::now());
+        // (a pretend amplifier's watts do not belong in the log)
+        let log_amp = amp_out.filter(|_| !amp_simulated);
+        self.log_power_now = self.log_power.step(log_amp, set_w, is_tx, band, Instant::now());
         let live = Live {
             freq,
             freq_b,

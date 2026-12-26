@@ -21,6 +21,8 @@
 
 #[path = "kpa1500.rs"]
 pub mod kpa1500;
+#[path = "kpa1500_sim.rs"]
+pub mod sim;
 
 use crate::station::RigNow;
 use eframe::egui;
@@ -101,6 +103,8 @@ pub enum Kind {
     Kpa500,
     Com1500,
     Net1500,
+    /// The pretend one (kpa1500_sim.rs)
+    Sim1500,
 }
 
 impl Kind {
@@ -155,6 +159,9 @@ pub struct AmpView {
     pub kind: Model,
     #[serde(default)]
     pub tuner: Option<Tuner>,
+    /// It is only pretended
+    #[serde(default)]
+    pub simulated: bool,
 }
 
 #[derive(Default)]
@@ -179,6 +186,8 @@ struct State {
     /// Something for the KPA1500's tuner, waiting for the radio to receive
     relays: Option<(Ask, Instant)>,
     tuner_note: Option<(String, Instant)>,
+    /// For the pretend one
+    sim: sim::Feed,
 }
 
 impl State {
@@ -230,6 +239,7 @@ impl State {
         let kind = self.kind.model();
         self.view = AmpView { status, can_power: true, kind, ..Default::default() };
         self.view.tuner = (kind == Model::Kpa1500).then(Tuner::default);
+        self.view.simulated = self.kind == Kind::Sim1500;
         self.relays = None;
         self.queue.clear();
         self.sent = None;
@@ -371,6 +381,16 @@ impl Kpa {
         self.0.lock().unwrap().held.is_some()
     }
 
+    /// For the pretend KPA1500: the radio's state, every frame
+    pub fn sim_feed(&self, tx: bool, drive: f32) {
+        let mut st = self.0.lock().unwrap();
+        (st.sim.tx, st.sim.drive) = (tx, drive);
+    }
+
+    pub fn sim_fault(&self, code: u8) {
+        self.0.lock().unwrap().sim.fault = Some(code);
+    }
+
     /// Every frame: what is asked of the KPA1500's tuner, as soon as no power goes through it.
     /// `quiet` is asked last; from then on the remote cannot key for a moment.
     pub fn serve_tuner(&self, rig: RigNow, quiet: impl Fn() -> bool) {
@@ -471,6 +491,10 @@ impl Kpa {
                 thread::sleep(Duration::from_millis(200));
                 continue;
             };
+            if kind == Kind::Sim1500 {
+                self.session_1500(&at, kind, &mut sim::Sim::new(self.clone()), running, ctx);
+                continue;
+            }
             if kind == Kind::Net1500 {
                 match kpa1500::connect(&at.0, at.1 as u16) {
                     Ok(mut s) => self.session_1500(&at, kind, &mut s, &running, ctx),

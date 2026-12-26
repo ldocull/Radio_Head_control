@@ -249,7 +249,7 @@ impl Kpa {
                     "^ON0" => {
                         heard = Instant::now();
                         if st.starting.is_none() && !st.view.off {
-                            st.gone("The amplifier is off".into());
+                            st.gone(if kind == Kind::Sim1500 { "SIMULATION: the amplifier is off" } else { "The amplifier is off" }.into());
                             (st.view.off, st.view.may_on) = (true, true);
                         }
                     }
@@ -260,7 +260,11 @@ impl Kpa {
                             st.starting = None;
                             st.view.on = true;
                             (st.view.off, st.view.may_on) = (false, false);
-                            st.view.status = if net { format!("Connected to {}", at.0) } else { format!("Connected on {} at {}", at.0, at.1) };
+                            st.view.status = match kind {
+                                Kind::Net1500 => format!("Connected to {}", at.0),
+                                Kind::Sim1500 => "SIMULATION: there is no real amplifier here".into(),
+                                _ => format!("Connected on {} at {}", at.0, at.1),
+                            };
                         }
                     }
                     s if s.starts_with('^') && st.view.on => {
@@ -348,6 +352,47 @@ mod tests {
         k.pretend(&["^OS0", "^FL00"]);
         k.ask(Ask::Tune(true), false);
         assert!(!k.is_holding() && k.sent().is_empty());
+    }
+
+    /// Setup's Simulation goes through all of it, by the same commands
+    #[test]
+    fn the_simulation() {
+        let k = Kpa::default();
+        k.set_link(Kind::Sim1500, Some(("simulation", 0)));
+        let running = Arc::new(AtomicBool::new(true));
+        k.start(Arc::clone(&running), egui::Context::default());
+        let rx = RigNow { connected: true, tx: false, band: Some(5) };
+        let until = |rig: RigNow, what: &dyn Fn(&AmpView) -> bool| {
+            let t = Instant::now();
+            while !what(&k.view()) {
+                assert!(t.elapsed() < Duration::from_secs(12), "{:?}", k.view());
+                k.sim_feed(rig.tx, 40.0);
+                k.serve_tuner(rig, || true);
+                k.serve(rig, || true);
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        until(rx, &|v| v.off && v.simulated);
+        k.ask(Ask::PowerOn, false);
+        until(rx, &|v| v.on && v.simulated && v.status.contains("SIMULATION"));
+        k.ask(Ask::Operate, false);
+        until(rx, &|v| v.operate);
+        let tx = RigNow { tx: true, ..rx };
+        until(tx, &|v| v.watts == 1280 && v.swr == 1.3);
+        until(rx, &|v| v.watts == 0);
+        k.ask(Ask::Antenna(2), false);
+        until(rx, &|v| v.tuner.as_ref().unwrap().antenna == Some(2));
+        k.ask(Ask::Tune(true), false);
+        until(rx, &|v| v.tuner.as_ref().unwrap().tuning && v.tuner.as_ref().unwrap().note.is_empty());
+        until(tx, &|v| !v.tuner.as_ref().unwrap().tuning);
+        k.sim_fault(0x91);
+        until(rx, &|v| v.fault == 0x91 && !v.operate);
+        k.ask(Ask::ClearFault, false);
+        until(rx, &|v| v.fault == 0);
+        // The real one again: nothing of this is left
+        k.set_link(Kind::Com1500, None);
+        assert!(!k.view().simulated && !k.view().on);
+        running.store(false, Ordering::SeqCst);
     }
 
     /// Over a real TCP link to a stand-in: found switched off, turned on, used, off again

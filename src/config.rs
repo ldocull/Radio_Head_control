@@ -195,6 +195,9 @@ pub struct AppConfig {
     pub kpa15_used: bool,
     #[serde(default)]
     pub kpa15_net: bool,
+    /// A pretend one in its place, for trying the program without it
+    #[serde(default)]
+    pub kpa15_sim: bool,
     #[serde(default)]
     pub kpa15_port: String,
     #[serde(default = "default_kpa15_rate")]
@@ -675,6 +678,7 @@ impl Default for AppConfig {
             kat_on_top: false,
             kpa15_used: false,
             kpa15_net: false,
+            kpa15_sim: false,
             kpa15_port: String::new(),
             kpa15_rate: default_kpa15_rate(),
             kpa15_host: String::new(),

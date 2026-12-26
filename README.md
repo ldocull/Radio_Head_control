@@ -867,6 +867,10 @@ near 20.6 MHz from folding onto the display.
   - **Network**: its address and port (1500). It takes one program at a time this way, so end
     KPA1500 Utility's network connection first.
 
+  Tick **Simulation** there to see and try it all without the amplifier: a pretend one in the
+  program, marked as such, that gives watts while the radio transmits. Your radio is real, so have
+  any real amplifier off. Leave it unticked with a real KPA1500.
+
   The **AMP** button opens the KPA500's window with the tuner added: **ANT 1** / **ANT 2**, **ATU**
   (in line), **BYP** (bypassed) and **TUNE**, a full search. These wait until the radio receives.
   **TUNE** only starts the search: key the radio yourself, with 20 to 50 W, until it ends. Faults
@@ -1194,7 +1198,7 @@ src/
   station.rs    Antenna switch and KAT500, each with its window
   amp.rs        Xiegu GPA100 amplifier over Bluetooth LE (from gpa100_server)
   kpa500.rs     KPA500, and what the KPA amplifiers share
-  kpa1500.rs    KPA1500 amplifier and tuner
+  kpa1500.rs    KPA1500 amplifier and tuner (kpa1500_sim.rs: the pretend one)
   atu.rs        ATU-100 tuner over Bluetooth LE (the link gpa100_server has)
   civ.rs        CI-V framing for the GPA100 and ATU-100 (IC-705 emulation, from gpa100_server)
   rigctl.rs     Hamlib-compatible network server
