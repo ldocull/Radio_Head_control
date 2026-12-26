@@ -183,6 +183,9 @@ pub struct Wants {
     pub lcd: bool,
     pub passband: bool,
     pub cw_decode: bool,
+    /// The CW skimmer's lines
+    #[serde(default)]
+    pub skim: bool,
     pub sound: bool,
     /// The antenna switch's or the KAT500's window
     pub station: bool,

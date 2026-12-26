@@ -166,7 +166,7 @@ struct Reader {
 }
 
 impl Reader {
-    fn new(wpm: f32, rate: f32, nodes: usize) -> Self {
+    fn new(wpm: f32, rate: f32, nodes: usize, links: usize) -> Self {
         let dit = 1.2 / wpm * rate;
         let every = ((dit / 6.5) as u64).max(1);
         let own = dit / every as f32;
@@ -188,7 +188,7 @@ impl Reader {
             start: vec![(NONE, NO_LINK); depth],
             idle: (0.0, NO_LINK),
             on: vec![(NONE, NO_LINK); nodes],
-            links: vec![Link { prev: NO_LINK, ch: ' ', space: false, end: 0, dits: (0, 0) }; LINKS],
+            links: vec![Link { prev: NO_LINK, ch: ' ', space: false, end: 0, dits: (0, 0) }; links],
             made: 0,
             dits,
             dahs,
@@ -204,13 +204,15 @@ impl Reader {
 
     fn link(&mut self, l: Link) -> u64 {
         let id = self.made;
-        self.links[id as usize % LINKS] = l;
+        let n = self.links.len();
+        self.links[id as usize % n] = l;
         self.made += 1;
         id
     }
 
     fn get(&self, id: u64) -> Option<Link> {
-        (id != NO_LINK && id + LINKS as u64 > self.made).then(|| self.links[id as usize % LINKS])
+        let n = self.links.len();
+        (id != NO_LINK && id + n as u64 > self.made).then(|| self.links[id as usize % n])
     }
 
     /// Go on to its step `t`. `sum` is the running total of the evidence for "tone on" (its last
@@ -360,7 +362,7 @@ fn ln_i0(x: f32) -> f32 {
 }
 
 /// A low-pass FIR that keeps one sample in `keep`.
-struct Decimator<T> {
+pub struct Decimator<T> {
     taps: Vec<f32>,
     keep: usize,
     buf: VecDeque<T>,
@@ -368,7 +370,7 @@ struct Decimator<T> {
 }
 
 impl<T: Copy + std::ops::Mul<f32, Output = T> + std::iter::Sum> Decimator<T> {
-    fn new(rate: f32, cutoff: f32, keep: usize, len: usize) -> Self {
+    pub fn new(rate: f32, cutoff: f32, keep: usize, len: usize) -> Self {
         let mid = (len - 1) as f32 / 2.0;
         let mut taps: Vec<f32> = (0..len)
             .map(|i| {
@@ -382,7 +384,7 @@ impl<T: Copy + std::ops::Mul<f32, Output = T> + std::iter::Sum> Decimator<T> {
         Decimator { taps, keep, buf: VecDeque::with_capacity(len), skip: 0 }
     }
 
-    fn push(&mut self, v: T) -> Option<T> {
+    pub fn push(&mut self, v: T) -> Option<T> {
         if self.buf.len() == self.taps.len() {
             self.buf.pop_front();
         }
@@ -428,6 +430,8 @@ pub struct CwDecoder {
     // Finding the tone
     fft: Arc<dyn Fft<f32>>,
     window: Vec<f32>,
+    /// How far from the pitch
+    range: f32,
     hop: usize,
     power: Vec<f32>,
     tone: Option<f32>,
@@ -470,6 +474,16 @@ const SUMS: usize = 1 << 11;
 
 impl CwDecoder {
     pub fn new(sample_rate: u32) -> Self {
+        Self::with(sample_rate, TONE_RANGE, LINKS)
+    }
+
+    /// For the skimmer, which brings each signal to the pitch itself: it looks only close
+    /// by, and takes less memory.
+    pub fn for_one_signal(sample_rate: u32) -> Self {
+        Self::with(sample_rate, 50.0, LINKS / 4)
+    }
+
+    fn with(sample_rate: u32, range: f32, links: usize) -> Self {
         let keep = ((sample_rate as f32 / 4000.0).round() as usize).max(1);
         let rate = sample_rate as f32 / keep as f32;
         let narrow_keep = (rate / STEP_RATE).round().max(1.0) as usize;
@@ -478,7 +492,7 @@ impl CwDecoder {
         let mut readers = Vec::new();
         let mut wpm = SPEED_MIN;
         while wpm <= SPEED_MAX {
-            readers.push(Reader::new(wpm, step_rate, tree.from.len()));
+            readers.push(Reader::new(wpm, step_rate, tree.from.len(), links));
             wpm *= SPEED_STEP;
         }
         let current = readers.iter().position(|r| r.wpm > 20.0).unwrap_or(0);
@@ -492,6 +506,7 @@ impl CwDecoder {
             level: 0.0,
             fft: FftPlanner::new().plan_fft_forward(FFT_LEN),
             window: (0..FFT_LEN).map(|i| 0.5 - 0.5 * (2.0 * PI * i as f32 / FFT_LEN as f32).cos()).collect(),
+            range,
             hop: 0,
             power: vec![0.0; FFT_LEN / 2],
             tone: None,
@@ -574,8 +589,8 @@ impl CwDecoder {
             *p += (c.norm_sqr() - *p) * 0.12;
         }
         let hz = self.rate / FFT_LEN as f32;
-        let lo = ((pitch - TONE_RANGE).max(TONE_LIMITS.0) / hz) as usize;
-        let hi = (((pitch + TONE_RANGE).min(TONE_LIMITS.1)) / hz) as usize;
+        let lo = ((pitch - self.range).max(TONE_LIMITS.0) / hz) as usize;
+        let hi = (((pitch + self.range).min(TONE_LIMITS.1)) / hz) as usize;
         // dB, less 6 at 200 Hz from the pitch
         let worth = |i: usize| {
             10.0 * (self.power[i - 1] + self.power[i] + self.power[i + 1]).max(1e-20).log10()
@@ -779,11 +794,11 @@ impl CwDecoder {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     /// A small random generator, so the tests always hear the same noise.
-    struct Rng(u64);
+    pub struct Rng(pub u64);
     impl Rng {
         fn next(&mut self) -> f32 {
             self.0 ^= self.0 << 13;
@@ -791,26 +806,26 @@ mod tests {
             self.0 ^= self.0 << 17;
             (self.0 >> 40) as f32 / (1u64 << 24) as f32
         }
-        fn normal(&mut self) -> f32 {
+        pub fn normal(&mut self) -> f32 {
             (-2.0 * self.next().max(1e-9).ln()).sqrt() * (2.0 * PI * self.next()).cos()
         }
     }
 
-    struct Sent {
-        wpm: f32,
-        tone: f32,
+    pub struct Sent {
+        pub wpm: f32,
+        pub tone: f32,
         /// Signal to noise in 2.5 kHz, dB
-        snr: f32,
+        pub snr: f32,
         /// Random error of every length, as a share of a dit
-        jitter: f32,
+        pub jitter: f32,
         /// Depth of slow fading, 0 to 1
-        fade: f32,
-        rate: u32,
-        seed: u64,
+        pub fade: f32,
+        pub rate: u32,
+        pub seed: u64,
     }
-    const PLAIN: Sent = Sent { wpm: 22.0, tone: 600.0, snr: 20.0, jitter: 0.0, fade: 0.0, rate: 48_000, seed: 7 };
+    pub const PLAIN: Sent = Sent { wpm: 22.0, tone: 600.0, snr: 20.0, jitter: 0.0, fade: 0.0, rate: 48_000, seed: 7 };
 
-    fn audio(text: &str, s: &Sent) -> Vec<f32> {
+    pub fn audio(text: &str, s: &Sent) -> Vec<f32> {
         let mut rng = Rng(s.seed * 7919 + 12345);
         let dit = 1.2 / s.wpm;
         let mut keys: Vec<(bool, f32)> = vec![(false, 1.0)];
@@ -859,7 +874,7 @@ mod tests {
     }
 
     /// Share of characters wrong, left out or added
-    fn errors(want: &str, got: &str) -> f32 {
+    pub fn errors(want: &str, got: &str) -> f32 {
         let (a, b): (Vec<char>, Vec<char>) = (want.chars().collect(), got.chars().collect());
         let mut row: Vec<usize> = (0..=b.len()).collect();
         for i in 1..=a.len() {

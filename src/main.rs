@@ -32,6 +32,7 @@ mod remote;
 mod rigctl;
 mod rotator;
 mod scope;
+mod skimmer;
 mod spotparse;
 mod spots;
 mod station;
@@ -527,6 +528,9 @@ const MIN_WIN_H_FLOOR: f32 = 300.0;
 const DECK_LCD_H: f32 = 150.0;
 /// ... and of the Audio deck there
 const DECK_AUDIO_H: f32 = 170.0;
+/// ... and of the CW skimmer's: a heading and its lines
+const DECK_SKIM_H: f32 = 22.0 + SKIM_ROW_H * skimmer::LINES as f32 + 8.0;
+const SKIM_ROW_H: f32 = 25.0;
 
 struct ElecraftP3App {
     config: AppConfig,
@@ -628,6 +632,7 @@ struct ElecraftP3App {
     // CW decoded from the radio's audio (see sync_cw_decode)
     cw_listener: cwlisten::CwListener,
     scope: scope::Scope,
+    skimmer: skimmer::Skimmer,
     /// At a remote the link hands its sound to `scope`
     scope_on_link: bool,
     // Result of the last "Centre on carrier" (shown in Setup)
@@ -942,6 +947,7 @@ impl ElecraftP3App {
             iq_devices: Vec::new(),
             cw_listener: Default::default(),
             scope: Default::default(),
+            skimmer: Default::default(),
             scope_on_link: false,
             iq_note: String::new(),
             iq_mkr: [None, None],
@@ -2459,8 +2465,9 @@ impl ElecraftP3App {
             self.link.set_wants(remote::Wants {
                 meters: shown && self.config.meters_polled(),
                 lcd: shown && self.config.lcd_shown(),
-                passband: shown && (self.config.iq_active() || self.config.audio_shown()),
+                passband: shown && (self.config.iq_active() || self.config.audio_shown() || self.config.skimmer_shown()),
                 cw_decode: self.config.cw_decode_enabled,
+                skim: shown && self.config.skimmer_shown(),
                 sound: !self.config.remote_mute
                     || !self.config.remote_feed.is_empty()
                     || (shown && self.config.audio_shown()),
@@ -5085,7 +5092,10 @@ impl ElecraftP3App {
         if lcd && !lcd_was {
             self.send_cat(comms::LCD_STATUS_QUERY);
         }
-        let iq = self.config.iq_active() || self.config.audio_shown() || self.base_wants.passband;
+        let iq = self.config.iq_active()
+            || self.config.audio_shown()
+            || self.config.skimmer_shown()
+            || self.base_wants.passband;
         let passband_was = self.passband_active.swap(iq, Ordering::Relaxed);
         if iq && !passband_was && !lcd {
             self.send_cat(comms::PASSBAND_QUERY);
@@ -5161,6 +5171,11 @@ impl ElecraftP3App {
             self.audio_deck(ui, ctx, area, live.is_tx);
             return;
         }
+        if deck == DeckView::Skimmer {
+            self.min_win_h = (chrome_h + DECK_SKIM_H).ceil().clamp(MIN_WIN_H_FLOOR, MIN_WIN_H);
+            self.skimmer_deck(ui, area, live.is_tx);
+            return;
+        }
         let with_meters = deck == DeckView::LcdMeters;
         // The meters grow with the window, up to what their column width allows; the LCD
         // takes the rest.
@@ -5224,6 +5239,141 @@ impl ElecraftP3App {
                 }) as remote::Scoped
             }));
         }
+    }
+
+    /// The CW skimmer: let it listen while its deck is on screen, here or at the remote. To
+    /// the I/Q where there is some, else to the radio's sound.
+    fn sync_skimmer(&mut self, ctx: &egui::Context) {
+        let here = !self.config.remote_on;
+        let on = here && ((self.config.skimmer_shown() && !self.minimized) || self.base_wants.skim);
+        let ear = if !on {
+            None
+        } else if self.config.has_iq() {
+            Some(skimmer::Ear::Iq)
+        } else {
+            Some(self.config.cw_audio_in.clone()).filter(|d| !d.is_empty()).map(skimmer::Ear::Sound)
+        };
+        self.skimmer.set_offset(self.config.iq_offset());
+        let is_iq = ear == Some(skimmer::Ear::Iq);
+        let deaf = on && ear.is_none();
+        if let Some(feed) = self.skimmer.set(ear, &self.rig_state, ctx) {
+            self.iq.set_skimmer(feed);
+        }
+        let note = if deaf {
+            "Pick \"Sound from the radio\" in Setup".to_string()
+        } else if is_iq {
+            let (text, ok) = self.iq.status();
+            if ok { String::new() } else { text }
+        } else {
+            return;
+        };
+        let mut st = self.rig_state.lock().unwrap();
+        if st.skim_note.as_deref() != Some(note.as_str()) {
+            st.skim_note = Some(note);
+        }
+    }
+
+    /// The CW skimmer's deck: a line for each signal. A click tunes to it; on a call it also
+    /// goes into the log line.
+    fn skimmer_deck(&mut self, ui: &mut egui::Ui, rect: egui::Rect, is_tx: bool) {
+        let (lines, note, vfo) = {
+            let st = self.rig_state.lock().unwrap();
+            let vfo = if self.tune_target == TuneTarget::B { st.frequency_b } else { st.frequency };
+            (st.skim.clone(), st.skim_note.clone(), vfo)
+        };
+        ui.allocate_rect(rect, egui::Sense::hover());
+        let dark = self.config.dark_mode;
+        let pick = |d: egui::Color32, l: egui::Color32| if dark { d } else { l };
+        let rgb = egui::Color32::from_rgb;
+        let p = ui.painter().with_clip_rect(rect);
+        p.rect_filled(rect, 6.0, pick(rgb(16, 18, 22), rgb(230, 234, 240)));
+        let small = egui::FontId::proportional(12.0);
+        let head = rect.top() + 12.0;
+        p.text(egui::pos2(rect.left() + 10.0, head), egui::Align2::LEFT_CENTER, "CW skimmer", small.clone(), widgets::dim());
+        let mode = self.vfo_band_mode(TuneTarget::A).1;
+        let from_iq = self.config.has_iq() || (self.config.remote_on && self.config.iq_active() && self.config.iq_source != IqSource::Scope);
+        let trouble = match &note {
+            _ if self.config.remote_on && !self.link.is_connected() => Some("Not connected to the shack PC".to_string()),
+            None if self.config.remote_on => Some("Waiting for the shack PC (it needs v2.8.0 or later)".into()),
+            Some(n) if !n.is_empty() => Some(n.clone()),
+            _ if is_tx => Some("Transmitting: held".into()),
+            _ if !from_iq && !matches!(mode, None | Some(1) | Some(2) | Some(3) | Some(6) | Some(7) | Some(9)) => {
+                Some("In AM and FM the radio's sound does not tell the frequency".into())
+            }
+            _ => None,
+        };
+        let reach = if from_iq { "10 kHz each side of the VFO" } else { "within the radio's filter" };
+        p.text(egui::pos2(rect.right() - 10.0, head), egui::Align2::RIGHT_CENTER, reach, small.clone(), widgets::dim());
+        let any = lines.iter().any(|l| l.is_some());
+        if let Some(t) = trouble.or_else(|| (!any).then(|| "Listening for CW...".to_string())) {
+            let amber = widgets::readable(rgb(230, 170, 40));
+            p.text(egui::pos2(rect.center().x, head), egui::Align2::CENTER_CENTER, t, small, amber);
+        }
+
+        let fresh = pick(rgb(110, 235, 150), rgb(15, 100, 45));
+        // (larger where the deck fills the window)
+        let row_h = ((rect.height() - 30.0) / skimmer::LINES as f32).clamp(SKIM_ROW_H, SKIM_ROW_H * 1.6);
+        let k = row_h / SKIM_ROW_H;
+        let mut todo = None;
+        for (i, line) in lines.iter().enumerate() {
+            let Some(l) = line else { continue };
+            let row = egui::Rect::from_min_size(
+                egui::pos2(rect.left() + 4.0, rect.top() + 22.0 + row_h * i as f32),
+                egui::vec2(rect.width() - 8.0, row_h),
+            );
+            let hot = ui.rect_contains_pointer(row);
+            // The one tuned in, and the one under the mouse
+            if (l.hz - vfo).abs() <= 60 {
+                p.rect_filled(row, 4.0, pick(rgb(28, 44, 60), rgb(200, 220, 240)));
+            }
+            if hot {
+                p.rect_stroke(row.shrink(0.5), 4.0, egui::Stroke::new(1.0_f32, widgets::dim()));
+            }
+            let (left, text) = row.shrink2(egui::vec2(8.0, 0.0)).split_left_right_at_x(row.left() + 178.0 * k);
+            let color = if l.quiet { fresh.gamma_multiply(0.62) } else { fresh };
+            let mono = egui::FontId::monospace(15.0 * k);
+            let khz = format!("{}.{:02}", l.hz / 1000, l.hz % 1000 / 10);
+            p.text(egui::pos2(left.left() + 88.0 * k, row.center().y), egui::Align2::RIGHT_CENTER, khz, mono, if dark { egui::Color32::WHITE } else { egui::Color32::BLACK });
+            let wpm = l.wpm.map_or(String::new(), |w| format!("{} WPM", w));
+            p.text(egui::pos2(left.right() - 14.0 * k, row.center().y), egui::Align2::RIGHT_CENTER, wpm, egui::FontId::monospace(12.0 * k), widgets::dim());
+            let id = ui.id().with(("skim", i));
+            let tuned = ui.interact(left, id.with("hz"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            if tuned.clicked() {
+                todo = Some((l.hz, None));
+            }
+            match widgets::cw_line(ui, text, id, &l.text, 15.0 * k, color, true, true) {
+                Some(widgets::Clicked::Call(c)) => todo = Some((l.hz, Some(c))),
+                Some(widgets::Clicked::Elsewhere) => todo = Some((l.hz, None)),
+                None => {}
+            }
+        }
+        if let Some((hz, call)) = todo {
+            self.tune_to_cw(hz);
+            if let Some(c) = call {
+                self.log_call(&c);
+            }
+        }
+    }
+
+    /// Tune to a CW signal, in CW (the radio stays in CW-R if it is)
+    fn tune_to_cw(&mut self, hz: i64) {
+        if self.mouse_target_locked() {
+            return;
+        }
+        if matches!(self.vfo_band_mode(self.tune_target).1, Some(3) | Some(7)) {
+            self.pan_tune(hz);
+            return;
+        }
+        let mut spot = spots::Spot::new(spots::SpotSource::Cluster, String::new(), hz, Instant::now());
+        spot.mode = "CW".into();
+        self.tune_to_spot(&spot);
+    }
+
+    /// A call clicked in decoded CW: into N3FJP's call field and so into the log line
+    fn log_call(&mut self, call: &str) {
+        let mode = self.vfo_band_mode(TuneTarget::A).1.filter(|m| *m == 7).or(Some(3));
+        self.n3fjp.send_call(call, "CW", mode);
+        self.cw_last_call = call.to_string();
     }
 
     fn audio_deck(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, rect: egui::Rect, is_tx: bool) {
@@ -8204,6 +8354,7 @@ impl eframe::App for ElecraftP3App {
         }
         self.sync_cw_decode(ctx);
         self.sync_scope(ctx);
+        self.sync_skimmer(ctx);
         self.bset_tick();
         if read_filter && matches!(self.config.radio, Radio::K3 | Radio::KX3) && self.cw_decode_mode() {
             // XFIL's light: DUAL PB (K3) or APF (KX3) on or off for this band / mode
@@ -8951,6 +9102,12 @@ impl eframe::App for ElecraftP3App {
                         self.audio_deck(ui, ctx, rect, live.is_tx);
                         ui.add_space(4.0);
                     }
+                    DeckView::Skimmer => {
+                        let r = ui.available_rect_before_wrap();
+                        let rect = egui::Rect::from_min_size(r.min, egui::vec2(r.width(), DECK_SKIM_H));
+                        self.skimmer_deck(ui, rect, live.is_tx);
+                        ui.add_space(4.0);
+                    }
                     DeckView::None => {}
                 }
             }
@@ -9065,6 +9222,9 @@ impl eframe::App for ElecraftP3App {
 
                     // Dynamically trim tail characters to fit available pixel width (~7.5 px/char)
                     let max_chars = (ticker_width / (7.5 * CW_DECODE_SCALE)).max(12.0) as usize;
+                    let mut call_clicked = None;
+                    // (a message is not something to click on)
+                    let live = !cw_text.is_empty();
                     let display_cw = if !self.config.cw_decode_enabled && cw_text.is_empty() {
                         "CW decode OFF".to_string()
                     } else if remote && self.config.cw_decode_enabled && !base.cw_problem.is_empty() {
@@ -9093,16 +9253,20 @@ impl eframe::App for ElecraftP3App {
                         .show(ui, |ui| {
                             ui.set_width(ticker_width);
                             ui.set_max_width(ticker_width);
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(display_cw)
-                                        .monospace()
-                                        .size(12.5 * CW_DECODE_SCALE)
-                                        .color(ticker_fg),
-                                )
-                                .truncate(),
-                            );
+                            let size = 12.5 * CW_DECODE_SCALE;
+                            let h = ui.fonts(|f| f.row_height(&egui::FontId::monospace(size)));
+                            let (r, _) = ui.allocate_exact_size(egui::vec2(ticker_width, h), egui::Sense::hover());
+                            let id = ui.id().with("cw_text");
+                            if let Some(widgets::Clicked::Call(c)) =
+                                widgets::cw_line(ui, r, id, &display_cw, size, ticker_fg, live, false)
+                            {
+                                call_clicked = Some(c);
+                            }
                         });
+
+                    if let Some(c) = call_clicked {
+                        self.log_call(&c);
+                    }
 
                     if ui
                         .add_sized(

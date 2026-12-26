@@ -37,6 +37,64 @@ fn backdrop(dark: bool) -> Color32 {
 }
 
 /// For the small notes and hints. (egui's own weak text is about half as strong as this.)
+/// What was clicked in a line of decoded text.
+pub enum Clicked {
+    /// A call, or what the user takes for one
+    Call(String),
+    Elsewhere,
+}
+
+/// A line of decoded CW in `rect`: its end when it is too long. Words that are calls stand
+/// out, and what the mouse is on lights up. The line stands still while the mouse moves over
+/// it, so a word can be hit. `all`: the rest of the line can be clicked too.
+pub fn cw_line(ui: &egui::Ui, rect: egui::Rect, id: egui::Id, text: &str, size: f32, color: Color32, live: bool, all: bool) -> Option<Clicked> {
+    use crate::skimmer;
+    let sense = if live { egui::Sense::click() } else { egui::Sense::hover() };
+    let r = ui.interact(rect, id, sense);
+    let font = egui::FontId::monospace(size);
+    let wide = ui.fonts(|f| f.glyph_width(&font, 'M')).max(1.0);
+    let fits = (rect.width() / wide).max(8.0) as usize;
+    let mut shown: String = text.chars().skip(text.chars().count().saturating_sub(fits)).collect();
+    if live {
+        let still = r.hovered() && ui.input(|i| i.pointer.time_since_last_movement() < 3.0 || i.pointer.any_down() || i.pointer.any_released());
+        let held = ui.data(|d| d.get_temp::<String>(id)).filter(|_| still);
+        ui.data_mut(|d| match (&held, still) {
+            (Some(_), _) => {}
+            (None, true) => d.insert_temp(id, shown.clone()),
+            (None, false) => d.remove::<String>(id),
+        });
+        shown = held.unwrap_or(shown);
+    }
+    let p = ui.painter().with_clip_rect(rect.expand(2.0));
+    let calls = readable(Color32::from_rgb(255, 196, 70));
+    let mut hit = None;
+    let words = skimmer::words(&shown);
+    for &(at, w) in &words {
+        let x = rect.left() + at as f32 * wide;
+        let call = if live { skimmer::call_in(w) } else { None };
+        // (a call the decoder did not quite get can be taken as well)
+        let take = call.clone().or_else(|| skimmer::maybe_call(w).filter(|_| live));
+        let area = egui::Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(w.chars().count() as f32 * wide, rect.height()));
+        if let Some(c) = take {
+            if r.hover_pos().is_some_and(|m| area.expand2(egui::vec2(wide * 0.45, 0.0)).contains(m)) {
+                p.rect_filled(area.expand2(egui::vec2(3.0, -1.0)), 3.0, calls.gamma_multiply(0.28));
+                hit = Some(c);
+            }
+        }
+        p.text(area.left_center(), egui::Align2::LEFT_CENTER, w, font.clone(), if call.is_some() { calls } else { color });
+    }
+    if live && r.hovered() && (all || hit.is_some()) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if !r.clicked() {
+        return None;
+    }
+    match hit {
+        Some(c) => Some(Clicked::Call(c)),
+        None => all.then_some(Clicked::Elsewhere),
+    }
+}
+
 pub fn dim() -> Color32 {
     dim_in(is_dark())
 }
