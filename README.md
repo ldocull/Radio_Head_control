@@ -274,6 +274,7 @@ above its limit reaches the radio, whoever asks: this program, Hamlib or the lap
   knob, the amplifier goes to STBY; a band change that brings a higher power for that band
   lowers it instead. Out of OPER, the power from before comes back (a K3 with the AUX cable
   and PWR SET = PER-BAND changes between its two powers by itself, and those are kept).
+- KPA1500: the same, default 40 W (10 to 100 W). Full output takes 50 to 60 W on some bands.
 - GPA100 (AMP button on): **Most drive while on**, default 5 W. Above it, the power is
   lowered to half of it (2.5 W).
 
@@ -858,6 +859,18 @@ near 20.6 MHz from folding onto the display.
   its COM port in **Setup**, under **Amplifier: Elecraft KPA500** (each saved rig has its own). The
   radio keys the amplifier and sets its band as before. **OPER** is carried out only while the radio
   is receiving and the amplifier has no fault; **STBY** at once.
+- **KPA1500** (new, written from Elecraft's documents and **not yet tried on a real one**: reports
+  are welcome). Tick it in **Setup**, under **Amplifier and tuner: Elecraft KPA1500**, in the
+  KPA500's place, and choose:
+  - **USB**: a cable from this PC to its Host PC port; pick its COM port. Speed 230400 unless it
+    was changed.
+  - **Network**: its address and port (1500). It takes one program at a time this way, so end
+    KPA1500 Utility's network connection first.
+
+  The **AMP** button opens the KPA500's window with the tuner added: **ANT 1** / **ANT 2**, **ATU**
+  (in line), **BYP** (bypassed) and **TUNE**, a full search. These wait until the radio receives.
+  **TUNE** only starts the search: key the radio yourself, with 20 to 50 W, until it ends. Faults
+  are shown in words. Power scales go to 2 kW. The laptop has it all too.
 - **Tuner**: an **ATU-100** antenna tuner with the
   [ESP32 module](https://github.com/ldocull/atu100-esp32) and its Bluetooth firmware, on its own
   Bluetooth link beside the GPA100's. Link it once in **Setup**, under **Tuner: ATU-100**: tick
@@ -1180,6 +1193,8 @@ src/
   widgets.rs    VFO cards and buttons
   station.rs    Antenna switch and KAT500, each with its window
   amp.rs        Xiegu GPA100 amplifier over Bluetooth LE (from gpa100_server)
+  kpa500.rs     KPA500, and what the KPA amplifiers share
+  kpa1500.rs    KPA1500 amplifier and tuner
   atu.rs        ATU-100 tuner over Bluetooth LE (the link gpa100_server has)
   civ.rs        CI-V framing for the GPA100 and ATU-100 (IC-705 emulation, from gpa100_server)
   rigctl.rs     Hamlib-compatible network server
