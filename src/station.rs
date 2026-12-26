@@ -1,12 +1,14 @@
-//! WR9R station accessories, shown in a pop-out window:
+//! WR9R station accessories, each with its own checkbox in Setup and its own window:
 //!   * WR9R remote antenna selector (TCP control channel, port 3628)
 //!   * Elecraft KAT500 tuner remote (TCP)
 //!
-//! Ported from the standalone StationControl app. The network threads are only
-//! started the first time the window is opened, and they stop when the main app exits.
+//! Ported from the standalone StationControl app. Each has its own network thread, started the
+//! first time its window is opened (or the band table needs it). It lets its link go on a rig
+//! that does not have the device, and stops when the main app exits.
+//! One band table serves both, as an antenna goes with a KAT500 port and mode.
 
 use eframe::egui;
-use crate::widgets::Dim;
+use crate::{config::AppConfig, widgets::Dim};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -25,7 +27,7 @@ use std::{
 // CONFIGURATION & CONSTANTS
 // =====================================================================
 // Same file name / format as the standalone StationControl app, so existing IPs carry over.
-const CONFIG_FILE: &str = "station_config.json";
+pub const CONFIG_FILE: &str = "station_config.json";
 
 const DEFAULT_SWITCH_IP: &str = "192.168.1.201";
 /// Switch outputs 1-5, by the names the switch's web pages use (ONE = output 1).
@@ -45,6 +47,13 @@ const KAT500_USER: &str = "admin";
 const KAT500_PASS: &str = "admin";
 
 const TUNE_FAILSAFE_SEC: u64 = 6;
+/// How often a link that is not used looks whether it is now
+const UNUSED_SLEEP: Duration = Duration::from_millis(100);
+const SWITCH_UNUSED: &str = "The rig in use has no antenna switch (Setup)";
+const KAT_UNUSED: &str = "The rig in use has no KAT500 (Setup)";
+/// Width of the two windows, and with the band table in one
+const WINDOW_W: f32 = 640.0;
+const TABLE_W: f32 = 720.0;
 /// VFO A must sit still this long before its frequency is sent to the KAT500.
 const FREQ_SETTLE: Duration = Duration::from_millis(400);
 /// After a band change, the KAT500 antenna and mode are sent again this much later.
@@ -240,7 +249,8 @@ struct StationConfig {
     /// One entry per WR9R switch output (ANTENNA_ENDPOINTS order).
     #[serde(default)]
     band_plan: Vec<SwitchPlan>,
-    /// Keep this window above other windows while it is open.
+    /// Not used here since the two have their own windows (AppConfig has that), but kept for
+    /// the standalone app
     #[serde(default)]
     stay_on_top: bool,
 }
@@ -317,6 +327,10 @@ impl StationConfig {
 // SHARED THREAD STATE
 // =====================================================================
 struct SharedState {
+    /// The rig in use has it (Setup). Otherwise its link is let go and nothing is sent to it.
+    switch_used: bool,
+    kat_used: bool,
+
     // Switch state
     switch_ip: String,
     button_labels: HashMap<String, String>,
@@ -414,6 +428,8 @@ impl SharedState {
         }
 
         Self {
+            switch_used: true,
+            kat_used: true,
             switch_ip: cfg.switch_ip.clone(),
             button_labels,
             active_endpoint: None,
@@ -611,6 +627,12 @@ fn spawn_switch_worker(state: Arc<Mutex<SharedState>>, running: Arc<AtomicBool>)
         while running.load(Ordering::SeqCst) {
             let addr_str = {
                 let mut st = state.lock().unwrap();
+                if !st.switch_used {
+                    st.switch_tx_queue.clear();
+                    drop(st);
+                    thread::sleep(UNUSED_SLEEP);
+                    continue;
+                }
                 st.switch_reconnect_flag = false;
                 st.switch_addr()
             };
@@ -649,7 +671,7 @@ fn spawn_switch_worker(state: Arc<Mutex<SharedState>>, running: Arc<AtomicBool>)
                         let (reconnect, cmds) = {
                             let mut st = state.lock().unwrap();
                             let cmds: Vec<String> = st.switch_tx_queue.drain(..).collect();
-                            (st.switch_reconnect_flag, cmds)
+                            (st.switch_reconnect_flag || !st.switch_used, cmds)
                         };
                         if reconnect {
                             break;
@@ -704,8 +726,13 @@ fn spawn_switch_worker(state: Arc<Mutex<SharedState>>, running: Arc<AtomicBool>)
             if !running.load(Ordering::SeqCst) {
                 break;
             }
-            let reconnect = state.lock().unwrap().switch_reconnect_flag;
-            if !reconnect {
+            let (reconnect, used) = {
+                let st = state.lock().unwrap();
+                (st.switch_reconnect_flag, st.switch_used)
+            };
+            if !used {
+                switch_offline(&state, SWITCH_UNUSED.to_string());
+            } else if !reconnect {
                 // Keep the reason a dead link gave; otherwise say the switch closed it
                 let mut st = state.lock().unwrap();
                 if st.switch_connected {
@@ -729,6 +756,13 @@ fn spawn_kat500_worker(state: Arc<Mutex<SharedState>>, running: Arc<AtomicBool>)
         while running.load(Ordering::SeqCst) {
             let (host, port) = {
                 let mut st = state.lock().unwrap();
+                if !st.kat_used {
+                    st.kat_tx_queue.clear();
+                    st.kat_delayed.clear();
+                    drop(st);
+                    thread::sleep(UNUSED_SLEEP);
+                    continue;
+                }
                 st.kat_reconnect_flag = false;
                 (st.kat500_ip.clone(), st.kat500_port)
             };
@@ -783,6 +817,13 @@ fn spawn_kat500_worker(state: Arc<Mutex<SharedState>>, running: Arc<AtomicBool>)
                     while running.load(Ordering::SeqCst) {
                         let (should_reconnect, cmds) = {
                             let mut st = state.lock().unwrap();
+                            if !st.kat_used {
+                                // (not left tuning with nobody to watch it)
+                                if st.is_tuning {
+                                    let _ = stream.write_all(b"tuner::button::Tune::0\n");
+                                }
+                                break;
+                            }
                             if st.is_tuning {
                                 if let Some(started) = st.tune_started_at {
                                     if started.elapsed() >= Duration::from_secs(TUNE_FAILSAFE_SEC) {
@@ -905,6 +946,12 @@ fn spawn_kat500_worker(state: Arc<Mutex<SharedState>>, running: Arc<AtomicBool>)
             {
                 let mut st = state.lock().unwrap();
                 st.kat_connected = false;
+                if !st.kat_used {
+                    st.is_tuning = false;
+                    st.tune_started_at = None;
+                    st.kat_conn_status = KAT_UNUSED.to_string();
+                    continue;
+                }
                 st.kat_conn_status = format!("KAT500 Link: Reconnecting to {}...", kat_addr(&host, port));
             }
             thread::sleep(Duration::from_secs(2));
@@ -1040,9 +1087,44 @@ fn styled_tune_button(ui: &mut egui::Ui, is_tuning: bool, is_dark: bool) -> egui
 // =====================================================================
 // PANEL (the pop-out window)
 // =====================================================================
-pub struct StationPanel {
+
+/// The two windows
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Device {
+    Switch,
+    Kat500,
+}
+
+impl Device {
+    pub fn window_id(self) -> egui::ViewportId {
+        egui::ViewportId::from_hash_of(match self {
+            Device::Switch => "wr9r_station_window",
+            Device::Kat500 => "kat500_window",
+        })
+    }
+}
+
+/// One of them on the screen (its place and "Stay on top" are in AppConfig)
+struct Win {
     open: bool,
-    started: bool,
+    height: f32,
+    settle: u8,
+}
+
+impl Win {
+    fn new(height: f32) -> Self {
+        Win { open: false, height, settle: crate::KPA_SETTLE }
+    }
+}
+
+pub struct StationPanel {
+    switch_win: Win,
+    kat_win: Win,
+    switch_started: bool,
+    kat_started: bool,
+    /// The rig in use has it
+    switch_used: bool,
+    kat_used: bool,
     config: StationConfig,
     switch_ip_input: String,
     kat500_ip_input: String,
@@ -1068,8 +1150,12 @@ impl StationPanel {
         let config = StationConfig::load();
         let state = Arc::new(Mutex::new(SharedState::new(&config)));
         Self {
-            open: false,
-            started: false,
+            switch_win: Win::new(180.0),
+            kat_win: Win::new(330.0),
+            switch_started: false,
+            kat_started: false,
+            switch_used: true,
+            kat_used: true,
             switch_ip_input: config.switch_ip.clone(),
             kat500_ip_input: config.kat500_ip.clone(),
             kat500_port_input: config.kat500_port.to_string(),
@@ -1082,6 +1168,27 @@ impl StationPanel {
             cur_band: None,
             served: Served::default(),
             far: None,
+        }
+    }
+
+    /// Every frame: which of the two the rig in use has (neither at a remote: they are the base's)
+    pub fn set_used(&mut self, switch: bool, kat: bool) {
+        if (switch, kat) == (self.switch_used, self.kat_used) {
+            return;
+        }
+        if (switch && !self.switch_used) || (kat && !self.kat_used) {
+            // It may have been left on another band
+            self.last_band = None;
+        }
+        (self.switch_used, self.kat_used) = (switch, kat);
+        let mut st = self.state.lock().unwrap();
+        (st.switch_used, st.kat_used) = (switch, kat);
+    }
+
+    fn win(&mut self, device: Device) -> &mut Win {
+        match device {
+            Device::Switch => &mut self.switch_win,
+            Device::Kat500 => &mut self.kat_win,
         }
     }
 
@@ -1120,7 +1227,7 @@ impl StationPanel {
         if !shown && asks.is_empty() && self.served.held.is_empty() {
             return None;
         }
-        self.ensure_started();
+        self.start(self.switch_used, self.kat_used);
         for ask in asks.into_iter().filter(|a| a.is_real()) {
             self.served.held.retain(|h| !h.0.same_thing(ask));
             self.served.sent.retain(|s| !s.0.same_thing(ask));
@@ -1136,7 +1243,10 @@ impl StationPanel {
             let what = self.ask_name(ask);
             let up = if matches!(ask, Ask::Antenna(_)) { switch_up } else { kat_up };
             let settling = self.served.band_at.is_some_and(|t| t.elapsed() < BAND_SETTLES);
-            let drop_it = if !up {
+            let has = if matches!(ask, Ask::Antenna(_)) { self.switch_used } else { self.kat_used };
+            let drop_it = if !has {
+                Some("the rig in use at the base has none")
+            } else if !up {
                 Some("no connection to it at the base")
             } else if !rig.connected {
                 Some("the radio does not answer the base")
@@ -1254,7 +1364,7 @@ impl StationPanel {
                 .as_deref()
                 .and_then(|a| ANTENNA_ENDPOINTS.iter().position(|&ep| ep == a))
                 .map(|i| i as u8),
-            switch_status: st.switch_status.clone(),
+            switch_status: if st.switch_used { st.switch_status.clone() } else { SWITCH_UNUSED.into() },
             kat_title: format!(
                 "{} ({})",
                 if st.kat_custom_server { "KAT500 Server" } else { "Elecraft KAT500 Remote" },
@@ -1265,23 +1375,24 @@ impl StationPanel {
             mode: st.mode.clone(),
             antenna: st.antenna.clone(),
             is_tuning: st.is_tuning,
-            kat_status: st.kat_conn_status.clone(),
+            kat_status: if st.kat_used { st.kat_conn_status.clone() } else { KAT_UNUSED.into() },
             kat_khz: st.kat_freq_khz.filter(|_| !self.config.direct_connect),
             kat_fault: st.kat_fault.clone(),
             note: String::new(),
             follow: if self.config.direct_connect {
-                "Band changes: the radio sets the switch and KAT500 itself (direct connect)".into()
+                format!("Band changes: the radio sets the {} itself (direct connect)", self.both())
             } else {
                 self.follow_status.clone()
             },
         }
     }
 
-    fn window_level(&self) -> egui::WindowLevel {
-        if self.config.stay_on_top {
-            egui::WindowLevel::AlwaysOnTop
-        } else {
-            egui::WindowLevel::Normal
+    /// What there is of the two
+    fn both(&self) -> &'static str {
+        match (self.switch_used, self.kat_used) {
+            (true, false) => "switch",
+            (false, true) => "KAT500",
+            _ => "switch and KAT500",
         }
     }
 
@@ -1290,7 +1401,7 @@ impl StationPanel {
     /// table says, sending the KAT500 the new frequency first.
     pub fn follow_band(&mut self, band: Option<u8>, freq_hz: Option<i64>) {
         self.cur_band = band;
-        if self.config.direct_connect {
+        if self.config.direct_connect || !(self.switch_used || self.kat_used) {
             return;
         }
         let Some(b) = band else { return };
@@ -1305,7 +1416,7 @@ impl StationPanel {
     /// frequency is sent as tuner::meter::Frequency::<kHz> once VFO A has settled, so
     /// the KAT500 recalls its tuning memory for that frequency.
     pub fn follow_freq(&mut self, freq_hz: Option<i64>) {
-        if self.config.direct_connect || !self.started {
+        if self.config.direct_connect || !self.kat_started || !self.kat_used {
             self.freq_pending = None;
             return;
         }
@@ -1355,8 +1466,8 @@ impl StationPanel {
         let band_name = crate::comms::band_name_of(Some(band)).unwrap_or("?");
         // The KAT500 keeps antenna and mode per band: give it the new frequency
         // (so it changes band) first, without waiting for VFO A to settle.
-        self.ensure_started();
-        if let Some(hz) = freq_hz.filter(|&f| f > 0) {
+        self.start(self.switch_used, self.kat_used);
+        if let Some(hz) = freq_hz.filter(|&f| f > 0 && self.kat_used) {
             self.send_freq(hz / 1000);
         }
         let Some(col) = self
@@ -1365,11 +1476,11 @@ impl StationPanel {
             .iter()
             .position(|p| p.bands.contains(&band))
         else {
-            self.follow_status = format!("Band follow: no switch is set for {}", band_name);
+            let what = if self.switch_used { "no switch" } else { "nothing" };
+            self.follow_status = format!("Band follow: {} is set for {}", what, band_name);
             return;
         };
 
-        self.ensure_started();
         let plan = self.config.band_plan[col].clone();
         let port = KAT_PORTS
             .iter()
@@ -1377,8 +1488,10 @@ impl StationPanel {
             .map(|&(name, _)| name)
             .unwrap_or("One");
 
-        self.select_antenna_switch(ANTENNA_ENDPOINTS[col]);
-        {
+        if self.switch_used {
+            self.select_antenna_switch(ANTENNA_ENDPOINTS[col]);
+        }
+        if self.kat_used {
             let mut st = self.state.lock().unwrap();
             st.antenna = port.to_string();
             st.mode = plan.kat_mode.clone();
@@ -1405,14 +1518,23 @@ impl StationPanel {
             .ok()
             .and_then(|st| st.button_labels.get(ep).cloned())
             .unwrap_or_else(|| ep.to_string());
-        self.follow_status = format!(
-            "Band follow: {} -> {}, KAT500 ANT {}, {}",
-            band_name, ant_name, plan.kat_ant, mode_label
-        );
+        let kat = format!("KAT500 ANT {}, {}", plan.kat_ant, mode_label);
+        self.follow_status = match (self.switch_used, self.kat_used) {
+            (true, false) => format!("Band follow: {} -> {}", band_name, ant_name),
+            (false, _) => format!("Band follow: {} -> {}", band_name, kat),
+            _ => format!("Band follow: {} -> {}, {}", band_name, ant_name, kat),
+        };
     }
 
-    pub fn is_open(&self) -> bool {
-        self.open
+    pub fn is_open(&self, device: Device) -> bool {
+        match device {
+            Device::Switch => self.switch_win.open,
+            Device::Kat500 => self.kat_win.open,
+        }
+    }
+
+    pub fn any_open(&self) -> bool {
+        self.switch_win.open || self.kat_win.open
     }
 
     /// True while a KAT500 tune is in progress.
@@ -1420,76 +1542,123 @@ impl StationPanel {
         self.state.lock().map(|st| st.is_tuning).unwrap_or(false)
     }
 
-    pub fn toggle(&mut self) {
-        self.open = !self.open;
-        if self.open && self.far.is_none() {
-            self.ensure_started();
-        }
+    pub fn toggle(&mut self, device: Device) {
+        let win = self.win(device);
+        win.open = !win.open;
+        // (the next time it is put where it was)
+        win.settle = crate::KPA_SETTLE;
     }
 
-    /// Start the switch and KAT500 links the first time the window is opened.
-    fn ensure_started(&mut self) {
-        if !self.started {
-            self.started = true;
+    /// Start the links that are asked for, once.
+    fn start(&mut self, switch: bool, kat: bool) {
+        if switch && !self.switch_started {
+            self.switch_started = true;
             spawn_switch_worker(Arc::clone(&self.state), Arc::clone(&self.running));
+        }
+        if kat && !self.kat_started {
+            self.kat_started = true;
             spawn_kat500_worker(Arc::clone(&self.state), Arc::clone(&self.running));
         }
     }
 
-    /// Draw the pop-out window (call every frame; does nothing while closed).
-    pub fn show(&mut self, ctx: &egui::Context, dark: bool) {
-        if !self.open {
-            return;
+    /// Draw one of the windows (call every frame; does nothing while closed). `shown`: there is
+    /// such a device, here or at the base. Returns whether AppConfig is to be saved.
+    pub fn show(&mut self, device: Device, shown: bool, ctx: &egui::Context, app: &mut AppConfig) -> bool {
+        self.win(device).open &= shown;
+        if !self.is_open(device) {
+            return false;
         }
         if self.far.is_none() {
-            self.ensure_started();
+            self.start(device == Device::Switch, device == Device::Kat500);
         }
-        let mut close = false;
-
-        // Taller when the band table is shown (IP connected only)
-        let size = if self.far.is_some() {
-            [640.0, 500.0]
-        } else if self.config.direct_connect {
-            [640.0, 460.0]
-        } else {
-            [720.0, 700.0]
+        let dark = app.dark_mode;
+        let forced = app.stay_on_top;
+        let far = self.far.is_some();
+        let (title, px, was_on_top) = match device {
+            Device::Switch if far => ("WR9R Antenna Switch in the shack", app.switch_window_px, app.switch_on_top),
+            Device::Switch => ("WR9R Antenna Switch", app.switch_window_px, app.switch_on_top),
+            Device::Kat500 if far => ("KAT500 in the shack", app.kat_window_px, app.kat_on_top),
+            Device::Kat500 => ("KAT500", app.kat_window_px, app.kat_on_top),
         };
-        let builder = egui::ViewportBuilder::default()
-            .with_title("WR9R Station: Antenna Selector & KAT500")
-            .with_inner_size(size)
-            .with_resizable(true)
-            .with_window_level(self.window_level());
-
-        ctx.show_viewport_immediate(
-            egui::ViewportId::from_hash_of("wr9r_station_window"),
-            builder,
-            |ctx, class| {
-                if ctx.input(|i| i.viewport().close_requested()) {
-                    close = true;
-                }
-                if class == egui::ViewportClass::Immediate {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        egui::ScrollArea::vertical().show(ui, |ui| self.ui(ui, dark));
-                    });
-                } else {
-                    // Backend without multi-window support: fall back to an in-window panel
-                    let mut open = true;
-                    egui::Window::new("WR9R Station")
-                        .open(&mut open)
-                        .resizable(false)
-                        .show(ctx, |ui| {
-                            egui::ScrollArea::vertical().show(ui, |ui| self.ui(ui, dark));
-                        });
-                    if !open {
-                        close = true;
-                    }
-                }
-            },
-        );
-
-        if close {
-            self.open = false;
+        let width = if self.has_table(device) && self.kat_used { TABLE_W } else { WINDOW_W };
+        let (was_height, settle) = {
+            let win = self.win(device);
+            (win.height, win.settle)
+        };
+        let mut open = true;
+        let mut on_top = was_on_top;
+        let mut height = was_height;
+        // Placed as the KPA500's window is (see kpa_window in main.rs)
+        let mut builder = egui::ViewportBuilder::default()
+            .with_title(title)
+            .with_inner_size([width, was_height])
+            .with_resizable(false)
+            .with_window_level(if forced || was_on_top {
+                egui::WindowLevel::AlwaysOnTop
+            } else {
+                egui::WindowLevel::Normal
+            });
+        let put = px.filter(|p| settle > 0 && crate::platform::window_place_visible(p[0], p[1]));
+        if let Some([x, y]) = put {
+            let k = ctx.pixels_per_point();
+            builder = builder.with_position([x / k, y / k]);
         }
+        let mut place: Option<[f32; 2]> = None;
+        ctx.show_viewport_immediate(device.window_id(), builder, |ctx, class| {
+            if ctx.input(|i| i.viewport().close_requested()) {
+                open = false;
+            }
+            let k = ctx.pixels_per_point();
+            place = ctx.input(|i| {
+                let v = i.viewport();
+                (v.minimized != Some(true)).then_some(v.outer_rect).flatten().map(|r| [(r.min.x * k).round(), (r.min.y * k).round()])
+            });
+            if let (Some(want), Some(is)) = (put, place) {
+                if want != is {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(want[0] / k, want[1] / k)));
+                }
+            }
+            let body = |ui: &mut egui::Ui| {
+                ui.set_width(width - 16.0);
+                self.ui(device, ui, dark, &mut on_top, forced);
+                height = ui.cursor().top() - ui.max_rect().top() - ui.spacing().item_spacing.y;
+            };
+            if class == egui::ViewportClass::Immediate {
+                egui::CentralPanel::default().show(ctx, body);
+            } else {
+                // Backend without multi-window support: a panel in the main window
+                egui::Window::new(title).id(egui::Id::new(device.window_id())).open(&mut open).collapsible(false).resizable(false).show(ctx, body);
+            }
+        });
+        // As tall as what is in it (the band table comes and goes, and a fault adds a line)
+        let height = (height + 16.0).ceil();
+        let win = self.win(device);
+        if (height - win.height).abs() > 1.0 {
+            win.height = height;
+            ctx.request_repaint();
+        }
+        let mut px = px;
+        if win.settle > 0 {
+            win.settle -= 1;
+            ctx.request_repaint();
+        } else if place.is_some() {
+            px = place;
+        }
+        if !open {
+            win.open = false;
+            win.settle = crate::KPA_SETTLE;
+        }
+        match device {
+            Device::Switch => (app.switch_window_px, app.switch_on_top) = (px, on_top),
+            Device::Kat500 => (app.kat_window_px, app.kat_on_top) = (px, on_top),
+        }
+        !open || on_top != was_on_top
+    }
+
+    /// The band table is in the switch's window, or the KAT500's where there is no switch
+    fn has_table(&self, device: Device) -> bool {
+        let home = if self.switch_used { Device::Switch } else { Device::Kat500 };
+        self.far.is_none() && !self.config.direct_connect && device == home
     }
 
     /// Select a switch output (ANTENNA_ENDPOINTS name). The switch's own report confirms it.
@@ -1505,7 +1674,7 @@ impl StationPanel {
             .push(format!("switch::dropdown::Antenna::{}", n + 1));
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, is_dark: bool) {
+    fn ui(&mut self, device: Device, ui: &mut egui::Ui, is_dark: bool, on_top: &mut bool, forced: bool) {
         let accent_blue = if is_dark {
             egui::Color32::from_rgb(86, 156, 214)
         } else {
@@ -1516,26 +1685,41 @@ impl StationPanel {
 
         // inner_margin(10.0) works across egui versions (f32 -> Margin)
         let section_frame = |ui: &egui::Ui| egui::Frame::group(ui.style()).inner_margin(10.0);
+        let mut stay_on_top = |ui: &mut egui::Ui| {
+            // (over a main window that stays on top it has to as well)
+            let mut shown = *on_top || forced;
+            let r = ui.add_enabled(!forced, egui::Checkbox::new(&mut shown, "Stay on top"));
+            let r = r
+                .on_hover_text("Keep this window above other windows while it is open")
+                .on_disabled_hover_text("The main window's Stay on Top is on, so this one is too");
+            if r.changed() {
+                *on_top = shown;
+            }
+        };
 
         // ---------------------------------------------------------
-        // TOP BAR: NETWORK ADDRESSES
+        // TOP BAR: NETWORK ADDRESS
         // ---------------------------------------------------------
         if let Some((connected, has_view)) = self.far.as_ref().map(|f| (f.connected, f.view.is_some())) {
-            let weak = |s: &str| egui::RichText::new(s).small().dim();
             section_frame(ui).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(egui::RichText::new("At the shack PC").strong());
-                ui.label(weak(
-                    "What you click is a request. The shack PC carries it out while the radio is receiving. \
-                     It lasts until the band changes: then the radio there has its say again. (The KAT500 \
-                     keeps its port and mode for each band.)",
-                ));
-                let mut on_top = self.config.stay_on_top;
-                if ui.checkbox(&mut on_top, "Stay on top").changed() {
-                    self.config.stay_on_top = on_top;
-                    self.config.save();
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::WindowLevel(self.window_level()));
-                }
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("At the shack PC").strong());
+                    ui.add_space(16.0);
+                    stay_on_top(ui);
+                });
+                let text = match device {
+                    Device::Switch => {
+                        "What you click is a request. The shack PC carries it out while the radio is receiving. \
+                         It lasts until the band changes: then the radio there has its say again."
+                    }
+                    Device::Kat500 => {
+                        "What you click is a request. The shack PC carries it out while the radio is receiving. \
+                         It lasts until the band changes: then the radio there has its say again. (The KAT500 \
+                         keeps its port and mode for each band.)"
+                    }
+                };
+                ui.label(egui::RichText::new(text).small().dim());
             });
             if !connected || !has_view {
                 ui.add_space(8.0);
@@ -1546,87 +1730,37 @@ impl StationPanel {
             section_frame(ui).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Switch IP:").strong())
-                        .on_hover_text(SWITCH_ADDR_HELP);
-                    ui.add(egui::TextEdit::singleline(&mut self.switch_ip_input).desired_width(110.0))
-                        .on_hover_text(SWITCH_ADDR_HELP);
-
-                    ui.add_space(4.0);
-                    ui.label(egui::RichText::new("KAT500:").strong())
-                        .on_hover_text(KAT_ADDR_HELP);
-                    ui.add(egui::TextEdit::singleline(&mut self.kat500_ip_input).desired_width(110.0))
-                        .on_hover_text(KAT_ADDR_HELP);
-                    ui.label(egui::RichText::new("Port:").strong())
-                        .on_hover_text(KAT_ADDR_HELP);
-                    ui.add(egui::TextEdit::singleline(&mut self.kat500_port_input).desired_width(40.0))
-                        .on_hover_text(KAT_ADDR_HELP);
-
-                    ui.add_space(4.0);
-                    if ui.button("Save").clicked() {
-                        let new_sw = self.switch_ip_input.trim().to_string();
-                        let new_kat = self.kat500_ip_input.trim().to_string();
-
-                        if !new_sw.is_empty() {
-                            self.config.switch_ip = new_sw.clone();
-                            let mut st = self.state.lock().unwrap();
-                            if st.switch_ip != new_sw {
-                                st.switch_ip = new_sw;
-                                st.switch_reconnect_flag = true;
-                            }
-                        }
-                        let new_port = match self.kat500_port_input.trim().parse::<u16>() {
-                            Ok(p) if p > 0 => p,
-                            _ => self.config.kat500_port,
-                        };
-                        self.kat500_port_input = new_port.to_string();
-                        if !new_kat.is_empty() {
-                            self.config.kat500_ip = new_kat.clone();
-                            self.config.kat500_port = new_port;
-                            let mut st = self.state.lock().unwrap();
-                            if st.kat500_ip != new_kat || st.kat500_port != new_port {
-                                st.kat500_ip = new_kat;
-                                st.kat500_port = new_port;
-                                st.kat_reconnect_flag = true;
-                            }
-                        }
-                        self.config.save();
+                    match device {
+                        Device::Switch => self.switch_address(ui),
+                        Device::Kat500 => self.kat_address(ui),
                     }
-                });
-
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    let mut direct = self.config.direct_connect;
-                    if ui
-                        .checkbox(&mut direct, "Direct connect to the K3")
-                        .on_hover_text(
-                            "Ticked: the switch and KAT500 are wired to the K3 and follow its band \
-                             on their own.\nUnticked: they are IP connected only, so this app sets \
-                             them from the band table whenever the band changes.",
-                        )
-                        .changed()
-                    {
-                        self.config.direct_connect = direct;
-                        self.config.save();
-                        // Going to IP connected: set the switch / KAT500 for the current band
-                        self.last_band = None;
-                        self.follow_status = "Band follow: waiting for the K3 band".to_string();
-                    }
-
                     ui.add_space(16.0);
-                    let mut on_top = self.config.stay_on_top;
-                    if ui
-                        .checkbox(&mut on_top, "Stay on top")
-                        .on_hover_text("Keep this window above other windows while it is open")
-                        .changed()
-                    {
-                        self.config.stay_on_top = on_top;
-                        self.config.save();
-                        ui.ctx()
-                            .send_viewport_cmd(egui::ViewportCommand::WindowLevel(self.window_level()));
-                    }
+                    stay_on_top(ui);
                 });
+                ui.add_space(4.0);
+                let mut direct = self.config.direct_connect;
+                let (what, them) = match (self.switch_used, self.kat_used) {
+                    (true, true) => ("switch and KAT500 are", "them"),
+                    (false, _) => ("KAT500 is", "it"),
+                    _ => ("switch is", "it"),
+                };
+                let one = if self.switch_used && self.kat_used { "\nOne setting for both windows." } else { "" };
+                if ui
+                    .checkbox(&mut direct, "Direct connect to the K3")
+                    .on_hover_text(format!(
+                        "Ticked: the {what} wired to the K3, and the radio's band changes set {them}.\n\
+                         Unticked: the {what} IP connected only, so this app sets {them} from the \
+                         band table whenever the band changes.{one}",
+                    ))
+                    .changed()
+                {
+                    self.config.direct_connect = direct;
+                    self.config.save();
+                    // Going to IP connected: set the switch / KAT500 for the current band
+                    self.last_band = None;
+                    self.follow_status = "Band follow: waiting for the K3 band".to_string();
+                }
             });
-
         }
 
         ui.add_space(8.0);
@@ -1636,19 +1770,114 @@ impl StationPanel {
             Some(far) => far.view.clone().unwrap_or_default(),
             None => self.view(),
         };
-        let (labels, kat_logging) = {
-            let st = self.state.lock().unwrap();
-            (st.button_labels.clone(), st.kat_log_start.is_some())
-        };
-        let StationView { switch_title, switch_status, vswr, vswr_num, mode, antenna, is_tuning, kat_fault, .. } =
-            view.clone();
+        match device {
+            Device::Switch => self.switch_ui(ui, &view, is_dark, accent_blue),
+            Device::Kat500 => self.kat_ui(ui, &view, is_dark),
+        }
 
         // ---------------------------------------------------------
-        // SECTION 1: WR9R REMOTE ANTENNA SELECTOR
+        // BAND FOLLOW (the table: IP connected only)
         // ---------------------------------------------------------
-        section_frame(ui).show(ui, |ui| {
+        if self.far.is_some() {
+            ui.add_space(8.0);
+            if !view.note.is_empty() {
+                let amber = if is_dark { egui::Color32::from_rgb(229, 169, 59) } else { egui::Color32::from_rgb(180, 83, 9) };
+                ui.label(egui::RichText::new(&view.note).color(crate::widgets::readable(amber)).strong());
+            }
+            ui.label(egui::RichText::new(&view.follow).small().dim());
+        } else if self.has_table(device) {
+            let labels = self.state.lock().unwrap().button_labels.clone();
+            ui.add_space(8.0);
+            section_frame(ui).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(egui::RichText::new("Band Follow (IP connected)").strong());
+                let text = match (self.switch_used, self.kat_used) {
+                    (true, false) => "Click cells to choose each antenna's bands. A band can belong to one antenna only.",
+                    (false, _) => {
+                        "Each row is a group of bands with the KAT500 port and mode they use: click cells to \
+                         choose. A band can belong to one row only."
+                    }
+                    _ => {
+                        "Click cells to choose each antenna's bands and its KAT500 port and mode. \
+                         A band can belong to one antenna only."
+                    }
+                };
+                ui.label(egui::RichText::new(text).small().dim());
+                ui.add_space(6.0);
+                self.band_table(ui, &labels, is_dark, accent_blue);
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(&self.follow_status)
+                        .color(crate::widgets::readable(accent_blue))
+                        .strong(),
+                );
+            });
+        } else if !self.config.direct_connect {
+            // The KAT500's window beside the switch's
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(&self.follow_status)
+                    .color(crate::widgets::readable(accent_blue))
+                    .strong(),
+            );
+            ui.label(egui::RichText::new("The band table is in the Antenna Switch window.").small().dim());
+        }
+    }
+
+    fn switch_address(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("Switch IP:").strong())
+            .on_hover_text(SWITCH_ADDR_HELP);
+        ui.add(egui::TextEdit::singleline(&mut self.switch_ip_input).desired_width(140.0))
+            .on_hover_text(SWITCH_ADDR_HELP);
+        if ui.button("Save").clicked() {
+            let new_sw = self.switch_ip_input.trim().to_string();
+            if !new_sw.is_empty() {
+                self.config.switch_ip = new_sw.clone();
+                let mut st = self.state.lock().unwrap();
+                if st.switch_ip != new_sw {
+                    st.switch_ip = new_sw;
+                    st.switch_reconnect_flag = true;
+                }
+            }
+            self.config.save();
+        }
+    }
+
+    fn kat_address(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("KAT500:").strong())
+            .on_hover_text(KAT_ADDR_HELP);
+        ui.add(egui::TextEdit::singleline(&mut self.kat500_ip_input).desired_width(140.0))
+            .on_hover_text(KAT_ADDR_HELP);
+        ui.label(egui::RichText::new("Port:").strong())
+            .on_hover_text(KAT_ADDR_HELP);
+        ui.add(egui::TextEdit::singleline(&mut self.kat500_port_input).desired_width(40.0))
+            .on_hover_text(KAT_ADDR_HELP);
+        if ui.button("Save").clicked() {
+            let new_kat = self.kat500_ip_input.trim().to_string();
+            let new_port = match self.kat500_port_input.trim().parse::<u16>() {
+                Ok(p) if p > 0 => p,
+                _ => self.config.kat500_port,
+            };
+            self.kat500_port_input = new_port.to_string();
+            if !new_kat.is_empty() {
+                self.config.kat500_ip = new_kat.clone();
+                self.config.kat500_port = new_port;
+                let mut st = self.state.lock().unwrap();
+                if st.kat500_ip != new_kat || st.kat500_port != new_port {
+                    st.kat500_ip = new_kat;
+                    st.kat500_port = new_port;
+                    st.kat_reconnect_flag = true;
+                }
+            }
+            self.config.save();
+        }
+    }
+
+    /// The WR9R switch: its five buttons and what it reports
+    fn switch_ui(&mut self, ui: &mut egui::Ui, view: &StationView, is_dark: bool, accent_blue: egui::Color32) {
+        egui::Frame::group(ui.style()).inner_margin(10.0).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(egui::RichText::new(switch_title).strong());
+            ui.label(egui::RichText::new(&view.switch_title).strong());
             ui.add_space(6.0);
 
             let spacing = ui.spacing().item_spacing.x;
@@ -1664,18 +1893,18 @@ impl StationPanel {
 
             ui.add_space(6.0);
             ui.label(
-                egui::RichText::new(switch_status)
+                egui::RichText::new(&view.switch_status)
                     .color(crate::widgets::readable(accent_blue))
                     .strong(),
             );
         });
+    }
 
-        ui.add_space(8.0);
-
-        // ---------------------------------------------------------
-        // SECTION 2: ELECRAFT KAT500 REMOTE
-        // ---------------------------------------------------------
-        section_frame(ui).show(ui, |ui| {
+    /// The KAT500: mode, port, SWR and TUNE
+    fn kat_ui(&mut self, ui: &mut egui::Ui, view: &StationView, is_dark: bool) {
+        let StationView { vswr, vswr_num, mode, antenna, is_tuning, kat_fault, .. } = view.clone();
+        let kat_logging = self.state.lock().unwrap().kat_log_start.is_some();
+        egui::Frame::group(ui.style()).inner_margin(10.0).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
                 egui::RichText::new(&view.kat_title).strong(),
@@ -1803,40 +2032,6 @@ impl StationPanel {
                 }
             });
         });
-
-        // ---------------------------------------------------------
-        // SECTION 3: BAND FOLLOW TABLE (IP connected only)
-        // ---------------------------------------------------------
-        if self.far.is_some() {
-            ui.add_space(8.0);
-            if !view.note.is_empty() {
-                let amber = if is_dark { egui::Color32::from_rgb(229, 169, 59) } else { egui::Color32::from_rgb(180, 83, 9) };
-                ui.label(egui::RichText::new(&view.note).color(crate::widgets::readable(amber)).strong());
-            }
-            ui.label(egui::RichText::new(&view.follow).small().dim());
-        } else if !self.config.direct_connect {
-            ui.add_space(8.0);
-            section_frame(ui).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(egui::RichText::new("Band Follow (IP connected)").strong());
-                ui.label(
-                    egui::RichText::new(
-                        "Click cells to choose each antenna's bands and its KAT500 port and mode. \
-                         A band can belong to one antenna only.",
-                    )
-                    .small()
-                    .dim(),
-                );
-                ui.add_space(6.0);
-                self.band_table(ui, &labels, is_dark, accent_blue);
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new(&self.follow_status)
-                        .color(crate::widgets::readable(accent_blue))
-                        .strong(),
-                );
-            });
-        }
     }
 
     /// One row per antenna (named like the switch buttons), with the bands that select it,
@@ -1867,10 +2062,11 @@ impl StationPanel {
         for &(name, id) in crate::comms::band_list() {
             cols.push((Col::Band(id), name.trim_end_matches(" M").to_string(), BAND_W));
         }
-        for &(_, n) in KAT_PORTS.iter() {
+        // (nothing but the bands without a KAT500)
+        for &(_, n) in KAT_PORTS.iter().filter(|_| self.kat_used) {
             cols.push((Col::Ant(n), n.to_string(), ANT_W));
         }
-        for &(m, label) in KAT_MODES.iter() {
+        for &(m, label) in KAT_MODES.iter().filter(|_| self.kat_used) {
             cols.push((Col::Mode(m), label.to_string(), MODE_W));
         }
 
@@ -1936,24 +2132,24 @@ impl StationPanel {
         // Group headings over the column groups
         let group_span = |pred: &dyn Fn(Col) -> bool| {
             let idx: Vec<usize> = (0..cols.len()).filter(|&i| pred(cols[i].0)).collect();
-            let first = *idx.first().unwrap();
-            let last = *idx.last().unwrap();
-            egui::Rect::from_min_max(
+            let (first, last) = (*idx.first()?, *idx.last()?);
+            Some(egui::Rect::from_min_max(
                 egui::pos2(xs[first], rect.top()),
                 egui::pos2(xs[last] + cols[last].2, rect.top() + HEAD_H),
-            )
+            ))
         };
         for (title, span) in [
             ("Bands (m)", group_span(&|c| matches!(c, Col::Band(_)))),
             ("KAT500 Ant", group_span(&|c| matches!(c, Col::Ant(_)))),
             ("KAT500 Mode", group_span(&|c| matches!(c, Col::Mode(_)))),
         ] {
+            let Some(span) = span else { continue };
             painter.text(span.center(), egui::Align2::CENTER_CENTER, title, small.clone(), weak_color);
         }
         painter.text(
             egui::pos2(rect.left() + 6.0, rect.top() + HEAD_H * 1.5),
             egui::Align2::LEFT_CENTER,
-            "Antenna",
+            if self.switch_used { "Antenna" } else { "Bands" },
             font.clone(),
             text_color,
         );
@@ -1978,7 +2174,8 @@ impl StationPanel {
         for r in 0..n_rows {
             let top = rows_top + ROW_H * r as f32;
             let ep = ANTENNA_ENDPOINTS[r];
-            let name = labels.get(ep).map(|s| s.as_str()).unwrap_or(ep);
+            let group = format!("Group {}", r + 1);
+            let name = if self.switch_used { labels.get(ep).map(|s| s.as_str()).unwrap_or(ep) } else { &group };
 
             let name_rect =
                 egui::Rect::from_min_size(egui::pos2(rect.left(), top), egui::vec2(NAME_W, ROW_H));
@@ -2150,7 +2347,7 @@ mod tests {
     fn a_remotes_requests() {
         let running = Arc::new(AtomicBool::new(true));
         let mut p = StationPanel::new(running);
-        p.started = true; // (no links)
+        (p.switch_started, p.kat_started) = (true, true); // (no links)
         p.config.direct_connect = true;
         let rx = RigNow { connected: true, tx: false, band: Some(5) };
         let tx = RigNow { tx: true, ..rx };
@@ -2221,6 +2418,95 @@ mod tests {
         far.click(Ask::KatAnt(2));
         assert_eq!(far.at_remote(None, true, true).0, [Ask::KatAnt(2)]);
         assert!(sent(&far).is_empty());
+    }
+
+    /// Either one alone: the other gets nothing, and its queue does not fill
+    #[test]
+    fn one_without_the_other() {
+        let mut p = StationPanel::new(Arc::new(AtomicBool::new(true)));
+        (p.switch_started, p.kat_started) = (true, true); // (no links)
+        p.config.direct_connect = false;
+        p.config.band_plan = vec![SwitchPlan::default(); ANTENNA_ENDPOINTS.len()];
+        p.config.band_plan[1] = SwitchPlan { bands: vec![3, 5], kat_ant: 2, kat_mode: "Bypass".into() };
+        let sent = |p: &StationPanel| {
+            let mut st = p.state.lock().unwrap();
+            let kat = st.kat_tx_queue.len() + st.kat_delayed.len();
+            st.kat_delayed.clear();
+            st.kat_tx_queue.clear();
+            (std::mem::take(&mut st.switch_tx_queue).len(), kat)
+        };
+        // Both: the band, the frequency, the port and the mode, and the last two again later
+        p.follow_band(Some(3), Some(7_100_000));
+        assert_eq!(sent(&p), (1, 6));
+        assert!(p.follow_status.contains("KAT500 ANT 2, BYPASS") && p.has_table(Device::Switch));
+        // The switch alone
+        p.set_used(true, false);
+        p.follow_band(Some(3), Some(7_100_000));
+        assert_eq!(sent(&p), (0, 0), "nothing new, so nothing is sent again");
+        p.follow_band(Some(5), Some(14_100_000));
+        p.freq_pending = Some((14_200, Instant::now() - FREQ_SETTLE));
+        p.follow_freq(Some(14_200_000));
+        assert_eq!(sent(&p), (1, 0));
+        assert!(!p.follow_status.contains("KAT500") && p.has_table(Device::Switch));
+        // The KAT500 alone: set at once for the band it finds
+        p.set_used(false, true);
+        p.follow_band(Some(5), Some(14_100_000));
+        assert_eq!(sent(&p), (0, 6));
+        assert!(p.has_table(Device::Kat500) && !p.has_table(Device::Switch));
+        // Neither, as on a rig without them
+        p.set_used(false, false);
+        p.follow_band(Some(3), Some(7_100_000));
+        assert_eq!(sent(&p), (0, 0));
+        // A remote asks for one that is not there
+        p.set_used(true, false);
+        let rx = RigNow { connected: true, tx: false, band: Some(3) };
+        assert!(p.serve(true, vec![Ask::KatMode(1)], rx, || true).unwrap().note.contains("has none"));
+        assert_eq!(sent(&p), (0, 0));
+    }
+
+    /// Unticked, the KAT500's link closes, stopping a tune, and nothing connects until it is ticked
+    #[test]
+    fn an_unused_link_is_let_go() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cfg = StationConfig {
+            kat500_ip: "127.0.0.1".into(),
+            kat500_port: listener.local_addr().unwrap().port(),
+            ..StationConfig::default()
+        };
+        let state = Arc::new(Mutex::new(SharedState::new(&cfg)));
+        let running = Arc::new(AtomicBool::new(true));
+        spawn_kat500_worker(Arc::clone(&state), Arc::clone(&running));
+        let (sock, _) = listener.accept().unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut rd = BufReader::new(sock);
+        let mut line = String::new();
+        rd.read_line(&mut line).unwrap();
+        assert!(line.starts_with("server::login"));
+        {
+            let mut st = state.lock().unwrap();
+            (st.is_tuning, st.tune_started_at) = (true, Some(Instant::now()));
+            st.kat_used = false;
+        }
+        line.clear();
+        rd.read_line(&mut line).unwrap();
+        assert_eq!(line, "tuner::button::Tune::0\n");
+        line.clear();
+        assert_eq!(rd.read_line(&mut line).unwrap(), 0);
+        listener.set_nonblocking(true).unwrap();
+        thread::sleep(Duration::from_millis(500));
+        assert!(listener.accept().is_err());
+        {
+            let mut st = state.lock().unwrap();
+            assert!(!st.kat_connected && !st.is_tuning && st.kat_conn_status == KAT_UNUSED);
+            st.kat_used = true;
+        }
+        let t = Instant::now();
+        while listener.accept().is_err() {
+            assert!(t.elapsed() < Duration::from_secs(5), "it does not come back");
+            thread::sleep(Duration::from_millis(20));
+        }
+        running.store(false, Ordering::SeqCst);
     }
 
     #[test]

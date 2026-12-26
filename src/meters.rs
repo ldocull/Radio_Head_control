@@ -12,6 +12,8 @@ pub const KX3_FULL_SCALE_W: f32 = 15.0;
 pub const K3_VHF_FULL_SCALE_W: f32 = 12.0;
 /// The KPA500's output while it is in operate, as on its own bar
 pub const AMP_FULL_SCALE_W: f32 = 700.0;
+/// ... and the KPA1500's
+pub const AMP15_FULL_SCALE_W: f32 = 2000.0;
 pub const PEAK_HOLD_TIME: f32 = 1.2;
 pub const DECAY_RATE: f32 = 1.0;
 pub const TX_DEBOUNCE_TIME: f32 = 0.250;
@@ -175,6 +177,9 @@ const CLASSIC_PO_100: [(f32, f32, &str); 5] =
 /// The KPA500 in operate
 const CLASSIC_PO_AMP: [(f32, f32, &str); 5] =
     [(0.0, -0.95, "0"), (100.0, -0.42, "100"), (300.0, 0.12, "300"), (500.0, 0.55, "500"), (700.0, 0.92, "700")];
+/// The KPA1500 in operate
+const CLASSIC_PO_AMP15: [(f32, f32, &str); 5] =
+    [(0.0, -0.95, "0"), (300.0, -0.42, "300"), (900.0, 0.12, "900"), (1500.0, 0.55, "1500"), (2000.0, 0.92, "2k")];
 /// For the KX3, and the K3 on 2 m
 const CLASSIC_PO_10: [(f32, f32, &str); 5] =
     [(0.0, -0.95, "0"), (1.0, -0.42, "1"), (5.0, 0.12, "5"), (10.0, 0.55, "10"), (15.0, 0.92, "15")];
@@ -201,12 +206,14 @@ fn place(scale: &Scale, v: f32) -> f32 {
 
 /// The power scale that suits the radio
 fn po_scale(full_scale_w: f32) -> &'static Scale {
-    if full_scale_w >= AMP_FULL_SCALE_W {
+    if full_scale_w >= AMP15_FULL_SCALE_W {
+        &CLASSIC_PO_AMP15
+    } else if full_scale_w >= AMP_FULL_SCALE_W {
         &CLASSIC_PO_AMP
     } else if full_scale_w > 20.0 { &CLASSIC_PO_100 } else { &CLASSIC_PO_10 }
 }
 
-/// The rated power on a scale, above which it is red: 100 W, 500 W for the KPA500, 10 W for
+/// The rated power on a scale, above which it is red: 100 W, 500 or 1500 W for a KPA, 10 W for
 /// the KX3 and the K3 on 2 m. Always its last figure but one.
 fn rated(scale: &Scale) -> (f32, f32) {
     let r = scale[scale.len() - 2];
@@ -380,12 +387,13 @@ pub fn draw_meter_row_sized(
         // Ticks at quarters of full scale (0-30-60-90-120 W on the K3, 0-5-10-15 W on the KX3)
         let fs = ballistics.full_scale_w;
         let amp = fs >= AMP_FULL_SCALE_W;
-        let step = if amp { 100.0 } else if fs == KX3_FULL_SCALE_W { 5.0 } else { fs / 4.0 };
+        let big = if fs >= AMP15_FULL_SCALE_W { 2.5 } else { 1.0 };
+        let step = if amp { 100.0 * big } else if fs == KX3_FULL_SCALE_W { 5.0 } else { fs / 4.0 };
         let p_labels: Vec<(f32, String)> = (0..)
             .map(|i| i as f32 * step)
             .take_while(|w| *w <= fs + 0.01)
-            // (the amplifier's: a tick every 100 W, every other one with its figure)
-            .map(|w| (w / fs, if amp && w % 200.0 != 100.0 || !amp { format!("{}", w.round() as i32) } else { String::new() }))
+            // (the amplifier's: a tick every 100 or 250 W, every other one with its figure)
+            .map(|w| (w / fs, if amp && w % (200.0 * big) != 100.0 * big || !amp { format!("{}", w.round() as i32) } else { String::new() }))
             .collect();
         let p_ticks: Vec<(f32, &str, bool)> =
             p_labels.iter().map(|(r, t)| (*r, t.as_str(), false)).collect();
@@ -556,6 +564,7 @@ mod tests {
     fn red_starts_at_the_rated_power() {
         assert_eq!(rated(po_scale(K3_FULL_SCALE_W)).0, 100.0);
         assert_eq!(rated(po_scale(AMP_FULL_SCALE_W)).0, 500.0);
+        assert_eq!(rated(po_scale(AMP15_FULL_SCALE_W)).0, 1500.0);
         assert_eq!(rated(po_scale(KX3_FULL_SCALE_W)).0, 10.0);
         assert_eq!(rated(po_scale(K3_VHF_FULL_SCALE_W)).0, 10.0);
     }

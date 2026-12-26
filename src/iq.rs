@@ -1567,6 +1567,24 @@ pub struct IqView {
     image: egui::ColorImage,
     texture: Option<egui::TextureHandle>,
     last_seq: u64,
+    /// Half the width the waterfall's rows are drawn for, Hz (0: none yet)
+    half_span_hz: f64,
+}
+
+/// A waterfall drawn for one span, stretched or shrunk to another with the same middle. Where
+/// the old one has nothing it is black.
+fn rescale(pixels: &mut [egui::Color32], cols: usize, from: f64, to: f64) {
+    let mid = (cols as f64 - 1.0) / 2.0;
+    let source: Vec<Option<usize>> = (0..cols)
+        .map(|c| ((c as f64 - mid) * to / from + mid).round())
+        .map(|c| (c >= 0.0 && c < cols as f64).then_some(c as usize))
+        .collect();
+    for row in pixels.chunks_exact_mut(cols) {
+        let old = row.to_vec();
+        for (px, s) in row.iter_mut().zip(&source) {
+            *px = s.map_or(egui::Color32::BLACK, |s| old[s]);
+        }
+    }
 }
 
 impl Default for IqView {
@@ -1581,6 +1599,7 @@ impl IqView {
             image: egui::ColorImage::new([WF_COLS, WF_ROWS], egui::Color32::BLACK),
             texture: None,
             last_seq: 0,
+            half_span_hz: 0.0,
         }
     }
 
@@ -1589,6 +1608,7 @@ impl IqView {
         self.image = egui::ColorImage::new([WF_COLS, WF_ROWS], egui::Color32::BLACK);
         self.texture = None;
         self.last_seq = 0;
+        self.half_span_hz = 0.0;
     }
 
     /// Level per column across `cols` columns of the display.
@@ -1622,6 +1642,14 @@ impl IqView {
         let wf_rect = egui::Rect::from_min_max(egui::pos2(rect.left(), spec_rect.bottom()), rect.max);
         let level = |db: f32| ((db - (p.ref_db - p.range_db)) / p.range_db).clamp(0.0, 1.0);
 
+        // Another span: what the waterfall shows stays under its frequencies
+        let was = std::mem::replace(&mut self.half_span_hz, p.half_span_hz);
+        if was > 0.0 && was != p.half_span_hz {
+            rescale(&mut self.image.pixels, WF_COLS, was, p.half_span_hz);
+            if let Some(t) = &mut self.texture {
+                t.set(self.image.clone(), egui::TextureOptions::LINEAR);
+            }
+        }
         // New spectrum: add a waterfall row (newest at the top)
         if let Some(s) = spec {
             if s.seq != self.last_seq {
@@ -1757,6 +1785,22 @@ impl IqView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_waterfall_keeps_its_frequencies() {
+        let (k, w) = (egui::Color32::BLACK, egui::Color32::WHITE);
+        // A signal a quarter of the way out from the middle, in both rows
+        let mut px = vec![k; 82];
+        (px[25], px[41 + 25]) = (w, w);
+        rescale(&mut px, 41, 50_000.0, 25_000.0);
+        assert!(px[30] == w && px[41 + 30] == w && px[24] == k, "twice as far out");
+        rescale(&mut px, 41, 25_000.0, 100_000.0);
+        assert!(px[..41].iter().filter(|p| **p == w).count() <= 1 && px[5] == k && px[35] == k);
+        // Nothing was seen out there
+        let mut px = vec![w; 41];
+        rescale(&mut px, 41, 25_000.0, 50_000.0);
+        assert!(px[0] == k && px[40] == k && px[20] == w && px[11] == w);
+    }
 
     #[test]
     fn sizes_and_lookup() {
