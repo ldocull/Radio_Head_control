@@ -32,6 +32,23 @@ pub fn default_serial_port() -> String {
     }
 }
 
+/// Ctrl is held down. Windows sends the wheel to the window under the pointer but the keys to
+/// the one in front (N3FJP, say), so there the key itself is asked.
+#[cfg(windows)]
+pub fn ctrl_is_down() -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetAsyncKeyState(key: i32) -> i16;
+    }
+    const VK_CONTROL: i32 = 0x11;
+    // SAFETY: only reads the state of a key
+    unsafe { GetAsyncKeyState(VK_CONTROL) < 0 }
+}
+#[cfg(not(windows))]
+pub fn ctrl_is_down() -> bool {
+    false // (egui's own word is all there is)
+}
+
 /// Whether a window at (x, y) would have its title bar on a monitor that is there now. The
 /// saved place may be from another PC, a monitor since unplugged, or a minimized window.
 #[cfg(windows)]

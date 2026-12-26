@@ -324,7 +324,9 @@ radio's display flicks into its menu for a moment when you click one.
 - A **cursor line and readout** show the frequency under the mouse: yellow for VFO A and
   the markers, magenta for VFO B. The readout includes the sideband offset (±1.5 kHz for
   USB/LSB/DATA).
-- **SPAN**: 2K, 10K, 50K, 100K, 200K.
+- **SPAN**: 2K, 10K, 50K, 100K, 200K. On an I/Q or RTL-SDR panadapter, **Ctrl + mouse wheel**
+  zooms in and out in finer steps, about the VFO in the middle; on the FT-710's scope it steps
+  through the radio's spans. (Not with the P3's picture.)
 - **MKR**: Marker A, Marker B, QSY, Markers off. While a marker is on, the mouse moves the
   marker instead of the VFO.
 - **SCALE** (left slider, 10–80 dB) and **REF** level (right slider, −170 to +10 dBm).
@@ -789,7 +791,8 @@ near 20.6 MHz from folding onto the display.
   beside the settings file (on Windows the folder the program runs from, next to
   `p3_config.json`; on Linux `~/.config/k3_p3/`), with the time (UTC) and version. Send it
   along with a report. It starts again once it reaches 1 MB.
-- **CW decode**: a ticker of decoded CW, shown in CW and CW-REV only.
+- **CW decode**: a ticker of decoded CW, shown in CW and CW-REV only, over a little more than half
+  the window's width so that the newest text stays in sight.
   Turn it on with the **CW Decode** button. In other modes the line goes, the decoder is
   turned off (no `TB;` polling) and the text is cleared; back in CW the line returns, and
   the decoder comes back on if it was on before.
@@ -939,6 +942,8 @@ as N3FJP's rig interface.
   sends the CW (see **CW messages and keyboard** below).
 - N3FJP relays its DX spots, F-keys pressed in N3FJP send this app's CW messages, and the
   contest serial number follows N3FJP's.
+- **LOG QSO** (at the end of the log line): a click logs the contact in N3FJP, once its lookup of
+  the call is done. **Enter logs** need not be ticked.
 - **Enter logs / Esc clears** (top bar, needs the link): Enter in this window logs the
   contact in N3FJP, as if Enter were pressed there, in any mode, and Esc clears N3FJP's
   entry without logging it. Both are ignored while a text box is being typed in.
