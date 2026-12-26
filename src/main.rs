@@ -69,6 +69,30 @@ const PANADAPTER_SPANS: [(&str, i64, u32, &str); 5] = [
     ("100K", 50_000, 1_000, "#SPN001000;"),
     ("200K", 100_000, 2_000, "#SPN002000;"),
 ];
+/// The narrowest and widest half span that Ctrl + wheel goes to, Hz, and one notch of it
+const ZOOM_MIN_HZ: i64 = 1_000;
+const ZOOM_MAX_HZ: i64 = 100_000;
+const ZOOM_STEP: f64 = 1.25;
+
+/// The half span after `notches` of Ctrl + wheel (up: closer), no wider than half the sample
+/// rate. Next to one of the buttons' spans it is that one.
+fn zoomed(half: i64, notches: i64, rate: Option<i64>) -> i64 {
+    let widest = rate.map_or(ZOOM_MAX_HZ, |r| (r / 2).clamp(ZOOM_MIN_HZ, ZOOM_MAX_HZ));
+    let new = (half as f64 / ZOOM_STEP.powi(notches.clamp(-20, 20) as i32)).round() as i64;
+    let new = PANADAPTER_SPANS
+        .iter()
+        .map(|s| s.1)
+        .find(|&s| (new - s).abs() as f64 <= s as f64 * 0.08 && (new < half) == (s < half) && s != half)
+        .unwrap_or(new);
+    new.clamp(ZOOM_MIN_HZ, widest)
+}
+
+/// A span's width as the SPAN row writes it: "37K", "3.2K"
+fn span_text(half: i64) -> String {
+    let k = 2.0 * half as f64 / 1_000.0;
+    if k < 9.95 && k.fract() > 0.05 { format!("{:.1}K", k) } else { format!("{:.0}K", k) }
+}
+
 const PANADAPTER_VFO_TUNE_CORRECTION_HZ: i64 = 0;
 
 /// Where a VFO's receive passband sits relative to its dial frequency, in Hz (low, high).
@@ -533,6 +557,8 @@ struct ElecraftP3App {
     available_ports: Vec<String>,
     available_cameras: Vec<u32>,
     span_hz: i64,
+    /// The FT-710 was last told another span by Ctrl + wheel
+    scope_zoom_at: Option<Instant>,
     active_span_label: String,
     // I/Q panadapter (sound card): capture / FFT worker, waterfall, input names for Setup
     iq: iq::IqMonitor,
@@ -868,6 +894,7 @@ impl ElecraftP3App {
             available_ports,
             available_cameras,
             span_hz: 50_000,
+            scope_zoom_at: None,
             active_span_label: "100K".to_string(),
             iq,
             link,
@@ -2566,11 +2593,40 @@ impl ElecraftP3App {
         )
     }
 
-    /// Show `half_span` (one of PANADAPTER_SPANS) on the I/Q display.
+    /// The whole width of the I/Q spectrum, Hz: ours, or the base's
+    fn iq_rate(&self) -> Option<i64> {
+        if self.config.remote_on {
+            self.link.info().map(|i| i.pan_rate as i64).filter(|&r| r > 0)
+        } else {
+            self.iq.spectrum().map(|s| s.rate as i64)
+        }
+    }
+
+    /// Show `half_span` on the I/Q display: one of PANADAPTER_SPANS, or one between them.
     fn set_iq_span(&mut self, half_span: i64) {
-        if let Some((label, half, _, _)) = PANADAPTER_SPANS.iter().find(|s| s.1 == half_span) {
-            self.span_hz = *half;
-            self.active_span_label = label.to_string();
+        self.span_hz = half_span.clamp(ZOOM_MIN_HZ, ZOOM_MAX_HZ);
+        let named = PANADAPTER_SPANS.iter().find(|s| s.1 == self.span_hz);
+        self.active_span_label = named.map_or(String::new(), |s| s.0.to_string());
+    }
+
+    /// Ctrl + wheel over the panadapter: closer or wider about the VFO in its middle. The
+    /// FT-710's scope has spans of its own: one step of those. Not for the P3's picture.
+    fn zoom(&mut self, notches: i64) {
+        if !self.config.iq_active() || notches == 0 {
+            return;
+        }
+        if self.config.iq_source != IqSource::Scope {
+            self.set_iq_span(zoomed(self.span_hz, notches, self.iq_rate()));
+            self.config.iq_span_hz = self.span_hz; // (saved with the next save, and at the end)
+        } else if self.scope_zoom_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(250)) {
+            // (the radio takes a moment to change, and the display follows what it sends)
+            let now = ft710::SPANS.iter().position(|s| s.1 == 2 * self.span_hz);
+            let Some(i) = now else { return };
+            let to = i as i64 - notches.signum();
+            if let Some((_, _, n)) = usize::try_from(to).ok().and_then(|i| ft710::SPANS.get(i)) {
+                self.send_cat(&format!("~SS05{}0000;", n));
+                self.scope_zoom_at = Some(Instant::now());
+            }
         }
     }
 
@@ -6667,6 +6723,9 @@ const N3_SERIAL_SENT_BOX: &str = "TXTENTRYSERIALNOS";
 const CW_BAR_SCALE: f32 = 1.625;
 /// The CW decode line's text and buttons, relative to egui's normal size.
 const CW_DECODE_SCALE: f32 = 1.3;
+/// The decoded text gets this share of the room there is (Larry: he kept clearing it to have the
+/// new text before his eyes)
+const CW_DECODE_WIDTH: f32 = 0.6;
 
 /// The rotator compass: 30% taller than the VFO cards plus the row under them (it hangs
 /// over the menu row, and the spectrum starts below it).
@@ -8888,9 +8947,10 @@ impl eframe::App for ElecraftP3App {
                     let frame_h_margin = 8.0; // 8.0 left + 8.0 right = 16.0 total
 
                     // Account for the Clear button, spacing before it, and the frame's left/right inner margins
-                    let ticker_width =
-                        (ui.available_width() - clear_btn_width - spacing - (frame_h_margin * 2.0))
-                            .max(100.0);
+                    // (not the whole width: the newest text, at its right end, is to stay in sight)
+                    let ticker_width = ((ui.available_width() - clear_btn_width - spacing - (frame_h_margin * 2.0))
+                        * CW_DECODE_WIDTH)
+                        .max(100.0);
 
                     let ticker_bg = if self.config.dark_mode {
                         egui::Color32::from_rgb(16, 18, 22)
@@ -9103,11 +9163,7 @@ impl eframe::App for ElecraftP3App {
                 ui.separator();
 
                 // Row 2: Span Controls
-                let iq_rate = if self.config.remote_on {
-                    self.link.info().map(|i| i.pan_rate as i64).filter(|&r| r > 0)
-                } else {
-                    self.iq.spectrum().map(|s| s.rate as i64)
-                };
+                let iq_rate = self.iq_rate();
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("SPAN:").strong());
                     let scope = self.config.iq_active() && self.config.iq_source == IqSource::Scope;
@@ -9165,6 +9221,12 @@ impl eframe::App for ElecraftP3App {
                                 self.send_cat(cat);
                             }
                         }
+                    }
+                    if self.config.iq_active() && !scope && self.active_span_label.is_empty() {
+                        // Between the buttons, by Ctrl + wheel
+                        let _ = ui
+                            .selectable_label(true, format!(" {} ", span_text(self.span_hz)))
+                            .on_hover_text("Ctrl + mouse wheel over the panadapter zooms in and out");
                     }
                     if self.config.iq_active() && !scope && !self.config.remote_on {
                         ui.separator();
@@ -9734,7 +9796,12 @@ impl eframe::App for ElecraftP3App {
                     }
                 }
 
-                if response.hovered() && !self.mouse_target_locked() {
+                if response.hovered() && (ctx.input(|i| i.modifiers.command) || platform::ctrl_is_down()) {
+                    // (no tuning with Ctrl down, and no zoom under a drag)
+                    if self.drag_anchor.is_none() {
+                        self.zoom(wheel_notches(ctx));
+                    }
+                } else if response.hovered() && !self.mouse_target_locked() {
                     let scroll_y = ctx.input(|i| i.raw_scroll_delta.y);
                     match (self.tune_target, scroll_y > 0.0, scroll_y < 0.0) {
                         (TuneTarget::A, true, _) => self.send_cat("UP3;FA;"),
@@ -10020,6 +10087,36 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| Ok(Box::new(ElecraftP3App::new(cc, config)))),
     )
+}
+
+#[cfg(test)]
+mod zoom_tests {
+    use super::*;
+
+    #[test]
+    fn ctrl_wheel_zooms() {
+        // In from 100K: finer than the buttons, but it stops at each of them on the way
+        let mut h = 50_000;
+        let mut seen = vec![h];
+        while h > ZOOM_MIN_HZ {
+            let n = zoomed(h, 1, None);
+            assert!(n < h, "{h} -> {n}");
+            h = n;
+            seen.push(h);
+        }
+        assert!(seen.contains(&25_000) && seen.contains(&5_000) && seen.len() > 14, "{seen:?}");
+        assert_eq!(zoomed(ZOOM_MIN_HZ, 1, None), ZOOM_MIN_HZ);
+        // ... and out, no further than there is spectrum
+        while h < 24_000 {
+            let n = zoomed(h, -1, Some(48_000));
+            assert!(n > h, "{h} -> {n}");
+            h = n;
+        }
+        assert_eq!(h, 24_000);
+        assert_eq!(zoomed(90_000, -5, Some(1_024_000)), 100_000);
+        assert!(zoomed(50_000, 3, None) < zoomed(50_000, 1, None));
+        assert_eq!((span_text(18_500), span_text(1_600), span_text(1_000)), ("37K".into(), "3.2K".into(), "2K".into()));
+    }
 }
 
 #[cfg(test)]

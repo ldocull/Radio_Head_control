@@ -66,10 +66,17 @@ const EXCH: usize = 3;
 const EXCH_N: usize = 3;
 /// Room kept at the end of the line for the call's bearing / distance / continent.
 const LOOKUP_W: f32 = 200.0;
+/// The LOG QSO button at the end of the boxes
+const LOG_W: f32 = 84.0;
+/// In a window as narrow as Larry's smallest these give up what the button needs
+const NARROW: [(&str, f32); 3] = [("NAME", 70.0), ("COUNTY", 60.0), ("COUNTRY", 80.0)];
+const NARROW_LOOKUP_W: f32 = 182.0;
 const N: usize = FIELDS.len();
 
 /// After a new call, wait this long for N3FJP's lookup before logging on Enter.
 const LOOKUP_WAIT: Duration = Duration::from_millis(500);
+/// Two clicks on LOG QSO closer than this are one
+const LOG_AGAIN: Duration = Duration::from_millis(1500);
 /// Read every box again this long after a clear or a logged QSO, in case N3FJP did not
 /// report each box it emptied.
 const RESYNC_DELAY: Duration = Duration::from_millis(400);
@@ -100,6 +107,10 @@ pub struct LogLine {
     edited: [Option<Instant>; N],
     /// The call N3FJP last looked up (or was given with its lookup already run).
     tabbed_call: String,
+    /// When N3FJP was last asked from here to look a call up
+    tabbed_at: Option<Instant>,
+    /// LOG QSO was clicked: a second click of the same is not another contact
+    log_clicked: Option<Instant>,
     pending_enter: Option<Instant>,
     resync_at: Option<Instant>,
     was_connected: bool,
@@ -122,6 +133,12 @@ fn power_step(wish: &str, now: &str, auto: Option<&str>) -> Option<bool> {
     } else {
         Some(true)
     }
+}
+
+/// A box's width; in a narrow window some give way
+fn width_of(f: &Field, narrow: bool) -> f32 {
+    let less = NARROW.iter().find(|n| narrow && n.0 == f.label);
+    less.map_or(f.width, |n| n.1) * SCALE
 }
 
 fn field_id(i: usize) -> egui::Id {
@@ -200,6 +217,22 @@ impl LogLine {
             ev.logging = true;
         }
         self.focus_to = Some(CALL);
+    }
+
+    /// The LOG QSO button. The click took the cursor out of CALL, which has just sent the call
+    /// to be looked up: that comes first, as for Enter.
+    fn click_log(&mut self, n3: &N3fjpLink, ev: &mut LineEvents) {
+        if self.pending_enter.is_some() || self.log_clicked.is_some_and(|t| t.elapsed() < LOG_AGAIN) {
+            return;
+        }
+        self.log_clicked = Some(Instant::now());
+        match self.tabbed_at.filter(|t| t.elapsed() < LOOKUP_WAIT) {
+            Some(t) if self.vals[CALL].trim() == self.tabbed_call => {
+                self.pending_enter = Some(t + LOOKUP_WAIT);
+                self.focus_to = Some(CALL);
+            }
+            _ => self.enter(n3, ev),
+        }
     }
 
     fn clear(&mut self, n3: &N3fjpLink, ev: &mut LineEvents) {
@@ -297,7 +330,13 @@ impl LogLine {
         let body = egui::TextStyle::Body.resolve(ui.style()).size * SCALE;
         // Centred like the rows above it; wraps on a window too narrow for it
         let gap = 4.0 * SCALE;
-        let line_w = FIELDS.iter().map(|f| f.width * SCALE + gap).sum::<f32>() + 8.0 + LOOKUP_W;
+        let line_w = |narrow: bool| {
+            FIELDS.iter().map(|f| width_of(f, narrow) + gap).sum::<f32>()
+                + LOG_W + gap + 8.0 + if narrow { NARROW_LOOKUP_W } else { LOOKUP_W }
+        };
+        let narrow = ui.available_width() < line_w(false);
+        let lookup_w = if narrow { NARROW_LOOKUP_W } else { LOOKUP_W };
+        let line_w = line_w(narrow);
         let pad = ((ui.available_width() - line_w) / 2.0).max(0.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
@@ -308,7 +347,7 @@ impl LogLine {
             ui.add_space(pad);
             for i in 0..N {
                 let f = &FIELDS[i];
-                let width = f.width * SCALE;
+                let width = width_of(f, narrow);
                 ui.vertical(|ui| {
                     ui.set_width(width);
                     if (EXCH..EXCH + EXCH_N).contains(&i) {
@@ -399,17 +438,29 @@ impl LogLine {
                             if !call.is_empty() && call != self.tabbed_call {
                                 n3.call_tab();
                                 self.tabbed_call = call;
+                                self.tabbed_at = Some(Instant::now());
                             }
                         }
                     }
                 });
             }
 
-            // N3FJP's lookup for the call: bearing, distance, continent
             let call = self.vals[CALL].trim().to_string();
+            let button = egui::Button::new(egui::RichText::new("LOG QSO").size(body).strong())
+                .min_size(egui::vec2(LOG_W, 40.0))
+                .stroke(egui::Stroke::new(1.0_f32, edge));
+            let r = ui.add_enabled(connected && !call.is_empty() && self.pending_enter.is_none(), button);
+            let r = r
+                .on_hover_text("Logs the contact in N3FJP. (\"Enter logs\" need not be ticked)")
+                .on_disabled_hover_text(if connected { "No call to log" } else { "Needs the N3FJP link (Setup)" });
+            if r.clicked() {
+                self.click_log(n3, &mut ev);
+            }
+
+            // N3FJP's lookup for the call: bearing, distance, continent
             ui.add_space(8.0);
-            ui.allocate_ui(egui::vec2(LOOKUP_W, 0.0), |ui| {
-            ui.set_width(LOOKUP_W);
+            ui.allocate_ui(egui::vec2(lookup_w, 0.0), |ui| {
+            ui.set_width(lookup_w);
             if !call.is_empty() {
                 let lookup = n3.lookup().filter(|l| l.call == call);
                 let cont = lookup
