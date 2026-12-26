@@ -24,8 +24,8 @@ const FFT: usize = 4096;
 /// Spectra (waterfall rows) a second
 const ROWS_PER_S: usize = 40;
 /// The times the wheel goes through, seconds; the last is what is kept
-pub const SECONDS: [f32; 6] = [0.1, 0.5, 1.0, 3.0, 5.0, 10.0];
-const KEEP_S: usize = 10;
+pub const SECONDS: [f32; 7] = [0.1, 0.5, 1.0, 3.0, 5.0, 10.0, 20.0];
+const KEEP_S: usize = 20;
 const IMAGE_W: usize = 360;
 
 /// What to show, from the radio's state
@@ -289,11 +289,10 @@ impl Scope {
         p.rect_filled(rect, 6.0, egui::Color32::from_rgb(14, 16, 20));
         let inner = rect.shrink(8.0);
         let head = 18.0;
-        let left = egui::Rect::from_min_max(
-            inner.min + egui::vec2(0.0, head),
-            egui::pos2(inner.left() + inner.width() * 0.42, inner.bottom()),
-        );
-        let right = egui::Rect::from_min_max(egui::pos2(left.right() + 14.0, left.top()), inner.max);
+        // Half each, parted in the middle of the window
+        let middle = ui.ctx().screen_rect().center().x.clamp(inner.left() + 60.0, inner.right() - 60.0);
+        let left = egui::Rect::from_min_max(inner.min + egui::vec2(0.0, head), egui::pos2(middle - 7.0, inner.bottom()));
+        let right = egui::Rect::from_min_max(egui::pos2(middle + 7.0, left.top()), inner.max);
         let label = |x: f32, align: egui::Align2, t: String, c: egui::Color32| {
             p.text(egui::pos2(x, inner.top()), align, t, font.clone(), c);
         };
@@ -386,7 +385,7 @@ impl Scope {
 
         // ---- the sound
         let mid = right.center().y;
-        let parts = if secs < 1.0 { 5 } else { (secs as usize).max(2) };
+        let parts = if secs < 1.0 { 5 } else { if secs > 10.0 { secs as usize / 2 } else { (secs as usize).max(2) } };
         for i in 0..=parts {
             let x = right.left() + right.width() * i as f32 / parts as f32;
             p.vline(x, right.y_range(), egui::Stroke::new(1.0_f32, grid));
@@ -479,12 +478,12 @@ mod tests {
         let lit = s.rows.iter().take(38).filter(|r| r[k] > -16.0).count();
         assert!((10..=28).contains(&lit), "{} of 38 rows", lit);
         // It keeps no more than it shows
-        for _ in 0..12 {
+        for _ in 0..KEEP_S + 2 {
             s.push(&vec![0.0; 48_000], 48_000);
         }
         assert!(s.rows.len() == KEEP_S * ROWS_PER_S && s.wave.len() <= 12_000 * KEEP_S + 1000);
         // The scale has come down, but not to nothing
-        assert!(s.full < 0.1 && s.full >= 0.001 && s.trace(10.0, 700).iter().all(|c| c.is_some()));
+        assert!(s.full < 0.1 && s.full >= 0.001 && s.trace(20.0, 700).iter().all(|c| c.is_some()));
     }
 
     #[test]

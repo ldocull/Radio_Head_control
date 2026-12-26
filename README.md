@@ -358,7 +358,7 @@ Each panadapter setting remembers its own deck choice.
   CW it closes in on the filter and marks your pitch, so you see how close a station is to zero beat
   and what else is in there.
 - On the right the sound itself over the last seconds: the keying in CW, the modulation otherwise.
-  The mouse wheel goes from 10 seconds down to a tenth, where single cycles show.
+  The mouse wheel goes from 20 seconds down to a tenth, where single cycles show.
 - It is what you hear, after the radio's filter, noise reduction and AGC. It holds while you
   transmit. It needs **Sound from the radio** in Setup; at a laptop it uses the sound of the link.
 

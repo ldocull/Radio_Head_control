@@ -5240,7 +5240,7 @@ impl ElecraftP3App {
         let r = ui.allocate_rect(rect, egui::Sense::hover());
         let corner = egui::Rect::from_min_size(rect.right_top() - egui::vec2(100.0, 0.0), egui::vec2(100.0, 26.0));
         ui.interact(corner, ui.id().with("audio_secs"), egui::Sense::hover())
-            .on_hover_text("Mouse wheel over this deck: more or less time, from 10 seconds down to a tenth");
+            .on_hover_text("Mouse wheel over this deck: more or less time, from 20 seconds down to a tenth");
         let notches = if r.hovered() { wheel_notches(ctx) } else { 0 };
         if notches != 0 {
             let now = scope::SECONDS.iter().position(|&s| s == self.config.audio_secs).unwrap_or(3) as i64;
