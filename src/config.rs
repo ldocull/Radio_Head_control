@@ -174,6 +174,21 @@ pub struct AppConfig {
     pub atu_window_px: Option<[f32; 2]>,
     #[serde(default)]
     pub atu_on_top: bool,
+    /// WR9R antenna switch and Elecraft KAT500, over the network (station.rs; their addresses
+    /// and the band table are in station_config.json): this rig has it, kept per rig. The
+    /// place and "Stay on top" of their windows.
+    #[serde(default)]
+    pub switch_used: bool,
+    #[serde(default)]
+    pub switch_window_px: Option<[f32; 2]>,
+    #[serde(default)]
+    pub switch_on_top: bool,
+    #[serde(default)]
+    pub kat_used: bool,
+    #[serde(default)]
+    pub kat_window_px: Option<[f32; 2]>,
+    #[serde(default)]
+    pub kat_on_top: bool,
     /// Where the KPA500 window was last, in the screen's pixels
     #[serde(default)]
     pub kpa_window_px: Option<[f32; 2]>,
@@ -625,6 +640,12 @@ impl Default for AppConfig {
             atu_address: None,
             atu_window_px: None,
             atu_on_top: false,
+            switch_used: false,
+            switch_window_px: None,
+            switch_on_top: false,
+            kat_used: false,
+            kat_window_px: None,
+            kat_on_top: false,
             kpa_window_px: None,
             kpa_on_top: false,
             kpa_power_before: Vec::new(),
@@ -790,12 +811,12 @@ pub struct Rig {
 
 /// The settings a rig keeps, with everything that starts "iq_", "rtl_" or "remote_". The rest (window,
 /// logger, spots, CW messages, rotator, amplifier, ...) is the same for every rig.
-const RIG_SETTINGS: [&str; 27] = [
+const RIG_SETTINGS: [&str; 29] = [
     "radio", "comm_port", "comm_rate", "cat_link", "rigctld_host", "rigctld_port", "video_source",
     "p3_present", "p3_deck", "bare_deck", "show_meters", "mic_line_in", "two_speakers", "has_2m",
     "scope_avg", "classic_meter", "cw_audio_in", "radio_sound_out", "kpa_port", "kpa_rate",
     "pc_speaker", "kpa_used", "gpa_used", "atu_used", "app_sound_to", "app_sound_from",
-    "app_on_mic",
+    "app_on_mic", "switch_used", "kat_used",
 ];
 
 /// What goes with a make of radio: its COM port and the way its spectrum is shown.
@@ -966,6 +987,8 @@ impl AppConfig {
         all.insert("kpa_used".into(), false.into());
         all.insert("gpa_used".into(), false.into());
         all.insert("atu_used".into(), false.into());
+        all.insert("switch_used".into(), false.into());
+        all.insert("kat_used".into(), false.into());
         all.insert("remote_spectrum".into(), default_remote_spectrum().into());
         all.insert("remote_sound_rate".into(), 0.into());
         all.extend(self.rigs[i].settings.clone());
@@ -1232,18 +1255,42 @@ impl AppConfig {
         std::time::Duration::from_secs(u64::from(self.spots_max_age_min.max(1)) * 60)
     }
 
+    /// Settings from before the antenna switch and KAT500 had their checkboxes: every rig had
+    /// the Antennas button, so with its settings file there both are ticked for all of them.
+    fn split_antennas(&mut self, data: &str, station: Option<&str>) {
+        let older = |v: &serde_json::Value| v.get("switch_used").is_none();
+        if !serde_json::from_str::<serde_json::Value>(data).map_or(true, |v| older(&v)) {
+            return;
+        }
+        let had = station.is_some();
+        (self.switch_used, self.kat_used) = (had, had);
+        for r in &mut self.rigs {
+            for key in ["switch_used", "kat_used"] {
+                r.settings.entry(key).or_insert(had.into());
+            }
+        }
+        let on_top = station
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            .is_some_and(|v| v.get("stay_on_top") == Some(&true.into()));
+        (self.switch_on_top, self.kat_on_top) = (on_top, on_top);
+    }
+
     pub fn load() -> Self {
         let path = crate::platform::config_read_path(CONFIG_FILE);
+        let station = fs::read_to_string(crate::platform::config_read_path(crate::station::CONFIG_FILE)).ok();
         if path.exists() {
             if let Ok(data) = fs::read_to_string(&path) {
-                if let Some(cfg) = Self::read(&data) {
+                if let Some(mut cfg) = Self::read(&data) {
+                    cfg.split_antennas(&data, station.as_deref());
                     return cfg;
                 }
                 // (the next save would write over it)
                 let _ = fs::copy(&path, path.with_extension("json.bad"));
             }
         }
-        Self::default()
+        let mut cfg = Self::default();
+        cfg.split_antennas("", station.as_deref());
+        cfg
     }
 
     /// Settings from a file's text. One that is missing there, as from an older version, gets
@@ -1294,6 +1341,36 @@ mod tests {
         settings.remove("kpa_port");
         c.rigs = vec![Rig { name: "old".into(), settings }];
         assert!(c.use_rig(0) && c.kpa_port.is_empty());
+    }
+
+    /// Nobody loses the Antennas button by the update, and nobody without the gear gets two
+    #[test]
+    fn older_settings_keep_the_antennas() {
+        let mut c = AppConfig { kpa_used: true, ..AppConfig::default() };
+        c.save_rig_as("K3");
+        c.save_rig_as("KX3");
+        let mut v = serde_json::to_value(&c).unwrap();
+        for key in ["switch_used", "kat_used", "switch_window_px", "switch_on_top", "kat_window_px", "kat_on_top"] {
+            v.as_object_mut().unwrap().remove(key);
+            for r in v["rigs"].as_array_mut().unwrap() {
+                r["settings"].as_object_mut().unwrap().remove(key);
+            }
+        }
+        let old = v.to_string();
+        let mut had = AppConfig::read(&old).unwrap();
+        had.split_antennas(&old, Some(r#"{"switch_ip":"a","kat500_ip":"b","stay_on_top":true}"#));
+        assert!(had.switch_used && had.kat_used && had.switch_on_top && had.kat_on_top && had.kpa_used);
+        assert!(had.use_rig(0) && had.switch_used && had.kat_used);
+        let mut none = AppConfig::read(&old).unwrap();
+        none.split_antennas(&old, None);
+        assert!(!none.switch_used && !none.kat_used && none.use_rig(0) && !none.switch_used);
+        // From then on they are the user's, one by one and per rig
+        had.kat_used = false;
+        let new = serde_json::to_string(&had).unwrap();
+        let mut again = AppConfig::read(&new).unwrap();
+        again.split_antennas(&new, Some("{}"));
+        assert!(again.switch_used && !again.kat_used && again.switch_on_top);
+        assert!(again.use_rig(1) && again.kat_used && again.use_rig(0) && !again.kat_used);
     }
 
     /// The tuner goes with the rig it was ticked for; its address is the same for all

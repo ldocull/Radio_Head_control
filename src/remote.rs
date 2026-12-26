@@ -157,6 +157,11 @@ pub struct BaseInfo {
     pub wsjtx_problem: String,
     /// The KAT500 is tuning for the remote, and the base watches over it
     pub kat_tune: bool,
+    /// The rig in use there has no antenna switch, or no KAT500 (an older base does not say)
+    #[serde(default)]
+    pub no_switch: bool,
+    #[serde(default)]
+    pub no_kat: bool,
     /// Where the base's N3FJP is
     #[serde(skip)]
     pub logger: (String, u16),
@@ -179,7 +184,7 @@ pub struct Wants {
     pub passband: bool,
     pub cw_decode: bool,
     pub sound: bool,
-    /// The station window (antenna switch, KAT500)
+    /// The antenna switch's or the KAT500's window
     pub station: bool,
     /// Half the span shown, Hz, and whether it is centred on VFO B
     pub half_span: i64,

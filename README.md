@@ -38,8 +38,8 @@ Every way, it also has:
 - a lightning warning from NOAA's GOES lightning data
 - a **Xiegu GPA100** amplifier and an **ATU-100** tuner (with the
   [ESP32 module](https://github.com/ldocull/atu100-esp32)) that follow the radio over Bluetooth
-- a pop-out window for the WR9R antenna switch and KAT500 tuner, and one for the Elecraft
-  KPA500 amplifier, with the radio's drive held to a limit
+- a window each for the **WR9R antenna switch**, the Elecraft **KAT500** tuner and the Elecraft
+  **KPA500** amplifier, with the radio's drive held to a limit; tick only the ones you have
 - [remote operation](#remote-the-radio-at-another-pc) from a laptop on your home network, with
   sound, voice, CW and digital modes
 - an **App Audio Interface**: WSJT-X, VARA and the like keep one sound setting for every radio
@@ -552,8 +552,8 @@ VARA and the like running on the laptop.**
 - **Spectrum** (laptop's Setup): all the pictures the base makes, 8 or 2 a second, or Off, to
   spare a slow network (each picture is up to 4 kB). With Off the deck shows instead; the sound
   is the same in every case.
-- **Antennas:** the window on the laptop shows the base's antenna switch and KAT500, and needs no
-  addresses. A click there is a request: the base carries it out while the radio is receiving,
+- **Antennas** and **KAT500:** the laptop has the buttons the base's rig has. The windows show the
+  base's antenna switch and KAT500, and need no addresses. A click there is a request: the base carries it out while the radio is receiving,
   after a band change has settled (2 seconds), and the button lights when the switch or KAT500
   reports it. It holds until the next band change; then the K3 (direct connect) or the base's
   band table has its say again. The KAT500 itself remembers its port and mode for each band.
@@ -762,8 +762,8 @@ near 20.6 MHz from folding onto the display.
   scales go to 700 W and show the amplifier's output, and the SWR scales its SWR. **OFF** puts the
   amplifier in standby and switches it off once nothing is transmitted; **ON** switches it on
   again (its rear switch has to be on).
-- **Gather windows** (Setup, beside Apply & Save): brings this window, Antennas, the
-  KPA500 and tuner windows to the top left of the main screen, for one lost on a screen no longer there.
+- **Gather windows** (Setup, beside Apply & Save): brings this window and those of the antenna
+  switch, KAT500, KPA500 and ATU-100 to the top left of the main screen, for one lost on a screen no longer there.
 - **App Audio Interface** (shack PC's Setup, under Radio and video, per rig): WSJT-X, VARA,
   fldigi and the like stay on one virtual audio cable whatever radio is in use, and Radio
   Head carries the sound to and from that radio.
@@ -806,16 +806,22 @@ near 20.6 MHz from folding onto the display.
     speed (8 to 50 WPM, shown beside the button), prints nothing on plain noise, and does not
     listen while the radio transmits. Text comes about two characters behind the sound.
     WSJT-X can use the same input at the same time.
-- **Antennas**: opens the station window, with the WR9R antenna selector (5 antennas) and
-  the KAT500 tuner remote. **Stay on top** keeps the window above other windows.
+- **Antennas** and **KAT500**: the WR9R antenna selector (5 antennas) and the KAT500 tuner remote,
+  each in its own window. Tick **Use with this rig** in Setup, under **Antenna switch: WR9R** and
+  **Tuner: Elecraft KAT500**, for each one you have (kept per saved rig). Unticked, there is no
+  button for it and no connection to it. Coming from version 2.4.1 or earlier, both are ticked
+  for every rig if there is a `station_config.json`.
+  - Each window opens where it was last, unless that screen is gone, and has its own
+    **Stay on top**.
   - **Switch IP**, then **Save**: the switch's address or host name (e.g.
     `wr9r-switch-bbcc.local`). The app holds a TCP link to the switch's control channel
     (port 3628, switch firmware 2.1 or later). The switch reports every change at once,
     whoever made it (front panel, web page, K3 band input), so the buttons, names and
     the status line follow it with no polling. Button names come from the switch.
   - **Direct connect to the K3** (ticked by default): the switch and KAT500 are wired to
-    the K3 and follow its band on their own.
-  - Unticked (IP connected only), a band table appears: one row per antenna, named like
+    the K3 and follow its band on their own. It is one setting for both, shown in each window.
+  - Unticked (IP connected only), a band table appears in the Antennas window (with no
+    antenna switch, in the KAT500's, each row a group of bands): one row per antenna, named like
     the switch buttons. Click cells to pick each antenna's bands (160–6 m, one antenna
     per band) and the KAT500 antenna (1–3) and mode (AUTO / MAN / BYPASS) to use with
     it. When the K3's band (VFO A) changes, the app selects that antenna and sets the
@@ -828,7 +834,7 @@ near 20.6 MHz from folding onto the display.
     [KAT500 Server](https://github.com/ldocull/KAT500_Server) instead, the KAT500 switches
     band and recalls its tuning memory for the frequency at once, with no RF.
   - **KAT500** IP and **Port**, then **Save**: port 4627 (the default) for Elecraft's
-    KAT500 remote server, 4628 for KAT500 Server. The KAT500 section's title shows which
+    KAT500 remote server, 4628 for KAT500 Server. The title above its buttons shows which
     one is connected. With KAT500 Server, a KAT500 fault shows in red, and the status
     line says if the tuner is not answering.
   - **Log KAT500 traffic** writes every line sent and received to `kat500_log.txt`, next
@@ -1139,9 +1145,9 @@ the folder it was started from is still read the first time, then saved to the n
 
 | File | What it stores |
 |---|---|
-| `p3_config.json` | The saved rigs, radio, COM port, baud rate, panadapter choice, video source, I/Q input, sound input for CW decode, rate and calibration (swap, offset per mode, gain / phase, learned image correction), FT-710 scope averaging, RTL-SDR (rtl_tcp address, auto-start and path, IF frequency, direct sampling, AGC, swap, offset per mode), I/Q span and levels, deck choice, last mic / speaker setting sent, window size and position, theme, sliders, Hamlib and N3FJP settings, spot feeds and filters (including the DX cluster password, in plain text), CW messages and serial number, lightning grid square and radius |
+| `p3_config.json` | The saved rigs, radio, COM port, baud rate, panadapter choice, video source, I/Q input, sound input for CW decode, rate and calibration (swap, offset per mode, gain / phase, learned image correction), FT-710 scope averaging, RTL-SDR (rtl_tcp address, auto-start and path, IF frequency, direct sampling, AGC, swap, offset per mode), I/Q span and levels, deck choice, last mic / speaker setting sent, window size and position, theme, sliders, Hamlib and N3FJP settings, spot feeds and filters (including the DX cluster password, in plain text), CW messages and serial number, lightning grid square and radius, which amplifiers, tuners and antenna switch each rig has, and where their windows were |
 | `dx_spots.json` | The newest 100 DX spots, restored at the next start |
-| `station_config.json` | IP addresses of the antenna switch and the KAT500, direct connect, the band table, stay on top |
+| `station_config.json` | IP addresses of the antenna switch and the KAT500, direct connect, the band table |
 
 They are personal to your station, so they are left out of the repo by `.gitignore`.
 
@@ -1170,7 +1176,7 @@ src/
   lcd.rs        K3-style LCD display
   meters.rs     Analog S / power / SWR meters and peak hold
   widgets.rs    VFO cards and buttons
-  station.rs    Antenna switch and KAT500 pop-out window
+  station.rs    Antenna switch and KAT500, each with its window
   amp.rs        Xiegu GPA100 amplifier over Bluetooth LE (from gpa100_server)
   atu.rs        ATU-100 tuner over Bluetooth LE (the link gpa100_server has)
   civ.rs        CI-V framing for the GPA100 and ATU-100 (IC-705 emulation, from gpa100_server)

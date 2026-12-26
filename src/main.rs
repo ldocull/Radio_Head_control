@@ -569,6 +569,8 @@ struct ElecraftP3App {
     lock_b: bool,
     // WR9R antenna switch + KAT500 tuner pop-out window
     station: station::StationPanel,
+    // At a remote: whether the base has the antenna switch and the KAT500, as it last said
+    base_station: (bool, bool),
     // Xiegu GPA100 amplifier over Bluetooth (AMP button; set up in Setup)
     amp: amp::Amp,
     // ATU-100 tuner over Bluetooth (Tuner button; set up in Setup), and its window
@@ -865,6 +867,7 @@ impl ElecraftP3App {
             lock_a: false,
             lock_b: false,
             station: station::StationPanel::new(Arc::clone(&running)),
+            base_station: (false, false),
             amp: amp::Amp::new(amp_ptt_ble),
             atu: Default::default(),
             atu_was_used: false,
@@ -2007,14 +2010,64 @@ impl ElecraftP3App {
     fn gather_windows(&mut self, ctx: &egui::Context) {
         let at = |x: f32, y: f32| egui::ViewportCommand::OuterPosition(egui::pos2(x, y));
         ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, at(40.0, 40.0));
-        ctx.send_viewport_cmd_to(egui::ViewportId::from_hash_of("wr9r_station_window"), at(120.0, 120.0));
+        ctx.send_viewport_cmd_to(station::Device::Switch.window_id(), at(120.0, 120.0));
         ctx.send_viewport_cmd_to(egui::ViewportId::from_hash_of("kpa500_window"), at(200.0, 200.0));
         ctx.send_viewport_cmd_to(egui::ViewportId::from_hash_of("atu100_window"), at(280.0, 280.0));
+        ctx.send_viewport_cmd_to(station::Device::Kat500.window_id(), at(360.0, 360.0));
         (self.config.window_x, self.config.window_y) = (40.0, 40.0);
         let k = ctx.pixels_per_point();
+        self.config.switch_window_px = Some([120.0 * k, 120.0 * k]);
         self.config.kpa_window_px = Some([200.0 * k, 200.0 * k]);
         self.config.atu_window_px = Some([280.0 * k, 280.0 * k]);
+        self.config.kat_window_px = Some([360.0 * k, 360.0 * k]);
         self.config.save();
+    }
+
+    /// The antenna switch and the KAT500 there are to show: this rig's, or the base's
+    fn station_has(&self) -> (bool, bool) {
+        if self.config.remote_on {
+            self.base_station
+        } else {
+            (self.config.switch_used, self.config.kat_used)
+        }
+    }
+
+    /// Setup: the WR9R antenna switch and the KAT500
+    fn station_setup(&mut self, ui: &mut egui::Ui) {
+        let weak = |s: &str| egui::RichText::new(s).small().dim();
+        let far = self.config.remote_on;
+        let mut save = false;
+        for (title, used, tip, on, off, shack) in [
+            (
+                "Antenna switch: WR9R (network, optional)",
+                &mut self.config.switch_used,
+                "Each saved rig has its own: tick it for the rig whose antennas go through the switch",
+                "The Antennas button opens its window, with its address, the antennas and the band table.",
+                "Off: no Antennas button, and no connection to it.",
+                "The antenna switch is the shack PC's: the Antennas button shows it when it has one.",
+            ),
+            (
+                "Tuner: Elecraft KAT500 (network, optional)",
+                &mut self.config.kat_used,
+                "Each saved rig has its own: tick it for the rig whose antenna goes through the KAT500",
+                "The KAT500 button opens its window, with its address, mode, port, SWR and TUNE. It needs \
+                 Elecraft's KAT500 remote server or KAT500 Server.",
+                "Off: no KAT500 button, and no connection to it.",
+                "The KAT500 is the shack PC's: the KAT500 button shows it when it has one.",
+            ),
+        ] {
+            ui.label(egui::RichText::new(title).strong());
+            if far {
+                ui.label(weak(shack));
+            } else {
+                save |= ui.checkbox(used, "Use with this rig").on_hover_text(tip).changed();
+                ui.label(weak(if *used { on } else { off }));
+            }
+            ui.add_space(8.0);
+        }
+        if save {
+            self.config.save();
+        }
     }
 
     /// Setup: the KPA500's COM port
@@ -2097,6 +2150,9 @@ impl ElecraftP3App {
     fn station_at_remote(&mut self) {
         let connected = self.link.is_connected();
         let may_tx = self.remote_may_tx(false);
+        if let Some(i) = self.link.info() {
+            self.base_station = (!i.no_switch, !i.no_kat);
+        }
         let (asks, tune) = self.station.at_remote(self.link.station(), connected, may_tx);
         match tune {
             Some(true) if may_tx => self.kat_asked = Some(Instant::now()),
@@ -2162,7 +2218,7 @@ impl ElecraftP3App {
                 passband: shown && self.config.iq_active(),
                 cw_decode: self.config.cw_decode_enabled,
                 sound: !self.config.remote_mute || !self.config.remote_feed.is_empty(),
-                station: self.station.is_open(),
+                station: self.station.any_open(),
                 half_span: self.span_hz,
                 on_b: self.tune_target == TuneTarget::B,
                 no_spectrum: !shown || self.config.remote_spectrum == 0,
@@ -2240,6 +2296,8 @@ impl ElecraftP3App {
             trip_why: String::new(), // (these too)
             wsjtx_problem: String::new(),
             kat_tune: false,
+            no_switch: !self.config.switch_used,
+            no_kat: !self.config.kat_used,
             offsets: comms::mode_list().iter().map(|&(name, id)| (id, self.config.iq_offset_in(name))).collect(),
         });
     }
@@ -4268,7 +4326,7 @@ impl ElecraftP3App {
                         if ui
                             .button("Gather windows")
                             .on_hover_text(
-                                "Brings this window, Antennas, the KPA500 and tuner windows to the top left of the \
+                                "Brings this window and those of the antenna switch, amplifier and tuners to the top left of the \
                                  main screen: for when one is lost on a screen no longer there.",
                             )
                             .clicked()
@@ -4503,6 +4561,7 @@ impl ElecraftP3App {
                         ui.add_space(4.0);
                         ui.separator();
                         ui.add_space(4.0);
+                        self.station_setup(ui);
                         self.kpa_setup(ui);
                         ui.add_space(8.0);
                         self.amp_setup(ui);
@@ -8409,12 +8468,20 @@ impl eframe::App for ElecraftP3App {
                             }
                         }
                     }
-                    if ui
-                        .selectable_label(self.station.is_open(), " Antennas ")
-                        .on_hover_text("WR9R antenna selector and KAT500 tuner (pop-out window)")
-                        .clicked()
-                    {
-                        self.station.toggle();
+                    // The antenna switch and the KAT500 (only on a rig that has them)
+                    let (switch, kat) = self.station_has();
+                    for (device, shown, text, short, tip) in [
+                        (station::Device::Switch, switch, " Antennas ", " Ant ", "WR9R antenna switch (its own window)"),
+                        (station::Device::Kat500, kat, " KAT500 ", " KAT ", "Elecraft KAT500 tuner (its own window)"),
+                    ] {
+                        let text = if compact { short } else { text };
+                        let open = self.station.is_open(device);
+                        if shown && ui.selectable_label(open, text).on_hover_text(tip).clicked() {
+                            self.station.toggle(device);
+                            if open {
+                                self.config.save(); // (where its window was)
+                            }
+                        }
                     }
 
                     self.enter_log_toggle(ui, compact);
@@ -8504,7 +8571,9 @@ impl eframe::App for ElecraftP3App {
                 });
             });
             let w = menu_row.response.rect.width();
-            self.menu_row_w = if compact { w + MENU_ROW_SAVES } else { w };
+            let (switch, kat) = self.station_has();
+            let saves = MENU_ROW_SAVES + if switch { 32.0 } else { 0.0 } + if kat { 24.0 } else { 0.0 };
+            self.menu_row_w = if compact { w + saves } else { w };
             // The compass hangs below the top rows: start the spectrum under it
             if let Some(slot) = self.compass_slot {
                 let short = slot.min.y + COMPASS_D + 2.0 * COMPASS_PAD + 2.0 - ui.cursor().min.y;
@@ -9494,8 +9563,15 @@ impl eframe::App for ElecraftP3App {
         // Earlier QSOs with the call in the log line, over the spectrum
         self.call_history_frame(ctx);
 
-        // 9a. Station pop-out window (WR9R antenna switch + KAT500)
-        self.station.show(ctx, self.config.dark_mode);
+        // 9a. WR9R antenna switch and KAT500, each in its own window
+        let (switch, kat) = self.station_has();
+        let here = !self.config.remote_on;
+        self.station.set_used(switch && here, kat && here);
+        let mut save = self.station.show(station::Device::Switch, switch, ctx, &mut self.config);
+        save |= self.station.show(station::Device::Kat500, kat, ctx, &mut self.config);
+        if save {
+            self.config.save();
+        }
         self.kpa_frame();
         self.power_frame();
         self.pc_speaker_frame();
