@@ -942,6 +942,12 @@ with buttons to turn it. It talks to **PstRotatorAz** over UDP:
 - **Orange**: the antenna's actual heading. **Green**: the bearing N3FJP looked up for the
   call in the log line (or, with none, the heading PstRotatorAz is turning to). Both show
   as numbers beside the compass. N is at the top, with degrees marked every 30.
+- **Setup > Rotator > Shown as: Meter** shows it as a needle over a straight scale, after the old
+  CDR control boxes, with north in the middle (or south, by its checkbox). The gauge at the left
+  then becomes its twin, and **Stay on Top** and the theme move into a **View** menu. The green mark is
+  the bearing to turn to. In a narrow window the gauge keeps its smaller, older form.
+- A rotator that turns past a full circle shows **OVERLAP** while it is there, if PstRotatorAz
+  reports more than 360 degrees.
 - **Only on the rotator's bands**: in **Setup**, under **Rotator**, tick the bands your
   rotatable antenna covers (40 M to 6 M, and 2 M; 20, 15 and 10 M to start with). On a band not
   ticked (VFO A's) the compass is greyed out and nothing turns, even in AUTO. If the

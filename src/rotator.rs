@@ -67,9 +67,21 @@ impl RotatorLink {
         self.worker.is_some()
     }
 
-    /// Actual antenna heading, if heard from recently.
+    /// Actual antenna heading, if heard from recently, 0 to 359.
     pub fn azimuth(&self) -> Option<f32> {
+        self.azimuth_as_sent().map(|a| a.rem_euclid(360.0))
+    }
+
+    /// The same as PstRotatorAz gives it: a rotator that turns past a full circle (a Yaesu's
+    /// 450 degrees) may be above 360.
+    pub fn azimuth_as_sent(&self) -> Option<f32> {
         fresh(self.state.lock().unwrap().az)
+    }
+
+    /// The antenna is in the part of its travel past the full circle, as far as PstRotatorAz
+    /// tells.
+    pub fn in_overlap(&self) -> bool {
+        self.azimuth_as_sent().is_some_and(|a| a > 360.0)
     }
 
     /// Heading the rotator is turning to, if heard from recently.
@@ -308,7 +320,7 @@ fn note_move(
     }
 }
 
-/// `AZ:123` and / or `TGA:45` lines (CR or LF separated) -> (azimuth, target), 0-359.
+/// `AZ:123` and / or `TGA:45` lines (CR or LF separated) -> (azimuth as sent, target 0-359).
 fn parse_reports(text: &str) -> (Option<f32>, Option<f32>) {
     let mut az = None;
     let mut tga = None;
@@ -319,10 +331,9 @@ fn parse_reports(text: &str) -> (Option<f32>, Option<f32>) {
             None => continue,
         };
         let Ok(v) = val.trim().parse::<f32>() else { continue };
-        let v = v.rem_euclid(360.0);
         match key.trim().to_ascii_uppercase().as_str() {
             "AZ" => az = Some(v),
-            "TGA" => tga = Some(v),
+            "TGA" => tga = Some(v.rem_euclid(360.0)),
             _ => {}
         }
     }
@@ -369,7 +380,8 @@ mod tests {
     fn reads_reports() {
         assert_eq!(parse_reports("AZ:123\r"), (Some(123.0), None));
         assert_eq!(parse_reports("TGA:45\r"), (None, Some(45.0)));
-        assert_eq!(parse_reports("AZ:360\rTGA:-10\r"), (Some(0.0), Some(350.0)));
+        assert_eq!(parse_reports("AZ:360\rTGA:-10\r"), (Some(360.0), Some(350.0)));
+        assert_eq!(parse_reports("AZ:372\rTGA:372\r"), (Some(372.0), Some(12.0)));
         assert_eq!(parse_reports("garbage"), (None, None));
     }
 
@@ -401,6 +413,15 @@ mod tests {
         }
         assert_eq!(link.azimuth(), Some(271.0));
         assert_eq!(link.target(), Some(90.0));
+        assert!(!link.in_overlap());
+        // Past the full circle: the same heading as 12, and known to be past it
+        fake.send_to(b"AZ:372\r", ("127.0.0.1", port + 1)).unwrap();
+        let t0 = Instant::now();
+        while !link.in_overlap() && t0.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(link.in_overlap());
+        assert_eq!(link.azimuth(), Some(12.0));
         link.stop();
         assert_eq!(link.azimuth(), None);
     }

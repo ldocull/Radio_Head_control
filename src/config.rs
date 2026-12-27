@@ -343,6 +343,12 @@ pub struct AppConfig {
     // and nothing turns.
     #[serde(default = "default_rotator_bands")]
     pub rotator_bands: Vec<u8>,
+    /// The rotator as a meter that matches the gauge, instead of a compass
+    #[serde(default)]
+    pub rotator_meter: bool,
+    /// The middle of that meter's scale is south, not north
+    #[serde(default)]
+    pub rotator_mid_south: bool,
     // Which Elecraft radio is on the COM port: the KX3 takes the same CAT commands as the
     // K3 but has different switch codes, menus and meter readings.
     #[serde(default)]
@@ -782,6 +788,8 @@ impl Default for AppConfig {
             rotator_port: default_rotator_port(),
             rotator_auto: false,
             rotator_bands: default_rotator_bands(),
+            rotator_meter: false,
+            rotator_mid_south: false,
             setups: Default::default(),
             other_make: None,
             rigs: Vec::new(),
