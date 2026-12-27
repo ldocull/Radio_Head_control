@@ -753,10 +753,25 @@ few seconds and carries on when it can; the status bar says what it is waiting f
 Then calibrate:
 
 1. **Swap I/Q** if signals move the wrong way as you tune (the IF may be inverted).
-2. **Calibrate on carrier** (beside the IF frequency in Setup), once: tune VFO A exactly
-   to a steady carrier such as WWV, ideally in CW, and click it. The IF frequency is
+2. **Calibrate on carrier** (beside the IF frequency in Setup), once: select a
+   narrow CW filter (400 Hz; not 250, which a K3 may treat differently on WWV), tune VFO A exactly to a steady carrier such as WWV, in CW, and click it. The IF frequency is
    corrected so the carrier sits on the centre line. This takes up the K3's and the
    dongle's small frequency errors (often around 100 Hz) for every mode at once.
+   A cheap dongle drifts as it warms up. The SPAN row shows by how much, measured all the time
+   against the radio's own sound on whatever is in your filter, in CW and SSB (it needs **Sound
+   from the radio** in Setup, and about 20 seconds on one frequency). **ZERO** puts the display
+   and the CW skimmer right at once: press it after a cold start, on the 400 Hz filter. **Compensate** keeps them right by itself, from what it
+   measures in CW. A click on the correction beside it takes it out.
+   The radio is never touched.
+   A radio may move its IF for a wide crystal filter, and the whole picture jumps when the width
+   passes that point. A K3 does: with the 400 Hz and 2.1 kHz filters some 650 Hz one way in CW and
+   450 the other in CW-R. Setup > I/Q trims has **CW filter wider than ... moves signals: CW, CW-R** for it
+   (per rig, 0 unless you fill it in). To set it, calibrate as above, stay on the carrier, open the
+   filter past that width and click **Measure the jump**, in CW and again in CW-R.
+   The narrowest filter has its own pair of numbers under it, for when it sits elsewhere too: the
+   text over them says how to find them. Use a station on a ham band for these, not WWV: a K3's 250 Hz
+   filter was seen to sit elsewhere at 10.000 MHz only. With this filter in use **Compensate** waits
+   and **ZERO** is greyed out.
 3. **Centre on carrier** (per mode) is only for any small difference left in one mode.
 
 The per-mode offsets start at **+1500 Hz** for
@@ -1224,6 +1239,7 @@ src/
   widgets.rs    VFO cards and buttons
   scope.rs      The Audio deck: passband and keying or modulation
   skimmer.rs    The CW Skimmer deck: finds the CW signals near the VFO and reads them
+  drift.rs      An RTL-SDR's drift, measured against the radio's sound
   station.rs    Antenna switch and KAT500, each with its window
   amp.rs        Xiegu GPA100 amplifier over Bluetooth LE (from gpa100_server)
   kpa500.rs     KPA500, and what the KPA amplifiers share
