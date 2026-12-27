@@ -5367,8 +5367,9 @@ impl ElecraftP3App {
             };
         }
         const NARROW: &str = "The narrowest crystal filter may have its own place too. To find how far it \
-            moves signals: on a band (not on WWV, where a K3 may differ), click ZERO with the filter \
-            above it, change to this one, wait 20 s and read Drift. Enter that number with the sign \
+            moves signals: untick Compensate and set the number here to 0. On a band (not on WWV, \
+            where a K3 may differ), click ZERO with the filter above it, change to this one, wait \
+            20 s and read Drift. Enter that number with the sign \
             turned round.\n\nCompensate waits while this filter is in use, and ZERO is greyed out.";
         let c = &mut self.config;
         ui.horizontal(|ui| {
