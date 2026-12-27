@@ -32,6 +32,7 @@ mod programs;
 mod remote;
 mod rigctl;
 mod rotator;
+mod twin;
 mod scope;
 mod skimmer;
 mod spotparse;
@@ -712,8 +713,12 @@ struct ElecraftP3App {
     // N3FJP bearing last turned to in AUTO: (call, degrees)
     rotator: rotator::RotatorLink,
     compass_slot: Option<egui::Rect>,
+    // The rotator meter's needle on its way: its place on the scale
+    rotator_needle: Option<f32>,
     /// The width the menu row needs with everything in it (it depends on what its lists say)
     menu_row_w: f32,
+    // and the least it can do with, once seen
+    menu_row_least: f32,
     rotator_auto_sent: Option<(String, u32)>,
     // A bearing that came up on a band without the rotator
     rotator_off_band: rotator::OffBand,
@@ -726,6 +731,8 @@ struct ElecraftP3App {
     // the call last searched for in N3FJP's log
     history_seen: (String, Instant),
     history_asked: String,
+    // The call whose frame was closed with its X
+    history_closed: String,
     // DX spots from every feed (N3FJP, DX cluster, POTA), drawn as flags on the panadapter
     spots: spots::SpotList,
     cluster: feeds::Feed,
@@ -1002,13 +1009,16 @@ impl ElecraftP3App {
             log_line_took_key: false,
             rotator: rotator::RotatorLink::default(),
             compass_slot: None,
+            rotator_needle: None,
             menu_row_w: 0.0,
+            menu_row_least: 0.0,
             rotator_auto_sent: None,
             rotator_off_band: rotator::OffBand::default(),
             rotator_click: None,
             central_rect: None,
             history_seen: (String::new(), Instant::now()),
             history_asked: String::new(),
+            history_closed: String::new(),
             cluster: feeds::Feed::new("DX cluster", spot_list.clone()),
             pota: feeds::Feed::new("POTA", spot_list.clone()),
             spots: spot_list,
@@ -2734,6 +2744,7 @@ impl ElecraftP3App {
         let host = self.config.rotator_host.clone();
         self.rotator
             .start(&host, self.config.rotator_port, Arc::clone(&self.running));
+        self.rotator.set_travel(self.config.rotator_travel_from.map(f32::from), self.config.rotator_last);
         // Only this app turns the rotator (AUTO / GO): PstRotatorAz's own tracking off
         self.rotator.manual_mode();
         self.rotator_auto_sent = None;
@@ -4046,13 +4057,23 @@ impl ElecraftP3App {
         let mut p3_changed = false;
         let mut radio_changed = false;
         let mut use_rig = None;
+        // Drag it by its title or any empty part, also partly off the window, to see what is
+        // under it. The title always stays in reach.
+        let screen = ctx.screen_rect();
+        let bounds = egui::Rect::from_min_max(
+            screen.min - egui::vec2(700.0, 0.0),
+            screen.max + egui::vec2(700.0, (screen.height() - 40.0).max(0.0)),
+        );
         egui::Window::new("Setup")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             // Scrolls when taller than the screen (small laptop screens)
             .vscroll(true)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .max_height((screen.height() - 60.0).max(200.0))
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(screen.center())
+            .constrain_to(bounds)
             .show(ctx, |ui| {
                 use_rig = self.show_rig_row(ui);
                 ui.separator();
@@ -6615,6 +6636,7 @@ impl ElecraftP3App {
         let call = self.log_line.call();
         if call != self.history_seen.0 {
             self.history_seen = (call.clone(), Instant::now());
+            self.history_closed.clear();
         }
         if call.len() < 3 {
             self.history_asked.clear();
@@ -6628,6 +6650,9 @@ impl ElecraftP3App {
             } else {
                 ctx.request_repaint_after(SETTLE);
             }
+            return;
+        }
+        if self.history_closed == call {
             return;
         }
         let Some(h) = self.n3fjp.history().filter(|h| h.call == call && !h.qsos.is_empty()) else {
@@ -6661,7 +6686,8 @@ impl ElecraftP3App {
                 if total == 1 { "" } else { "s" }
             )
         };
-        egui::Area::new(egui::Id::new("call_history"))
+        const X: f32 = 24.0;
+        let frame = egui::Area::new(egui::Id::new("call_history"))
             .order(egui::Order::Foreground)
             // Clicks go through to the spectrum underneath
             .interactable(false)
@@ -6673,7 +6699,10 @@ impl ElecraftP3App {
                     .fill(ui.visuals().panel_fill.gamma_multiply(0.93))
                     .inner_margin(egui::Margin::symmetric(10.0, 6.0))
                     .show(ui, |ui| {
-                        ui.label(egui::RichText::new(title).size(15.0).strong().color(widgets::readable(accent)));
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(title).size(15.0).strong().color(widgets::readable(accent)));
+                            ui.add_space(X);
+                        });
                         ui.add_space(2.0);
                         egui::Grid::new("call_history_grid")
                             .num_columns(5)
@@ -6705,6 +6734,27 @@ impl ElecraftP3App {
                                 }
                             });
                     });
+            });
+        // The X that closes it, for this call; the log line keeps what it has
+        let corner = frame.response.rect.right_top() + egui::vec2(-X - 3.0, 3.0);
+        egui::Area::new(egui::Id::new("call_history_x"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(corner)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(X), egui::Sense::click());
+                let color = if resp.hovered() {
+                    ui.painter().rect_filled(rect, 4.0, egui::Color32::from_rgb(200, 50, 50));
+                    egui::Color32::WHITE
+                } else {
+                    widgets::dim()
+                };
+                let c = egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(9.0));
+                for ends in [[c.left_top(), c.right_bottom()], [c.right_top(), c.left_bottom()]] {
+                    ui.painter().line_segment(ends, egui::Stroke::new(1.8_f32, color));
+                }
+                if resp.on_hover_text("Close this list. The log line stays as it is.").clicked() {
+                    self.history_closed = call.clone();
+                }
             });
     }
 
@@ -6757,6 +6807,10 @@ impl ElecraftP3App {
         }
         // Keep the needles moving while the rotator turns, and follow band changes
         ctx.request_repaint_after(Duration::from_millis(250));
+        // (saved with the rest, at the end)
+        if let Some(az) = self.rotator.azimuth() {
+            self.config.rotator_last = self.rotator.overlap().map(|o| (az, o));
+        }
         let band_ok = self.rotator_band_ok();
         let n3_bearing = self.n3fjp_bearing();
         // A clicked bearing holds until N3FJP looks up a new one
@@ -6786,8 +6840,14 @@ impl ElecraftP3App {
             .map(|(_, d)| *d as f32)
             .or_else(|| self.rotator.target());
         let status = format!(
-            "{}\nBearing: {}\n{}",
+            "{}\nAntenna, as PstRotatorAz gives it: {}{}\nBearing: {}\n{}",
             self.rotator.status(),
+            self.rotator.azimuth_as_sent().map_or("nothing".to_string(), |a| format!("{}°", a)),
+            match self.rotator.overlap() {
+                Some(true) => ", in the overlap",
+                None if self.rotator.azimuth().is_some() => ", in the overlap or not: known once it turns out of this quarter",
+                _ => "",
+            },
             match &bearing {
                 Some((call, d)) => format!("{}° ({})", d, call),
                 None => "none".to_string(),
@@ -6802,6 +6862,10 @@ impl ElecraftP3App {
         } else {
             (egui::Color32::from_rgb(252, 253, 255), egui::Color32::from_rgb(198, 205, 216))
         };
+        if self.config.rotator_meter {
+            self.rotator_meter(ctx, slot, az, target, &bearing, &n3_bearing, band_ok, grey, &status);
+            return;
+        }
         egui::Area::new(egui::Id::new("rotator_compass"))
             .order(egui::Order::Foreground)
             .fixed_pos(slot.min)
@@ -6845,19 +6909,7 @@ impl ElecraftP3App {
                                 under.map_or(String::new(), |d| format!("{:03}°\n", d)),
                                 status
                             ));
-                            if clicked && band_ok {
-                                if let Some(d) = under {
-                                    self.rotator_click = Some((d, n3_bearing.clone()));
-                                    if self.config.rotator_auto {
-                                        self.rotator.turn_to(d);
-                                        self.rotator_auto_sent = Some(("compass".to_string(), d));
-                                    }
-                                }
-                            }
-                            if right && self.rotator_click.take().is_some() {
-                                // Do not turn back to N3FJP's bearing on its own in AUTO
-                                self.rotator_auto_sent = n3_bearing.clone();
-                            }
+                            self.rotator_clicked(under.filter(|_| clicked && band_ok), right, &n3_bearing);
 
                             ui.allocate_ui_with_layout(
                                 egui::vec2(COMPASS_NUM_W, COMPASS_D),
@@ -6882,6 +6934,10 @@ impl ElecraftP3App {
                                     if az.is_none() {
                                         ui.label(egui::RichText::new("no data").small().dim())
                                             .on_hover_text(&status);
+                                    } else if self.rotator.in_overlap() {
+                                        let amber = widgets::readable(egui::Color32::from_rgb(255, 190, 40));
+                                        ui.label(egui::RichText::new("OVLP").small().color(amber))
+                                            .on_hover_text("Overlap: past the full circle");
                                     }
                                 },
                             );
@@ -6898,11 +6954,7 @@ impl ElecraftP3App {
                                 )
                                 .clicked()
                                 {
-                                    self.config.rotator_auto = !auto;
-                                    // A bearing already showing is not turned to on switching to AUTO
-                                    self.rotator_auto_sent = bearing.clone();
-                                    self.rotator.manual_mode();
-                                    self.config.save();
+                                    self.rotator_auto_toggled(&bearing);
                                 }
                                 let go = ui.add_enabled_ui(band_ok && bearing.is_some(), |ui| {
                                     widgets::pill_button(
@@ -6939,6 +6991,160 @@ impl ElecraftP3App {
             });
     }
 
+    /// The menu row's View menu, with the twin meters
+    fn view_menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if ui.checkbox(&mut self.config.stay_on_top, "Stay on Top").changed() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if self.config.stay_on_top {
+                egui::WindowLevel::AlwaysOnTop
+            } else {
+                egui::WindowLevel::Normal
+            }));
+            self.config.save();
+        }
+        let mut dark = self.config.dark_mode;
+        ui.radio_value(&mut dark, true, "Dark");
+        ui.radio_value(&mut dark, false, "Light");
+        if dark != self.config.dark_mode {
+            self.config.dark_mode = dark;
+            Self::apply_theme(ctx, dark);
+            self.config.save();
+        }
+    }
+
+    /// A click on the compass or the meter at `at`, or a right click
+    fn rotator_clicked(&mut self, at: Option<u32>, right: bool, n3_bearing: &Option<(String, u32)>) {
+        if let Some(d) = at {
+            self.rotator_click = Some((d, n3_bearing.clone()));
+            if self.config.rotator_auto {
+                self.rotator.turn_to(d);
+                self.rotator_auto_sent = Some(("compass".to_string(), d));
+            }
+        }
+        if right && self.rotator_click.take().is_some() {
+            // Do not turn back to N3FJP's bearing on its own in AUTO
+            self.rotator_auto_sent = n3_bearing.clone();
+        }
+    }
+
+    fn rotator_auto_toggled(&mut self, bearing: &Option<(String, u32)>) {
+        self.config.rotator_auto = !self.config.rotator_auto;
+        // A bearing already showing is not turned to on switching to AUTO
+        self.rotator_auto_sent = bearing.clone();
+        self.rotator.manual_mode();
+        self.config.save();
+    }
+
+    /// The rotator as a meter, the twin of the S-meter (twin.rs), in place of the compass
+    #[allow(clippy::too_many_arguments)]
+    fn rotator_meter(
+        &mut self,
+        ctx: &egui::Context,
+        slot: egui::Rect,
+        az: Option<f32>,
+        target: Option<f32>,
+        bearing: &Option<(String, u32)>,
+        n3_bearing: &Option<(String, u32)>,
+        band_ok: bool,
+        grey: bool,
+        status: &str,
+    ) {
+        let mid = if self.config.rotator_mid_south { 180.0 } else { 0.0 };
+        // The needle glides to each new heading, but does not sweep across the whole scale
+        // when the antenna passes its end
+        self.rotator_needle = az.map(|a| {
+            let to = twin::needle_place(a, mid, self.rotator_needle);
+            match self.rotator_needle {
+                Some(n) if (to - n).abs() < 0.5 && (to - n).abs() > 0.0005 => {
+                    ctx.request_repaint();
+                    n + (to - n) * (1.0 - (-ctx.input(|i| i.stable_dt).min(0.1) / 0.15).exp())
+                }
+                _ => to,
+            }
+        });
+        let dark = self.config.dark_mode;
+        egui::Area::new(egui::Id::new("rotator_meter"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(slot.min)
+            .show(ctx, |ui| {
+                if grey {
+                    ui.disable();
+                }
+                let (rect, resp) = ui.allocate_exact_size(twin::SIZE, egui::Sense::click());
+                let under = resp.hover_pos().and_then(|p| twin::heading_at(rect, p, mid));
+                let look = twin::Rotator {
+                    needle: self.rotator_needle,
+                    target,
+                    under: under.map(|d| d as f32).filter(|_| !grey),
+                    mid,
+                    overlap: self.rotator.in_overlap(),
+                };
+                twin::paint_rotator(ui.painter(), rect, dark, &look, widgets::readable(rotator::TARGET));
+                let (clicked, right) = (resp.clicked(), resp.secondary_clicked());
+                resp.on_hover_text(format!(
+                    "{}Click the scale to set the bearing (GO turns to it; AUTO turns at once). \
+                     Right-click: back to N3FJP's bearing.\n\
+                     Needle: antenna heading. Green: the bearing to turn to \
+                     (or the rotator's target).\n{}",
+                    under.map_or(String::new(), |d| format!("{:03}°\n", d)),
+                    status
+                ))
+                .on_disabled_hover_text("The rotator is not used on this band (Setup > Rotator: bands).");
+                self.rotator_clicked(under.filter(|_| clicked && band_ok), right, n3_bearing);
+
+                // The band: headings, then the buttons at its right
+                let band = twin::band(rect);
+                let mut row = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(band.shrink2(egui::vec2(7.0, 5.0)))
+                        .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                );
+                let ui = &mut row;
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().button_padding.x = 2.0;
+                let button = |ui: &mut egui::Ui, text: &str, fill: Option<egui::Color32>, tip: String| {
+                    let mut t = egui::RichText::new(text).strong().size(11.5);
+                    if fill.is_some() {
+                        t = t.color(egui::Color32::WHITE);
+                    }
+                    let mut b = egui::Button::new(t).rounding(5.0);
+                    if let Some(f) = fill {
+                        b = b.fill(f);
+                    }
+                    ui.add_sized(egui::vec2(38.0, 21.0), b).on_hover_text(tip).clicked()
+                };
+                // STOP is red while there is something to stop
+                let red = self.rotator.is_moving().then(|| egui::Color32::from_rgb(200, 50, 50));
+                if button(ui, "STOP", red, "Stop the rotator".into()) {
+                    self.rotator.stop_rotor();
+                }
+                let tip = match bearing {
+                    Some((call, d)) => format!("Turn to {}° ({})", d, call),
+                    None => "No bearing yet: look up a call in N3FJP, or click the scale".to_string(),
+                };
+                let go = ui.add_enabled_ui(band_ok && bearing.is_some(), |ui| button(ui, "GO", None, tip)).inner;
+                if let (true, Some((_, d))) = (go, bearing) {
+                    self.rotator.turn_to(*d);
+                }
+                let auto = self.config.rotator_auto;
+                let tip = "AUTO: turn to each new bearing N3FJP looks up.\nMAN: turn only on GO.";
+                if button(ui, if auto { "AUTO" } else { "MAN" }, auto.then_some(widgets::ACCENT), tip.into()) {
+                    self.rotator_auto_toggled(bearing);
+                }
+                let mut left = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(band.shrink2(egui::vec2(10.0, 5.0)))
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                left.spacing_mut().item_spacing.x = 5.0;
+                for (v, size, color, tip) in [
+                    (az, 15.0, twin::colors(dark).needle, "Antenna heading"),
+                    (target, 12.0, widgets::readable(rotator::TARGET), "Bearing to turn to"),
+                ] {
+                    left.label(egui::RichText::new(rotator::fmt_heading(v)).monospace().size(size).color(color)).on_hover_text(tip);
+                }
+            });
+    }
+
     /// Setup: PstRotatorAz (UDP) for the rotator compass
     fn rotator_setup(&mut self, ui: &mut egui::Ui) {
         ui.label(egui::RichText::new("Rotator: PstRotatorAz (UDP, optional)").strong());
@@ -6961,6 +7167,37 @@ impl ElecraftP3App {
             } else {
                 self.rotator.stop();
             }
+            self.config.save();
+        }
+        let before = (self.config.rotator_meter, self.config.rotator_mid_south);
+        ui.horizontal(|ui| {
+            ui.label("Shown as:");
+            ui.radio_value(&mut self.config.rotator_meter, false, "Compass");
+            ui.radio_value(&mut self.config.rotator_meter, true, "Meter")
+                .on_hover_text("A scale and needle that match the gauge at the left (menu row > Gauge)");
+        });
+        if self.config.rotator_meter {
+            ui.checkbox(&mut self.config.rotator_mid_south, "South at the top (middle of the scale)")
+                .on_hover_text("Otherwise north is in the middle");
+        }
+        if before != (self.config.rotator_meter, self.config.rotator_mid_south) {
+            self.rotator_needle = None;
+            self.config.save();
+        }
+        let mut from = self.config.rotator_travel_from;
+        ui.horizontal(|ui| {
+            ui.label("Overlap (450° rotator), stop at:").on_hover_text(
+                "Where it stops turning counter-clockwise. The last 90° clockwise repeat the first \
+                 ones: OVERLAP lights there, told by the way the antenna turned.",
+            );
+            ui.selectable_value(&mut from, None, "None");
+            ui.selectable_value(&mut from, Some(180), "South");
+            ui.selectable_value(&mut from, Some(0), "North");
+        });
+        if from != self.config.rotator_travel_from {
+            self.config.rotator_travel_from = from;
+            self.config.rotator_last = None;
+            self.rotator.set_travel(from.map(f32::from), None);
             self.config.save();
         }
         ui.label("Bands the rotator is used on:").on_hover_text(
@@ -8658,14 +8895,26 @@ impl eframe::App for ElecraftP3App {
             let group_w = self.top_group_w(gap);
             // The compass keeps to the window's right edge. Its place counts also while it is
             // hidden, so nothing else moves when it comes and goes.
-            let compass_w = if self.rotator.is_running() { gap + COMPASS_SLOT_W } else { 0.0 };
+            let twins = self.rotator.is_running() && self.config.rotator_meter;
+            let slot_w = if twins { twin::SIZE.x } else { COMPASS_SLOT_W };
+            let compass_w = if self.rotator.is_running() { gap + slot_w } else { 0.0 };
             // The classic meter goes in the upper left corner, beside the middle group. Where
             // the window is too narrow for that, it lies over the panadapter's upper left
             // corner, or without one gets a strip of its own above.
             let room = ui.available_width() - group_w - compass_w - gap;
             let classic_beside = room >= CLASSIC_MIN_W;
             classic_over_pan = !classic_beside && self.config.pan_shown();
+            // The S-meter as the rotator meter's twin: as tall as that, so the menu row starts
+            // beside it. Only where that row still has the room.
+            let twin_w = twin::SIZE.x + 2.0 * gap;
+            let twin_s = twins
+                && self.config.classic_meter.is_some()
+                && room >= twin::SIZE.x
+                && self.menu_row_least <= ui.available_width() - compass_w - twin_w;
             let classic = self.config.classic_meter.filter(|_| !classic_over_pan).map(|_| {
+                if twin_s {
+                    return egui::Rect::from_min_size(ui.cursor().min, twin::SIZE);
+                }
                 let w = if classic_beside { room } else { ui.available_width() };
                 let size = meters::CLASSIC_SIZE * (w / meters::CLASSIC_SIZE.x).min(1.0);
                 let rect = egui::Rect::from_min_size(ui.cursor().min, size);
@@ -8973,11 +9222,11 @@ impl eframe::App for ElecraftP3App {
 
                     // The compass, at the right edge (drawn over this row and those under it).
                     // In a window too narrow for that, after the rest.
-                    let x = (row_rect.right() - COMPASS_SLOT_W).max(ui.cursor().min.x);
+                    let x = (row_rect.right() - slot_w).max(ui.cursor().min.x);
                     self.compass_slot = self.rotator_shown().then(|| {
                         egui::Rect::from_min_size(
                             egui::pos2(x, row_rect.top()),
-                            egui::vec2(COMPASS_SLOT_W, widgets::VFO_CARD_H),
+                            egui::vec2(slot_w, widgets::VFO_CARD_H),
                         )
                     });
                 },
@@ -9026,7 +9275,12 @@ impl eframe::App for ElecraftP3App {
             ui.add_space(2.0);
 
             if let (Some(rect), Some(which)) = (classic, self.config.classic_meter) {
-                meters::draw_classic_meter(ui.painter(), rect, which, &mut self.meters, &readings);
+                if twin_s {
+                    let (needle, dial) = meters::dial(which, &mut self.meters, &readings);
+                    twin::paint_s_meter(ui.painter(), rect, dark, needle, &dial);
+                } else {
+                    meters::draw_classic_meter(ui.painter(), rect, which, &mut self.meters, &readings);
+                }
             }
 
             // What the mouse tunes, with the cursor readout above it: at the far left, over
@@ -9050,13 +9304,19 @@ impl eframe::App for ElecraftP3App {
                 } else {
                     (b_card_rect.right_bottom() + egui::vec2(-4.0, 4.0), egui::Align2::RIGHT_TOP)
                 };
-                let r = ui.painter().text(
-                    at,
-                    align,
-                    format!("{}: {}", what, tgt_label),
-                    egui::FontId::proportional(11.0),
-                    tgt_color,
-                );
+                // (between the twins only what the VFO card's MOUSE does not say already)
+                let plain = twin_s && self.active_marker == ActiveMarker::None && !self.mouse_target_locked();
+                let r = if plain {
+                    egui::Rect::from_min_size(at, egui::Vec2::ZERO)
+                } else {
+                    ui.painter().text(
+                        at,
+                        align,
+                        format!("{}: {}", what, tgt_label),
+                        egui::FontId::proportional(11.0),
+                        tgt_color,
+                    )
+                };
                 if let Some(h_freq) = self.hover_freq {
                     ui.painter().text(
                         egui::pos2(at.x, r.bottom()),
@@ -9096,8 +9356,10 @@ impl eframe::App for ElecraftP3App {
 
             // Row 2: TX / RX, then the menus and view toggles (the compass hangs over the
             // right of the row)
-            let compact = ui.available_width() - compass_w < self.menu_row_w;
+            let menu_from = if twin_s { twin_w } else { 0.0 };
+            let compact = ui.available_width() - compass_w - menu_from < self.menu_row_w;
             let menu_row = ui.horizontal(|ui| {
+                ui.add_space(menu_from);
                 // TX / RX Indicator Badge
                 let (badge_txt, badge_bg) = if is_tx {
                     (" TX ", egui::Color32::from_rgb(210, 45, 45))
@@ -9271,6 +9533,11 @@ impl eframe::App for ElecraftP3App {
                         self.config.save();
                     }
 
+                    // (between the twin meters the row is shorter: both in a menu)
+                    if twins {
+                        ui.menu_button("View ⏷", |ui| self.view_menu(ui, ctx)).response.on_hover_text("Stay on top, light / dark theme");
+                        return;
+                    }
                     if ui
                         .checkbox(&mut self.config.stay_on_top, if compact { "On Top" } else { "Stay on Top" })
                         .changed()
@@ -9298,13 +9565,17 @@ impl eframe::App for ElecraftP3App {
                     }
                 });
             });
-            let w = menu_row.response.rect.width();
+            let w = menu_row.response.rect.width() - menu_from;
+            if compact || !twins {
+                self.menu_row_least = if compact { w } else { 0.0 };
+            }
             let (switch, kat) = self.station_has();
             let saves = MENU_ROW_SAVES + if switch { 32.0 } else { 0.0 } + if kat { 24.0 } else { 0.0 };
             self.menu_row_w = if compact { w + saves } else { w };
             // The compass hangs below the top rows: start the spectrum under it
             if let Some(slot) = self.compass_slot {
-                let short = slot.min.y + COMPASS_D + 2.0 * COMPASS_PAD + 2.0 - ui.cursor().min.y;
+                let h = if twins { twin::SIZE.y } else { COMPASS_D + 2.0 * COMPASS_PAD };
+                let short = slot.min.y + h + 2.0 - ui.cursor().min.y;
                 if short > 0.0 {
                     ui.add_space(short);
                 }

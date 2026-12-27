@@ -165,7 +165,7 @@ pub const CLASSIC_SIZE: egui::Vec2 = egui::vec2(222.0, 88.0);
 const CLASSIC_BASE: egui::Vec2 = egui::vec2(270.0, 107.0);
 
 /// The scales: (reading, place along the arc from -1 at the left to 1 at the right, label).
-type Scale = [(f32, f32, &'static str)];
+pub type Scale = [(f32, f32, &'static str)];
 const CLASSIC_REST: f32 = -0.97;
 /// S units to 9, then 5 dB for each one more (how the radios' bars count)
 const CLASSIC_S: [(f32, f32, &str); 9] = [
@@ -228,6 +228,42 @@ fn classic_target(which: ClassicMeter, b: &MeterBallistics, r: &MeterReadings) -
     }
 }
 
+/// The needle takes about a tenth of a second to get there
+fn classic_step(which: ClassicMeter, b: &mut MeterBallistics, r: &MeterReadings) {
+    let now = Instant::now();
+    let dt = now.duration_since(b.classic_at).as_secs_f32().min(0.2);
+    b.classic_at = now;
+    b.classic += (classic_target(which, b, r) - b.classic) * (1.0 - (-dt / 0.07).exp());
+}
+
+/// What the S-meter of the twin meters (twin.rs) shows
+pub struct Dial {
+    pub upper: &'static Scale,
+    pub lower: &'static Scale,
+    /// Red above this place on the lower scale
+    pub red_from: Option<f32>,
+    pub name: &'static str,
+    pub s_txt: String,
+    pub lower_txt: String,
+    pub tx: bool,
+}
+
+/// The same readings and needle as the classic meter's, for the twin meters
+pub fn dial(which: ClassicMeter, b: &mut MeterBallistics, r: &MeterReadings) -> (f32, Dial) {
+    classic_step(which, b, r);
+    let (lower, red_from, name, lower_txt): (&'static Scale, _, _, _) = match which {
+        ClassicMeter::Swr => (&CLASSIC_SWR, None, "SWR", r.swr_txt.clone()),
+        ClassicMeter::Po => {
+            let s = po_scale(b.full_scale_w);
+            let w = if r.tx { b.peak_power_watts } else { 0.0 };
+            let digits = usize::from(w > 0.0 && w < 10.0);
+            (s, Some(rated(s).1), "PO", format!("{:.*} W", digits, w))
+        }
+    };
+    let s_txt = if r.tx { "TX".to_string() } else { r.s_txt.clone() };
+    (b.classic, Dial { upper: &CLASSIC_S, lower, red_from, name, s_txt, lower_txt, tx: r.tx })
+}
+
 /// Draw the classic meter, as large as fits in `rect` (top left). Its face is black in both
 /// themes.
 pub fn draw_classic_meter(
@@ -241,11 +277,7 @@ pub fn draw_classic_meter(
     let face = egui::Rect::from_min_size(rect.min, CLASSIC_BASE * sc);
     let at = |x: f32, y: f32| face.min + egui::vec2(x, y) * sc;
 
-    // The needle takes about a tenth of a second to get there
-    let now = Instant::now();
-    let dt = now.duration_since(b.classic_at).as_secs_f32().min(0.2);
-    b.classic_at = now;
-    b.classic += (classic_target(which, b, r) - b.classic) * (1.0 - (-dt / 0.07).exp());
+    classic_step(which, b, r);
 
     let white = egui::Color32::from_rgb(240, 242, 246);
     let blue = egui::Color32::from_rgb(105, 125, 255);

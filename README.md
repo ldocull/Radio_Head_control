@@ -942,6 +942,14 @@ with buttons to turn it. It talks to **PstRotatorAz** over UDP:
 - **Orange**: the antenna's actual heading. **Green**: the bearing N3FJP looked up for the
   call in the log line (or, with none, the heading PstRotatorAz is turning to). Both show
   as numbers beside the compass. N is at the top, with degrees marked every 30.
+- **Setup > Rotator > Shown as: Meter** shows it as a needle over a straight scale, after the old
+  CDR control boxes, with north in the middle (or south, by its checkbox). The gauge at the left
+  then becomes its twin, and **Stay on Top** and the theme move into a **View** menu. The green mark is
+  the bearing to turn to. In a narrow window the gauge keeps its smaller, older form.
+- **OVERLAP** lights while a rotator with 450 degrees of travel is in its last 90. Set where it stops
+  counter-clockwise, South or North, in Setup > Rotator. The heading alone does not tell, so the
+  program goes by the way the antenna turned: started in that quarter, it knows once the antenna
+  has left it, or if it is still where it was last time.
 - **Only on the rotator's bands**: in **Setup**, under **Rotator**, tick the bands your
   rotatable antenna covers (40 M to 6 M, and 2 M; 20, 15 and 10 M to start with). On a band not
   ticked (VFO A's) the compass is greyed out and nothing turns, even in AUTO. If the
@@ -1025,7 +1033,8 @@ as N3FJP's rig interface.
     searches N3FJP's log for it. Earlier QSOs with that call, sorted by date with the
     newest at the top and up to the latest 20, show in a frame centred at the top of the
     spectrum: call, date, UTC time, band and mode. A call not in the log shows nothing. The frame goes when the CALL
-    box empties (Esc, or after logging). Clicks pass through it to the spectrum.
+    box empties (Esc, or after logging). The **X** in its corner closes it and leaves the log line as
+    it is; it comes back with the next call. Clicks elsewhere pass through it to the spectrum.
   - **Tab** moves to the next box and **Shift+Tab** to the previous one, wrapping round
     at either end (Windows keeps Alt+Tab for switching programs). COUNTRY is filled by
     N3FJP and is skipped.
