@@ -443,6 +443,13 @@ pub struct AppConfig {
     pub rtl_wide_cw: i32,
     #[serde(default)]
     pub rtl_wide_cwr: i32,
+    /// The same for the narrowest filter: at this width or less
+    #[serde(default = "default_narrow_upto")]
+    pub rtl_narrow_upto: u32,
+    #[serde(default)]
+    pub rtl_narrow_cw: i32,
+    #[serde(default)]
+    pub rtl_narrow_cwr: i32,
     /// What the display is moved for that now
     #[serde(skip)]
     pub rtl_wide_now: i32,
@@ -477,6 +484,10 @@ pub fn rtl_default_offset(mode: &str) -> i32 {
 
 fn default_wide_above() -> u32 {
     400
+}
+
+fn default_narrow_upto() -> u32 {
+    250
 }
 
 fn default_watchdog_ms() -> u32 {
@@ -804,6 +815,9 @@ impl Default for AppConfig {
             rtl_wide_above: default_wide_above(),
             rtl_wide_cw: 0,
             rtl_wide_cwr: 0,
+            rtl_narrow_upto: default_narrow_upto(),
+            rtl_narrow_cw: 0,
+            rtl_narrow_cwr: 0,
             rtl_wide_now: 0,
             rtl_autostart: true,
             rtl_tcp_path: String::new(),
@@ -1098,6 +1112,9 @@ impl AppConfig {
         all.insert("rtl_wide_above".into(), default_wide_above().into());
         all.insert("rtl_wide_cw".into(), 0.into());
         all.insert("rtl_wide_cwr".into(), 0.into());
+        all.insert("rtl_narrow_upto".into(), default_narrow_upto().into());
+        all.insert("rtl_narrow_cw".into(), 0.into());
+        all.insert("rtl_narrow_cwr".into(), 0.into());
         all.insert("kpa15_used".into(), false.into());
         all.insert("kat_used".into(), false.into());
         all.insert("remote_spectrum".into(), default_remote_spectrum().into());
@@ -1349,15 +1366,19 @@ impl AppConfig {
         }
     }
 
-    /// The radio's filter is this wide: move the display when it is the wide one in CW.
+    /// The radio's filter is this wide: move the display when it is the wide or the narrow one
+    /// in CW.
     pub fn follow_width(&mut self, bw: Option<u32>) {
-        let jump = match self.mode.as_str() {
-            "CW" => self.rtl_wide_cw,
-            "CW-R" => self.rtl_wide_cwr,
+        let bw = bw.filter(|_| self.iq_source == IqSource::Rtl).unwrap_or(0);
+        let wide = bw > self.rtl_wide_above;
+        let narrow = bw > 0 && bw <= self.rtl_narrow_upto && !wide;
+        self.rtl_wide_now = match self.mode.as_str() {
+            "CW" if wide => -self.rtl_wide_cw,
+            "CW-R" if wide => -self.rtl_wide_cwr,
+            "CW" if narrow => -self.rtl_narrow_cw,
+            "CW-R" if narrow => -self.rtl_narrow_cwr,
             _ => 0,
         };
-        let wide = self.iq_source == IqSource::Rtl && bw.is_some_and(|b| b > self.rtl_wide_above);
-        self.rtl_wide_now = if wide { -jump } else { 0 };
     }
 
     /// Set the I/Q offset for `mode` (for the source in use).
@@ -1602,6 +1623,13 @@ mod tests {
         assert_eq!(c.iq_offset(), 0);
         (c.rtl_wide_cw, c.rtl_wide_cwr) = (652, -452);
         for (mode, bw, want) in [("CW", 400, 0), ("CW", 450, -652), ("CW", 250, 0), ("CW-R", 2100, 452), ("CW-R", 400, 0), ("USB", 2800, 1500)] {
+            c.mode = mode.into();
+            c.follow_width(Some(bw));
+            assert_eq!(c.iq_offset(), want, "{} {}", mode, bw);
+        }
+        // The 250 Hz filter by itself
+        (c.rtl_narrow_cw, c.rtl_narrow_cwr) = (100, 90);
+        for (mode, bw, want) in [("CW", 250, -100), ("CW", 150, -100), ("CW", 300, 0), ("CW", 450, -652), ("CW-R", 200, -90), ("USB", 200, 1500)] {
             c.mode = mode.into();
             c.follow_width(Some(bw));
             assert_eq!(c.iq_offset(), want, "{} {}", mode, bw);

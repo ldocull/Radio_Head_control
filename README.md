@@ -753,8 +753,8 @@ few seconds and carries on when it can; the status bar says what it is waiting f
 Then calibrate:
 
 1. **Swap I/Q** if signals move the wrong way as you tune (the IF may be inverted).
-2. **Calibrate on carrier** (beside the IF frequency in Setup), once: select the
-   narrowest CW filter, tune VFO A exactly to a steady carrier such as WWV, in CW, and click it. The IF frequency is
+2. **Calibrate on carrier** (beside the IF frequency in Setup), once: select a
+   narrow CW filter (400 Hz; not 250, which a K3 may treat differently on WWV), tune VFO A exactly to a steady carrier such as WWV, in CW, and click it. The IF frequency is
    corrected so the carrier sits on the centre line. This takes up the K3's and the
    dongle's small frequency errors (often around 100 Hz) for every mode at once.
    A cheap dongle drifts as it warms up. The SPAN row shows by how much, measured all the time
@@ -768,6 +768,8 @@ Then calibrate:
    450 the other in CW-R. Setup > I/Q trims has **CW filter wider than ... moves signals: CW, CW-R** for it
    (per rig, 0 unless you fill it in). To set it, calibrate as above, stay on the carrier, open the
    filter past that width and click **Measure the jump**, in CW and again in CW-R.
+   The narrowest filter has its own pair of numbers under it, for when it sits elsewhere too: the
+   text over them says how to find them. **Compensate** waits while that filter is in use.
 3. **Centre on carrier** (per mode) is only for any small difference left in one mode.
 
 The per-mode offsets start at **+1500 Hz** for
