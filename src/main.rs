@@ -635,6 +635,7 @@ struct ElecraftP3App {
     scope: scope::Scope,
     skimmer: skimmer::Skimmer,
     drift: drift::DriftMeter,
+    warm_up: drift::WarmUp,
     /// The last of its results that was used
     drift_used: u64,
     /// When it was last given the spots
@@ -955,6 +956,7 @@ impl ElecraftP3App {
             scope: Default::default(),
             skimmer: Default::default(),
             drift: Default::default(),
+            warm_up: Default::default(),
             drift_used: 0,
             skim_spots: Instant::now(),
             scope_on_link: false,
@@ -5312,6 +5314,8 @@ impl ElecraftP3App {
         if let Some(feed) = self.drift.set(device, range, &self.rig_state, ctx) {
             self.iq.set_drift_meter(feed);
         }
+        let sending = self.config.has_iq() && self.config.iq_source == IqSource::Rtl && self.iq.status().1;
+        self.warm_up.tick(Instant::now(), sending, self.drift.result().0);
         // By itself only from CW, where the radio's IF does not depend on the filter
         let Some(d) = self.drift.result().0.filter(|d| d.cw && d.number != self.drift_used) else { return };
         self.drift_used = d.number;
@@ -5379,6 +5383,22 @@ impl ElecraftP3App {
                 self.config.rtl_drift_auto = false;
                 self.config.save();
             }
+        }
+        if let Some(secs) = self.warm_up.secs(Instant::now()) {
+            let story = self.warm_up.story();
+            let mut tip = String::from("How long the RTL-SDR has been sending to this program.");
+            if let Some(first) = story.first() {
+                tip += "\n\nIts whole drift since then (and the change from the first):";
+                for (at, hz) in &story {
+                    tip += &format!("\n{:>8}   {:+5.0} Hz   ({:+.0})", drift::clock(*at), hz, (hz - first.1).round() + 0.0);
+                }
+            } else {
+                tip += "\n\nThe drift is noted here as it is measured.";
+            }
+            ui.label(egui::RichText::new(format!("on {}", drift::clock(secs))).monospace().color(widgets::dim()))
+                .on_hover_ui(|ui| {
+                    ui.label(egui::RichText::new(tip).monospace());
+                });
         }
     }
 

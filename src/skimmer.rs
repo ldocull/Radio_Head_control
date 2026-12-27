@@ -403,6 +403,15 @@ impl Engine {
             if place.base != self.place.base || place.sign != self.place.sign || place.zero != self.place.zero {
                 self.forget_spectrum();
             }
+            // The dongle's drift was put right: the signals are the same ones, a little beside.
+            // (Another mode moves the I/Q's middle too, by far more, and them not at all.)
+            if let Some(moved) = place.zero.zip(self.place.zero).map(|(a, b)| a - b).filter(|m| m.abs() < 1_000.0) {
+                for c in &mut self.channels {
+                    c.rf += moved;
+                    c.shown_hz += moved;
+                }
+                self.shunned.iter_mut().for_each(|s| s.0 += moved);
+            }
             self.place = place;
             self.channels.retain(|c| (place.lo..=place.hi).contains(&place.x(c.rf)));
         }
@@ -1200,6 +1209,37 @@ mod tests {
         assert!(signed("K9CT 5NN K9CT TU DE W1A").is_empty());
         assert!(signed("DE1ABC 5NN ").is_empty());
         assert!(alike("K9CT", "K9CE") && alike("K9CT", "K9T") && alike("W1AW", "W1AW/4") && !alike("K9CT", "N0AX"));
+    }
+
+    /// The dongle is 90 Hz off and put right: the lines go along, and go on
+    #[test]
+    fn lines_follow_a_correction() {
+        let rate = 48_000;
+        let mut air = Vec::new();
+        on_air(&mut air, "CQ CQ DE W1AW W1AW K CQ CQ DE W1AW W1AW K CQ CQ DE W1AW K", 310.0, 0.1, 22.0, rate);
+        on_air(&mut air, "CQ TEST WR9R WR9R TEST CQ TEST WR9R WR9R TEST CQ TEST WR9R", -790.0, 0.1, 25.0, rate);
+        noise(&mut air, 0.004);
+        let mut e = Engine::new(rate, true, Place::iq(VFO, 0, rate));
+        let (a, b) = air.split_at(rate as usize * 15);
+        run(&mut e, a, Place::iq(VFO, 0, rate));
+        let before = e.lines();
+        assert_eq!(before.iter().flatten().count(), 2);
+        for (i, off) in [20, 40, 60, 75, 85, 90].into_iter().enumerate() {
+            let n = rate as usize;
+            run(&mut e, &b[i * n..(i + 1) * n], Place::iq(VFO, off, rate));
+        }
+        run(&mut e, &b[6 * rate as usize..], Place::iq(VFO, 90, rate));
+        let after = e.lines();
+        for (x, y) in before.iter().zip(&after) {
+            match (x, y) {
+                (Some(x), Some(y)) => {
+                    assert!((y.hz - x.hz - 90).abs() <= 10, "{} to {}", x.hz, y.hz);
+                    assert!(y.text.starts_with(x.text.trim_end()) && y.text.len() > x.text.len() + 8, "{:?}", y);
+                }
+                (None, None) => {}
+                _ => panic!("{:?} {:?}", before, after),
+            }
+        }
     }
 
     #[test]

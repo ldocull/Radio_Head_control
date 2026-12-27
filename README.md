@@ -761,7 +761,9 @@ Then calibrate:
    against the radio's own sound on whatever is in your filter, in CW and SSB (it needs **Sound
    from the radio** in Setup, and about 20 seconds on one frequency). **ZERO** puts the display
    and the CW skimmer right at once. **Compensate** keeps them right by itself, from what it
-   measures in CW. A click on the correction beside it takes it out. The radio is never touched.
+   measures in CW. A click on the correction beside it takes it out.
+   The clock at the end shows how long the dongle has been running; hold the mouse over it for how
+   it drifted meanwhile. The radio is never touched.
 3. **Centre on carrier** (per mode) is only for any small difference left in one mode.
 
 The per-mode offsets start at **+1500 Hz** for
