@@ -760,7 +760,7 @@ Then calibrate:
    A cheap dongle drifts as it warms up. The SPAN row shows by how much, measured all the time
    against the radio's own sound on whatever is in your filter, in CW and SSB (it needs **Sound
    from the radio** in Setup, and about 20 seconds on one frequency). **ZERO** puts the display
-   and the CW skimmer right at once. **Compensate** keeps them right by itself, from what it
+   and the CW skimmer right at once: press it after a cold start, on the 400 Hz filter. **Compensate** keeps them right by itself, from what it
    measures in CW. A click on the correction beside it takes it out.
    The radio is never touched.
    A radio may move its IF for a wide crystal filter, and the whole picture jumps when the width
@@ -769,7 +769,9 @@ Then calibrate:
    (per rig, 0 unless you fill it in). To set it, calibrate as above, stay on the carrier, open the
    filter past that width and click **Measure the jump**, in CW and again in CW-R.
    The narrowest filter has its own pair of numbers under it, for when it sits elsewhere too: the
-   text over them says how to find them. **Compensate** waits while that filter is in use.
+   text over them says how to find them. Use a station on a ham band for these, not WWV: a K3's 250 Hz
+   filter was seen to sit elsewhere at 10.000 MHz only. With this filter in use **Compensate** waits
+   and **ZERO** is greyed out.
 3. **Centre on carrier** (per mode) is only for any small difference left in one mode.
 
 The per-mode offsets start at **+1500 Hz** for

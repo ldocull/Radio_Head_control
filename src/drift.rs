@@ -75,6 +75,13 @@ impl Tuned {
     }
 }
 
+impl Tuned {
+    /// Only the frequency differs
+    fn same_filter(&self, o: &Tuned) -> bool {
+        Tuned { vfo: o.vfo, ..*self } == *o
+    }
+}
+
 /// Bring each part of a spectrum to the same level: every value over the average around it.
 fn level(v: &mut [Complex32], reach: usize) {
     let mut sums = Vec::with_capacity(v.len() + 1);
@@ -418,9 +425,10 @@ impl Work {
             };
             let now = Instant::now();
             if tuned != self.tuned || is_tx {
-                // CW and voice each for itself
-                if tuned.is_some_and(|t| self.tuned.is_none_or(|o| o.cw != t.cw)) {
+                // Each mode and filter for itself: a radio may put another filter elsewhere
+                if tuned.is_some_and(|t| self.tuned.is_none_or(|o| !o.same_filter(&t))) {
                     self.found.clear();
+                    self.out.lock().unwrap().0 = None;
                 }
                 self.tuned = tuned.or(self.tuned.filter(|_| is_tx));
                 self.since = now + AFTER_TX;
@@ -610,6 +618,11 @@ mod tests {
         assert!(t(3, None, Some(600)).is_none() && t(3, Some(600), Some(800)).is_none());
         assert!(t(6, Some(600), None).is_none() && t(4, Some(600), None).is_none());
         assert!(t(2, None, Some(1500)).is_some_and(|t| !t.cw && t.base == 0));
+        // Tuning keeps what was measured; another filter or mode starts anew
+        let f = |vfo, mode, bw| Tuned::new(vfo, Some(mode), Some(600), Some(600), Some(bw)).unwrap();
+        assert!(f(7_030_000, 3, 400).same_filter(&f(7_031_000, 3, 400)));
+        assert!(!f(7_030_000, 3, 250).same_filter(&f(7_030_000, 3, 400)));
+        assert!(!f(7_030_000, 3, 400).same_filter(&f(7_030_000, 7, 400)));
     }
 
     #[test]

@@ -5369,7 +5369,7 @@ impl ElecraftP3App {
         const NARROW: &str = "The narrowest crystal filter may have its own place too. To find how far it \
             moves signals: on a band (not on WWV, where a K3 may differ), click ZERO with the filter \
             above it, change to this one, wait 20 s and read Drift. Enter that number with the sign \
-            turned round.\n\nCompensate waits while this filter is in use.";
+            turned round.\n\nCompensate waits while this filter is in use, and ZERO is greyed out.";
         let c = &mut self.config;
         ui.horizontal(|ui| {
             ui.label("CW filter of").on_hover_text(NARROW);
@@ -5406,9 +5406,7 @@ impl ElecraftP3App {
         self.drift_used = d.number;
         // (nor on the narrowest filter when that has its own place: a K3 does not put it in the
         // same one everywhere, and that would be taken for drift)
-        let own_place = self.config.rtl_narrow_cw != 0 || self.config.rtl_narrow_cwr != 0;
-        let bw = self.rig_state.lock().unwrap().bw_hz.unwrap_or(0);
-        if own_place && bw <= self.config.rtl_narrow_upto {
+        if self.on_own_place() {
             return;
         }
         if self.config.rtl_drift_auto {
@@ -5416,6 +5414,15 @@ impl ElecraftP3App {
                 self.config.rtl_drift = hz; // (saved at the end)
             }
         }
+    }
+
+    /// In CW on the narrowest filter, when that has its own numbers in Setup
+    fn on_own_place(&self) -> bool {
+        let c = &self.config;
+        let bw = self.rig_state.lock().unwrap().bw_hz.unwrap_or(0);
+        matches!(self.vfo_band_mode(TuneTarget::A).1, Some(3) | Some(7))
+            && (c.rtl_narrow_cw != 0 || c.rtl_narrow_cwr != 0)
+            && bw <= c.rtl_narrow_upto
     }
 
     /// The drift, ZERO and continuous compensation, in the SPAN row
@@ -5450,10 +5457,15 @@ impl ElecraftP3App {
         }
         tip += &format!("\nCorrection in use: {:+} Hz.", applied);
         ui.label(egui::RichText::new(text).monospace().color(color)).on_hover_text(tip);
+        let narrow = self.on_own_place();
         let zero = ui
-            .add_enabled(now.is_some(), egui::Button::new("ZERO"))
+            .add_enabled(now.is_some() && !narrow, egui::Button::new("ZERO"))
             .on_hover_text("Put the display right by the drift shown, now")
-            .on_disabled_hover_text("Nothing measured yet");
+            .on_disabled_hover_text(if narrow {
+                format!("Not with a CW filter of {} Hz or less: use a wider one, such as 400 Hz", self.config.rtl_narrow_upto)
+            } else {
+                "Nothing measured yet".to_string()
+            });
         if let Some(d) = now.filter(|_| zero.clicked()) {
             self.config.rtl_drift = d.hz.round() as i32;
             self.config.save();
