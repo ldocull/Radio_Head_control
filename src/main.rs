@@ -5315,6 +5315,8 @@ impl ElecraftP3App {
     /// Setup: how far the picture jumps when the radio takes a wide filter in CW and CW-R.
     /// (A K3 puts its IF elsewhere for it, one way in CW and the other in CW-R.)
     fn wide_filter_setup(&mut self, ui: &mut egui::Ui) {
+        /// No filter moves signals farther than this, Hz
+        const WIDE_MAX: f64 = 1_000.0;
         let c = &mut self.config;
         let values = |c: &AppConfig| {
             (c.rtl_wide_above, c.rtl_wide_cw, c.rtl_wide_cwr, c.rtl_narrow_upto, c.rtl_narrow_cw, c.rtl_narrow_cwr)
@@ -5340,15 +5342,21 @@ impl ElecraftP3App {
         let wide = matches!(mode.as_str(), "CW" | "CW-R") && bw.is_some_and(|b| b > self.config.rtl_wide_above);
         let measure = ui
             .add_enabled(wide, egui::Button::new("Measure the jump"))
-            .on_hover_text("Tuned to the carrier the narrow filter was calibrated on: fills in the jump for this mode")
+            .on_hover_text(
+                "Tuned exactly to the carrier the 400 Hz filter was calibrated on (WWV): fills in the \
+                 jump for this mode. Not for a station on the band: it takes the strongest signal \
+                 within 1 kHz.",
+            )
             .on_disabled_hover_text("In CW or CW-R, with the filter wider than the width set here");
         if measure.clicked() {
             let found = self.iq.spectrum().and_then(|sp| {
                 let floor = sp.median_db();
-                sp.strongest(-3_000.0, 3_000.0, 40.0).filter(|&(_, db)| db > floor + 15.0)
+                // (as far as a filter can move it, about where the VFO is without this correction)
+                let at = -((self.config.iq_offset() - self.config.rtl_wide_now) as f64);
+                sp.strongest(at - WIDE_MAX, at + WIDE_MAX, 0.0).filter(|&(_, db)| db > floor + 15.0)
             });
             self.iq_note = match found {
-                None => "No clear carrier within 3 kHz of VFO A.".into(),
+                None => "No clear carrier within 1 kHz of VFO A. Tune exactly to a steady one, such as WWV.".into(),
                 Some((f, _)) => {
                     // Where it would be drawn without this correction
                     let jump = (f + (self.config.iq_offset() - self.config.rtl_wide_now) as f64).round() as i32;
