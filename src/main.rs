@@ -636,6 +636,8 @@ struct ElecraftP3App {
     skimmer: skimmer::Skimmer,
     drift: drift::DriftMeter,
     warm_up: drift::WarmUp,
+    /// When the K3 was last asked where its IF is
+    if_asked: Instant,
     /// The last of its results that was used
     drift_used: u64,
     /// When it was last given the spots
@@ -957,6 +959,7 @@ impl ElecraftP3App {
             skimmer: Default::default(),
             drift: Default::default(),
             warm_up: Default::default(),
+            if_asked: Instant::now(),
             drift_used: 0,
             skim_spots: Instant::now(),
             scope_on_link: false,
@@ -5315,6 +5318,17 @@ impl ElecraftP3App {
             self.iq.set_drift_meter(feed);
         }
         let sending = self.config.has_iq() && self.config.iq_source == IqSource::Rtl && self.iq.status().1;
+        // Where the K3's IF is: only shown so far (does it move with the filter?)
+        if sending && self.config.radio == Radio::K3 && self.if_asked.elapsed() >= Duration::from_secs(1) {
+            self.if_asked = Instant::now();
+            let idle = {
+                let st = self.rig_state.lock().unwrap();
+                st.connected && !st.is_tx
+            };
+            if idle {
+                self.send_cat("FI;");
+            }
+        }
         self.warm_up.tick(Instant::now(), sending, self.drift.result().0);
         // By itself only from CW, where the radio's IF does not depend on the filter
         let Some(d) = self.drift.result().0.filter(|d| d.cw && d.number != self.drift_used) else { return };
@@ -5399,6 +5413,12 @@ impl ElecraftP3App {
                 .on_hover_ui(|ui| {
                     ui.label(egui::RichText::new(tip).monospace());
                 });
+        }
+        let digits = self.rig_state.lock().unwrap().if_digits;
+        if let Some(d) = digits.filter(|_| self.config.radio == Radio::K3) {
+            ui.separator();
+            ui.label(egui::RichText::new(format!("K3 IF ..{:04}", d)).monospace())
+                .on_hover_text("Where the K3 says the centre of its IF is: the last four digits, in Hz. Only shown; nothing is corrected by it.");
         }
     }
 
