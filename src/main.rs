@@ -731,6 +731,8 @@ struct ElecraftP3App {
     // the call last searched for in N3FJP's log
     history_seen: (String, Instant),
     history_asked: String,
+    // The call whose frame was closed with its X
+    history_closed: String,
     // DX spots from every feed (N3FJP, DX cluster, POTA), drawn as flags on the panadapter
     spots: spots::SpotList,
     cluster: feeds::Feed,
@@ -1016,6 +1018,7 @@ impl ElecraftP3App {
             central_rect: None,
             history_seen: (String::new(), Instant::now()),
             history_asked: String::new(),
+            history_closed: String::new(),
             cluster: feeds::Feed::new("DX cluster", spot_list.clone()),
             pota: feeds::Feed::new("POTA", spot_list.clone()),
             spots: spot_list,
@@ -2741,6 +2744,7 @@ impl ElecraftP3App {
         let host = self.config.rotator_host.clone();
         self.rotator
             .start(&host, self.config.rotator_port, Arc::clone(&self.running));
+        self.rotator.set_travel(self.config.rotator_travel_from.map(f32::from), self.config.rotator_last);
         // Only this app turns the rotator (AUTO / GO): PstRotatorAz's own tracking off
         self.rotator.manual_mode();
         self.rotator_auto_sent = None;
@@ -6632,6 +6636,7 @@ impl ElecraftP3App {
         let call = self.log_line.call();
         if call != self.history_seen.0 {
             self.history_seen = (call.clone(), Instant::now());
+            self.history_closed.clear();
         }
         if call.len() < 3 {
             self.history_asked.clear();
@@ -6645,6 +6650,9 @@ impl ElecraftP3App {
             } else {
                 ctx.request_repaint_after(SETTLE);
             }
+            return;
+        }
+        if self.history_closed == call {
             return;
         }
         let Some(h) = self.n3fjp.history().filter(|h| h.call == call && !h.qsos.is_empty()) else {
@@ -6678,7 +6686,8 @@ impl ElecraftP3App {
                 if total == 1 { "" } else { "s" }
             )
         };
-        egui::Area::new(egui::Id::new("call_history"))
+        const X: f32 = 24.0;
+        let frame = egui::Area::new(egui::Id::new("call_history"))
             .order(egui::Order::Foreground)
             // Clicks go through to the spectrum underneath
             .interactable(false)
@@ -6690,7 +6699,10 @@ impl ElecraftP3App {
                     .fill(ui.visuals().panel_fill.gamma_multiply(0.93))
                     .inner_margin(egui::Margin::symmetric(10.0, 6.0))
                     .show(ui, |ui| {
-                        ui.label(egui::RichText::new(title).size(15.0).strong().color(widgets::readable(accent)));
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(title).size(15.0).strong().color(widgets::readable(accent)));
+                            ui.add_space(X);
+                        });
                         ui.add_space(2.0);
                         egui::Grid::new("call_history_grid")
                             .num_columns(5)
@@ -6722,6 +6734,27 @@ impl ElecraftP3App {
                                 }
                             });
                     });
+            });
+        // The X that closes it, for this call; the log line keeps what it has
+        let corner = frame.response.rect.right_top() + egui::vec2(-X - 3.0, 3.0);
+        egui::Area::new(egui::Id::new("call_history_x"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(corner)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(X), egui::Sense::click());
+                let color = if resp.hovered() {
+                    ui.painter().rect_filled(rect, 4.0, egui::Color32::from_rgb(200, 50, 50));
+                    egui::Color32::WHITE
+                } else {
+                    widgets::dim()
+                };
+                let c = egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(9.0));
+                for ends in [[c.left_top(), c.right_bottom()], [c.right_top(), c.left_bottom()]] {
+                    ui.painter().line_segment(ends, egui::Stroke::new(1.8_f32, color));
+                }
+                if resp.on_hover_text("Close this list. The log line stays as it is.").clicked() {
+                    self.history_closed = call.clone();
+                }
             });
     }
 
@@ -6774,6 +6807,10 @@ impl ElecraftP3App {
         }
         // Keep the needles moving while the rotator turns, and follow band changes
         ctx.request_repaint_after(Duration::from_millis(250));
+        // (saved with the rest, at the end)
+        if let Some(az) = self.rotator.azimuth() {
+            self.config.rotator_last = self.rotator.overlap().map(|o| (az, o));
+        }
         let band_ok = self.rotator_band_ok();
         let n3_bearing = self.n3fjp_bearing();
         // A clicked bearing holds until N3FJP looks up a new one
@@ -6803,9 +6840,14 @@ impl ElecraftP3App {
             .map(|(_, d)| *d as f32)
             .or_else(|| self.rotator.target());
         let status = format!(
-            "{}\nAntenna, as PstRotatorAz gives it: {}\nBearing: {}\n{}",
+            "{}\nAntenna, as PstRotatorAz gives it: {}{}\nBearing: {}\n{}",
             self.rotator.status(),
             self.rotator.azimuth_as_sent().map_or("nothing".to_string(), |a| format!("{}°", a)),
+            match self.rotator.overlap() {
+                Some(true) => ", in the overlap",
+                None if self.rotator.azimuth().is_some() => ", in the overlap or not: known once it turns out of this quarter",
+                _ => "",
+            },
             match &bearing {
                 Some((call, d)) => format!("{}° ({})", d, call),
                 None => "none".to_string(),
@@ -7140,6 +7182,22 @@ impl ElecraftP3App {
         }
         if before != (self.config.rotator_meter, self.config.rotator_mid_south) {
             self.rotator_needle = None;
+            self.config.save();
+        }
+        let mut from = self.config.rotator_travel_from;
+        ui.horizontal(|ui| {
+            ui.label("Overlap (450° rotator), stop at:").on_hover_text(
+                "Where it stops turning counter-clockwise. The last 90° clockwise repeat the first \
+                 ones: OVERLAP lights there, told by the way the antenna turned.",
+            );
+            ui.selectable_value(&mut from, None, "None");
+            ui.selectable_value(&mut from, Some(180), "South");
+            ui.selectable_value(&mut from, Some(0), "North");
+        });
+        if from != self.config.rotator_travel_from {
+            self.config.rotator_travel_from = from;
+            self.config.rotator_last = None;
+            self.rotator.set_travel(from.map(f32::from), None);
             self.config.save();
         }
         ui.label("Bands the rotator is used on:").on_hover_text(

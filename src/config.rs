@@ -349,6 +349,12 @@ pub struct AppConfig {
     /// The middle of that meter's scale is south, not north
     #[serde(default)]
     pub rotator_mid_south: bool,
+    /// A rotator with 450 degrees of travel: the heading where that starts (0 or 180)
+    #[serde(default)]
+    pub rotator_travel_from: Option<u16>,
+    /// Heading and overlap when last heard, for the next start
+    #[serde(default)]
+    pub rotator_last: Option<(f32, bool)>,
     // Which Elecraft radio is on the COM port: the KX3 takes the same CAT commands as the
     // K3 but has different switch codes, menus and meter readings.
     #[serde(default)]
@@ -790,6 +796,8 @@ impl Default for AppConfig {
             rotator_bands: default_rotator_bands(),
             rotator_meter: false,
             rotator_mid_south: false,
+            rotator_travel_from: None,
+            rotator_last: None,
             setups: Default::default(),
             other_make: None,
             rigs: Vec::new(),

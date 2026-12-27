@@ -29,8 +29,63 @@ const MOVING_HOLD: Duration = Duration::from_secs(4);
 /// Heading changes smaller than this are sensor jitter, not turning.
 const MOVING_DEG: f32 = 2.0;
 
+/// How far a rotator goes past the full circle, degrees (a Yaesu's 450 in all)
+const PAST: f32 = 90.0;
+/// At its stop the heading may jitter across, by less than this.
+const AT_STOP: f32 = 5.0;
+/// Between two reports it cannot turn farther than this: it was turned unseen.
+const UNSEEN: f32 = 30.0;
+
+/// Tells whether a rotator with 450 degrees of travel is in the last 90 of them, where each
+/// heading comes a second time. The headings do not say it, but the way there does: into it
+/// goes only the way clockwise over its start.
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+struct Overlap {
+    /// The heading at the start of its travel; None: it has no such part
+    start: Option<f32>,
+    /// The last heading, from the start, clockwise: 0 to 359
+    last: Option<f32>,
+    /// Where it is along its whole travel, 0 to 450 from the start. None: not known yet
+    at: Option<f32>,
+    /// The answer. None: not known yet
+    inside: Option<bool>,
+}
+
+impl Overlap {
+    /// `before`: heading and answer when the program was last used, for the first report
+    fn heard(&mut self, az: f32, before: Option<(f32, bool)>) {
+        let Some(start) = self.start else {
+            self.inside = Some(false);
+            return;
+        };
+        let now = (az - start).rem_euclid(360.0);
+        // The short way from `a` to `b`
+        let turn = |a: f32, b: f32| (b - a + 180.0).rem_euclid(360.0) - 180.0;
+        let step = self.last.replace(now).map(|l| turn(l, now));
+        if (PAST + 2.0..360.0 - AT_STOP).contains(&now) {
+            // These headings come only once
+            self.at = Some(now);
+        } else {
+            self.at = match step {
+                Some(d) if d.abs() <= UNSEEN => self.at.map(|p| p + d),
+                Some(_) => None,
+                None => before.filter(|b| turn(b.0, az).abs() <= 3.0).map(|b| if b.1 { now + 360.0 } else { now }),
+            }
+            .filter(|p| (-2.0 * AT_STOP..=360.0 + PAST + 2.0 * AT_STOP).contains(p));
+        }
+        self.inside = match self.at {
+            Some(p) => Some(p >= 360.0),
+            None if now <= PAST + 2.0 => None,
+            None => Some(false),
+        };
+    }
+}
+
 #[derive(Default)]
 struct State {
+    overlap: Overlap,
+    // Heading and overlap from the last use
+    before: Option<(f32, bool)>,
     az: Option<(f32, Instant)>,
     target: Option<(f32, Instant)>,
     // Heading at the last real move, and when that was (None: not moved since starting)
@@ -78,10 +133,27 @@ impl RotatorLink {
         fresh(self.state.lock().unwrap().az)
     }
 
-    /// The antenna is in the part of its travel past the full circle, as far as PstRotatorAz
-    /// tells.
+    /// The antenna is in the part of its travel past the full circle: PstRotatorAz says so with
+    /// a heading above 360, or it was seen to turn there. None: not known.
+    pub fn overlap(&self) -> Option<bool> {
+        let az = self.azimuth_as_sent()?;
+        if az > 360.0 { Some(true) } else { self.state.lock().unwrap().overlap.inside }
+    }
+
     pub fn in_overlap(&self) -> bool {
-        self.azimuth_as_sent().is_some_and(|a| a > 360.0)
+        self.overlap() == Some(true)
+    }
+
+    /// Where the travel of a 450 degree rotator starts (its stop counter-clockwise), or None.
+    /// `before`: the heading and overlap when the program was last used.
+    pub fn set_travel(&self, start: Option<f32>, before: Option<(f32, bool)>) {
+        let mut st = self.state.lock().unwrap();
+        if st.overlap.start != start {
+            st.overlap = Overlap { start, ..Default::default() };
+        }
+        if st.az.is_none() {
+            st.before = before;
+        }
     }
 
     /// Heading the rotator is turning to, if heard from recently.
@@ -246,6 +318,8 @@ fn worker(
                     let mut st = state.lock().unwrap();
                     if let Some(a) = az {
                         st.az = Some((a, now));
+                        let before = st.before;
+                        st.overlap.heard(a, before);
                         st.moved = note_move(st.moved, a, now);
                     }
                     if let Some(t) = tga {
@@ -363,6 +437,62 @@ mod tests {
         // A spot clicked on 20 M from 40 M: looked up just before the radio got there
         assert!(!o.may_turn(false, Some(&a), s(100)));
         assert!(o.may_turn(true, Some(&a), s(101)));
+    }
+
+    #[test]
+    fn overlap_is_told_by_the_way_there() {
+        let go = |o: &mut Overlap, from: i32, to: i32| {
+            let step = if to > from { 3 } else { -3 };
+            let mut d = from;
+            while (to - d) * step > 0 {
+                o.heard(d.rem_euclid(360) as f32, None);
+                d += step;
+            }
+            o.heard(to.rem_euclid(360) as f32, None);
+            o.inside
+        };
+        // Larry's: travel from S (180) clockwise to N, S and on to W (630 = 270)
+        let new = || Overlap { start: Some(180.0), ..Default::default() };
+        let mut o = new();
+        assert_eq!(go(&mut o, 232, 235), None); // could be either
+        assert_eq!(go(&mut o, 235, 300), Some(false));
+        assert_eq!(go(&mut o, 300, 535), Some(false)); // N, E, 175
+        assert_eq!(go(&mut o, 535, 592), Some(true)); // over S: 232 in the overlap
+        assert_eq!(go(&mut o, 592, 630), Some(true)); // to its end
+        assert_eq!(go(&mut o, 630, 545), Some(true));
+        assert_eq!(go(&mut o, 545, 500), Some(false)); // back out over S
+        assert_eq!(go(&mut o, 500, 232), Some(false)); // over N and W: the first 232
+        // Down to the stop, with a trembling needle
+        assert_eq!(go(&mut o, 232, 180), Some(false));
+        for d in [179.0, 181.0, 178.0, 180.0, 183.0, 179.0, 190.0, 215.0] {
+            o.heard(d, None);
+            assert_eq!(o.inside, Some(false), "{d}");
+        }
+        // Turned while nothing was heard
+        assert_eq!(go(&mut o, 215, 400), Some(false));
+        o.heard(200.0, None);
+        assert_eq!(o.inside, None);
+        // As it was left the last time
+        let mut o = new();
+        o.heard(231.0, Some((232.0, true)));
+        assert_eq!(o.inside, Some(true));
+        let mut o = new();
+        o.heard(210.0, Some((232.0, true)));
+        assert_eq!(o.inside, None);
+        // Slowly over S, a degree at a time, both ways
+        let mut o = new();
+        for d in 150..=200 {
+            o.heard(d as f32, None);
+        }
+        assert_eq!(o.inside, Some(true));
+        for d in (150..=200).rev() {
+            o.heard(d as f32, None);
+        }
+        assert_eq!(o.inside, Some(false));
+        // A rotator without one
+        let mut o = Overlap::default();
+        o.heard(200.0, None);
+        assert_eq!(o.inside, Some(false));
     }
 
     #[test]
