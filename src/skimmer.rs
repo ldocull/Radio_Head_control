@@ -85,14 +85,16 @@ pub struct Place {
     hi: f64,
     /// Where the I/Q's middle is, in x: images are mirrored about it
     zero: Option<f64>,
+    /// What of that is the correction of a drift: that moves what was shown before
+    drift: f64,
 }
 
 impl Place {
     /// I/Q with its middle `offset` above VFO A. (The samples are first moved so that x is
     /// the distance from the VFO.)
-    pub fn iq(vfo: i64, offset: i32, rate: u32) -> Self {
+    pub fn iq(vfo: i64, offset: i32, drift: i32, rate: u32) -> Self {
         let half = (rate as f64 / 2.0 * 0.9).min(10_000.0);
-        Place { vfo: vfo as f64, base: vfo as f64, sign: 1.0, lo: -half, hi: half, zero: Some(offset as f64) }
+        Place { vfo: vfo as f64, base: vfo as f64, sign: 1.0, lo: -half, hi: half, zero: Some(offset as f64), drift: drift as f64 }
     }
 
     /// The radio's sound. None in modes where a tone's pitch does not tell its frequency.
@@ -114,7 +116,7 @@ impl Place {
             }
             None => (200.0, 3000.0),
         };
-        Some(Place { vfo, base, sign, lo: lo.max(150.0), hi: hi.min(4000.0), zero: None })
+        Some(Place { vfo, base, sign, lo: lo.max(150.0), hi: hi.min(4000.0), zero: None, drift: 0.0 })
     }
 
     fn rf(&self, x: f64) -> f64 {
@@ -404,8 +406,9 @@ impl Engine {
                 self.forget_spectrum();
             }
             // The dongle's drift was put right: the signals are the same ones, a little beside.
-            // (Another mode moves the I/Q's middle too, by far more, and them not at all.)
-            if let Some(moved) = place.zero.zip(self.place.zero).map(|(a, b)| a - b).filter(|m| m.abs() < 1_000.0) {
+            // (Another mode or filter moves the I/Q's middle too, and them not at all.)
+            let moved = place.drift - self.place.drift;
+            if moved != 0.0 {
                 for c in &mut self.channels {
                     c.rf += moved;
                     c.shown_hz += moved;
@@ -784,6 +787,8 @@ pub struct Skimmer {
     running: Arc<AtomicBool>,
     /// The I/Q's middle against VFO A
     offset: Arc<AtomicI32>,
+    /// ... and the drift correction in it
+    drift: Arc<AtomicI32>,
     known: Arc<Mutex<Arc<Vec<Known>>>>,
 }
 
@@ -793,8 +798,9 @@ impl Skimmer {
         *self.known.lock().unwrap() = Arc::new(known);
     }
 
-    pub fn set_offset(&self, hz: i32) {
+    pub fn set_offset(&self, hz: i32, drift: i32) {
         self.offset.store(hz, Ordering::Relaxed);
+        self.drift.store(drift, Ordering::Relaxed);
     }
 
     /// Listen there; None stops. The lines go into the radio's state (and so to a laptop).
@@ -817,6 +823,7 @@ impl Skimmer {
             rig: Arc::clone(rig),
             ctx: ctx.clone(),
             offset: Arc::clone(&self.offset),
+            drift: Arc::clone(&self.drift),
             known: Arc::clone(&self.known),
             engine: None,
             tx_until: None,
@@ -877,6 +884,7 @@ struct Work {
     rig: Arc<Mutex<RigState>>,
     ctx: egui::Context,
     offset: Arc<AtomicI32>,
+    drift: Arc<AtomicI32>,
     known: Arc<Mutex<Arc<Vec<Known>>>>,
     engine: Option<Engine>,
     tx_until: Option<Instant>,
@@ -899,7 +907,7 @@ impl Work {
         let (place, is_tx) = {
             let st = self.rig.lock().unwrap();
             let place = if is_iq {
-                Some(Place::iq(st.frequency, self.offset.load(Ordering::Relaxed), rate))
+                Some(Place::iq(st.frequency, self.offset.load(Ordering::Relaxed), self.drift.load(Ordering::Relaxed), rate))
             } else {
                 Place::sound(st.frequency, st.mode_a, st.cw_pitch_hz, st.center_hz, st.bw_hz)
             };
@@ -1000,7 +1008,7 @@ mod tests {
         let mut m = Mixer::new(rate as f64);
         air.iter_mut().for_each(|o| *o += m.next(600.0 - 5000.0) * 0.05);
         noise(&mut air, 0.004);
-        let place = Place::iq(VFO, 5000, rate);
+        let place = Place::iq(VFO, 5000, 0, rate);
         let mut e = Engine::new(rate, true, place);
         run(&mut e, &air, place);
         let got = texts(&e);
@@ -1011,14 +1019,14 @@ mod tests {
         }
         // Tuned away by 1 kHz the lines stay the same, on the same frequencies
         let before = e.lines();
-        let place = Place::iq(VFO + 1000, 5000, rate);
+        let place = Place::iq(VFO + 1000, 5000, 0, rate);
         let mut quiet = vec![Complex32::default(); rate as usize];
         noise(&mut quiet, 0.004);
         run(&mut e, &quiet, place);
         let hz = |l: &[Option<Line>]| l.iter().map(|l| l.as_ref().map(|l| l.hz)).collect::<Vec<_>>();
         assert_eq!(hz(&before), hz(&e.lines()));
         // Off the band they go
-        run(&mut e, &quiet, Place::iq(VFO + 100_000, 5000, rate));
+        run(&mut e, &quiet, Place::iq(VFO + 100_000, 5000, 0, rate));
         assert!(e.lines().iter().all(|l| l.is_none()));
     }
 
@@ -1055,7 +1063,7 @@ mod tests {
             on_air(&mut air, &format!("CQ CQ DE K{i}ABC K{i}ABC K CQ CQ DE K{i}ABC K{i}ABC K"), *at, 0.1, 22.0 + i as f32, rate);
         }
         noise(&mut air, 0.004);
-        let place = Place::iq(VFO, 0, rate);
+        let place = Place::iq(VFO, 0, 0, rate);
         let mut e = Engine::new(rate, true, place);
         let mut kept: Vec<i64> = Vec::new();
         for (i, b) in air.chunks(960).enumerate() {
@@ -1082,12 +1090,12 @@ mod tests {
             on_air(&mut air, &format!("CQ CQ DE {call} {call} K CQ CQ DE {call} {call} K"), i as f64 * 500.0 - 1000.0, 0.1, 24.0, rate);
         }
         noise(&mut air, 0.004);
-        let mut e = Engine::new(rate, true, Place::iq(VFO, 0, rate));
-        run(&mut e, &air[..rate as usize * 18], Place::iq(VFO, 0, rate));
+        let mut e = Engine::new(rate, true, Place::iq(VFO, 0, 0, rate));
+        run(&mut e, &air[..rate as usize * 18], Place::iq(VFO, 0, 0, rate));
         let first: Vec<i64> = e.lines().into_iter().flatten().map(|l| l.hz - VFO).collect();
         assert_eq!(first.len(), 5, "{:?}", first);
         // 4 kHz up; the I/Q's middle stays where it is here
-        let up = Place::iq(VFO + 4000, -4000, rate);
+        let up = Place::iq(VFO + 4000, -4000, 0, rate);
         run(&mut e, &air[rate as usize * 18..rate as usize * 21], up);
         let soon: Vec<i64> = e.lines().into_iter().flatten().map(|l| l.hz - VFO).collect();
         assert_eq!(first, soon);
@@ -1138,7 +1146,7 @@ mod tests {
             air.iter_mut().for_each(|o| *o += m.next(at) * a);
         }
         noise(&mut air, 0.004);
-        let place = Place::iq(VFO, 0, rate);
+        let place = Place::iq(VFO, 0, 0, rate);
         let mut e = Engine::new(rate, true, place);
         let mut worst = 0;
         for b in air.chunks(960) {
@@ -1163,7 +1171,7 @@ mod tests {
         on_air(&mut air, "CQ CQ DE N0AX N0AX K CQ CQ DE N0AX N0AX K", -900.0, 0.1, 22.0, rate);
         on_air(&mut air, "CQ TEST VE3NEA VE3NEA TEST CQ TEST VE3NEA TEST", 2000.0, 0.1, 25.0, rate);
         noise(&mut air, 0.004);
-        let place = Place::iq(VFO, 0, rate);
+        let place = Place::iq(VFO, 0, 0, rate);
         let spot = |call: &str, off: i64, min: u64| Known { call: call.into(), hz: VFO + off, age: Duration::from_secs(min * 60) };
         let known = Arc::new(vec![spot("K1OLD", 350, 15), spot("W1AW", 400, 2), spot("JA1XYZ", -900, 1), spot("DL1ABC", 5000, 1)]);
         let mut first = Vec::new();
@@ -1219,16 +1227,20 @@ mod tests {
         on_air(&mut air, "CQ CQ DE W1AW W1AW K CQ CQ DE W1AW W1AW K CQ CQ DE W1AW K", 310.0, 0.1, 22.0, rate);
         on_air(&mut air, "CQ TEST WR9R WR9R TEST CQ TEST WR9R WR9R TEST CQ TEST WR9R", -790.0, 0.1, 25.0, rate);
         noise(&mut air, 0.004);
-        let mut e = Engine::new(rate, true, Place::iq(VFO, 0, rate));
+        let mut e = Engine::new(rate, true, Place::iq(VFO, 0, 0, rate));
         let (a, b) = air.split_at(rate as usize * 15);
-        run(&mut e, a, Place::iq(VFO, 0, rate));
+        run(&mut e, a, Place::iq(VFO, 0, 0, rate));
         let before = e.lines();
         assert_eq!(before.iter().flatten().count(), 2);
         for (i, off) in [20, 40, 60, 75, 85, 90].into_iter().enumerate() {
             let n = rate as usize;
-            run(&mut e, &b[i * n..(i + 1) * n], Place::iq(VFO, off, rate));
+            run(&mut e, &b[i * n..(i + 1) * n], Place::iq(VFO, off, off, rate));
         }
-        run(&mut e, &b[6 * rate as usize..], Place::iq(VFO, 90, rate));
+        // The K3 takes another filter: its IF goes 550 Hz away, and the I/Q with it
+        let if_moved = 550;
+        let mut m = Mixer::new(rate as f64);
+        let b: Vec<Complex32> = b.iter().map(|&s| s * m.next(-if_moved as f64)).collect();
+        run(&mut e, &b[6 * rate as usize..], Place::iq(VFO, 90 + if_moved, 90, rate));
         let after = e.lines();
         for (x, y) in before.iter().zip(&after) {
             match (x, y) {
@@ -1248,7 +1260,7 @@ mod tests {
         let mut air = Vec::new();
         on_air(&mut air, A, 200.0, 0.1, 25.0, rate);
         noise(&mut air, 0.004);
-        let place = Place::iq(VFO, 0, rate);
+        let place = Place::iq(VFO, 0, 0, rate);
         let mut e = Engine::new(rate, true, place);
         run(&mut e, &air, place);
         let before = texts(&e);

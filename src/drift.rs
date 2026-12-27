@@ -260,63 +260,6 @@ pub fn next_step(now: i32, wanted: f32) -> Option<i32> {
     (off.abs() >= 2.0).then(|| now + (off * 0.5).clamp(-20.0, 20.0).round() as i32)
 }
 
-/// How long the dongle has been running, and how it drifted meanwhile.
-#[derive(Default)]
-pub struct WarmUp {
-    on: Option<Instant>,
-    /// Last seen sending
-    seen: Option<Instant>,
-    /// (seconds since it was turned on, whole correction), one a minute at most
-    list: Vec<(u64, f32)>,
-}
-
-/// A pause shorter than this (other settings, a reconnect) does not cool it down
-const PAUSE: Duration = Duration::from_secs(120);
-
-impl WarmUp {
-    /// `sending`: its data comes in now
-    pub fn tick(&mut self, now: Instant, sending: bool, drift: Option<Drift>) {
-        if sending {
-            if self.seen.is_none_or(|s| now.duration_since(s) > PAUSE) {
-                *self = WarmUp { on: Some(now), ..Default::default() };
-            }
-            self.seen = Some(now);
-        } else if self.seen.is_some_and(|s| now.duration_since(s) > PAUSE) {
-            *self = Default::default();
-        }
-        let Some(on) = self.on else { return };
-        // (measured since then, and just now)
-        if let Some(d) = drift.filter(|d| d.at >= on && now.duration_since(d.at) < Duration::from_secs(10)) {
-            let secs = d.at.duration_since(on).as_secs();
-            if self.list.last().is_none_or(|l| secs / 60 > l.0 / 60) && self.list.len() < 3000 {
-                self.list.push((secs, d.hz));
-            }
-        }
-    }
-
-    pub fn secs(&self, now: Instant) -> Option<u64> {
-        self.on.map(|t| now.duration_since(t).as_secs())
-    }
-
-    /// Some of the list, closer together at the start: (seconds, whole correction)
-    pub fn story(&self) -> Vec<(u64, f32)> {
-        const AT: [u64; 17] = [0, 1, 2, 3, 5, 7, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 360];
-        AT.iter()
-            .enumerate()
-            .filter_map(|(i, m)| {
-                let next = AT.get(i + 1).copied().unwrap_or(u64::MAX / 60);
-                self.list.iter().find(|l| l.0 >= m * 60 && l.0 < next * 60).copied()
-            })
-            .collect()
-    }
-}
-
-/// Minutes and seconds, or with hours
-pub fn clock(secs: u64) -> String {
-    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
-    if h > 0 { format!("{}:{:02}:{:02}", h, m, s) } else { format!("{}:{:02}", m, s) }
-}
-
 #[derive(Default)]
 pub struct DriftMeter {
     device: String,
@@ -667,35 +610,6 @@ mod tests {
         assert!(t(3, None, Some(600)).is_none() && t(3, Some(600), Some(800)).is_none());
         assert!(t(6, Some(600), None).is_none() && t(4, Some(600), None).is_none());
         assert!(t(2, None, Some(1500)).is_some_and(|t| !t.cw && t.base == 0));
-    }
-
-    #[test]
-    fn the_warm_up_is_kept() {
-        let t0 = Instant::now();
-        let s = Duration::from_secs;
-        let mut w = WarmUp::default();
-        w.tick(t0, false, None);
-        assert!(w.secs(t0).is_none());
-        // On after 5 s; a measurement every 3 s from 25 s on, for 70 minutes, with a gap
-        for i in 5..4200u64 {
-            let now = t0 + s(i);
-            let d = (i >= 30 && !(600..840).contains(&i)).then(|| Drift { hz: 100.0 - i as f32 / 60.0, cw: true, at: now, number: i });
-            // (a short pause in between, as for new settings)
-            w.tick(now, !(2000..2060).contains(&i), d);
-        }
-        let now = t0 + s(4200);
-        assert_eq!(w.secs(now), Some(4195));
-        let v = w.story();
-        assert_eq!(v[0].0, 25);
-        let mins: Vec<u64> = v.iter().map(|x| x.0 / 60).collect();
-        assert_eq!(mins, [0, 1, 2, 3, 5, 7, 13, 15, 20, 30, 45, 60]);
-        assert!((v[11].1 - 40.0).abs() < 1.5, "{:?}", v);
-        // Off for a while: it starts anew
-        w.tick(now + s(200), false, None);
-        assert!(w.secs(now + s(200)).is_none() && w.story().is_empty());
-        w.tick(now + s(300), true, None);
-        assert_eq!(w.secs(now + s(310)), Some(10));
-        assert_eq!((clock(65), clock(3725)), ("1:05".to_string(), "1:02:05".to_string()));
     }
 
     #[test]

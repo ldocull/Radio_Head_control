@@ -424,7 +424,6 @@ pub struct RigState {
     // on, BW / IS replies are VFO B's.
     pub bset: Option<bool>,
     pub cw_pitch_hz: Option<u32>, // CW; (10 Hz units on the wire)
-    pub if_digits: Option<u32>, // FI; (K3) last four digits of where its IF centre is, Hz
     // CW keyer speed in WPM (KS;)
     pub keyer_wpm: Option<u32>,
     // KY; reply: the K3's CW text buffer is full. ky_replies counts the replies, so the
@@ -494,7 +493,6 @@ impl Default for RigState {
             center_b_hz: None,
             bset: None,
             cw_pitch_hz: None,
-            if_digits: None,
             keyer_wpm: None,
             ky_full: false,
             ky_replies: 0,
@@ -736,8 +734,6 @@ fn serial_worker(
     let re_is = Regex::new(r"IS (\d{4});").unwrap();
     // CW pitch, 10 Hz units (anchored: "CW" can turn up inside other text)
     let re_cwp = Regex::new(r"^CW(\d{2});").unwrap();
-    // Where the K3's IF centre is: the last four digits (8 21x xxx Hz)
-    let re_fi = Regex::new(r"^FI(\d{4});").unwrap();
     let re_ks = Regex::new(r"^KS(\d{3});").unwrap();
     let re_ky = Regex::new(r"^KY([0-2]);").unwrap();
     // Power output, tenths of a watt: three digits from a KX3, four from yaesu.rs (100 W)
@@ -1194,11 +1190,6 @@ fn serial_worker(
                             if let Ok(v) = c[1].parse::<u32>() {
                                 changed |= st.cw_pitch_hz != Some(v * 10);
                                 st.cw_pitch_hz = Some(v * 10);
-                            }
-                        } else if let Some(c) = re_fi.captures(&msg) {
-                            if let Ok(v) = c[1].parse::<u32>() {
-                                changed |= st.if_digits != Some(v);
-                                st.if_digits = Some(v);
                             }
                         } else if let Some(c) = re_is.captures(&msg) {
                             // In BSET the radio answers for VFO B

@@ -635,9 +635,6 @@ struct ElecraftP3App {
     scope: scope::Scope,
     skimmer: skimmer::Skimmer,
     drift: drift::DriftMeter,
-    warm_up: drift::WarmUp,
-    /// When the K3 was last asked where its IF is
-    if_asked: Instant,
     /// The last of its results that was used
     drift_used: u64,
     /// When it was last given the spots
@@ -958,8 +955,6 @@ impl ElecraftP3App {
             scope: Default::default(),
             skimmer: Default::default(),
             drift: Default::default(),
-            warm_up: Default::default(),
-            if_asked: Instant::now(),
             drift_used: 0,
             skim_spots: Instant::now(),
             scope_on_link: false,
@@ -2635,7 +2630,7 @@ impl ElecraftP3App {
         };
         // The carrier should sit at -default offset (where the display puts VFO A)
         let mode = self.config.mode.clone();
-        let want = -(config::rtl_default_offset(&mode) as f64);
+        let want = -((config::rtl_default_offset(&mode) + self.config.rtl_wide_now) as f64);
         let err = f - want;
         // Retuning the dongle up moves the samples down (mirrored when swapped)
         let step = if self.config.rtl_swap { -err } else { err };
@@ -4286,7 +4281,8 @@ impl ElecraftP3App {
                                         if ui
                                             .button("Calibrate on carrier")
                                             .on_hover_text(
-                                                "Tune VFO A exactly to a steady carrier (WWV, a beacon), \
+                                                "Select the narrowest CW filter first: a radio may put its IF elsewhere for a wide one.\n\n\
+                                                 Tune VFO A exactly to a steady carrier (WWV, a beacon), \
                                                  ideally in CW, then click: the IF frequency is corrected \
                                                  so the carrier sits on the centre line. This takes up \
                                                  the radio's and the dongle's frequency errors for every mode \
@@ -4298,6 +4294,14 @@ impl ElecraftP3App {
                                             self.iq_note = self.calibrate_rtl_if();
                                         }
                                     });
+                                    ui.end_row();
+
+                                    ui.label("");
+                                    ui.label(
+                                        egui::RichText::new("Calibrate on WWV in CW, with the narrowest filter.")
+                                            .small()
+                                            .color(widgets::dim()),
+                                    );
                                     ui.end_row();
 
                                     ui.label("Dongle:");
@@ -4400,7 +4404,9 @@ impl ElecraftP3App {
                                         ui.horizontal(|ui| {
                                             let mode = self.config.mode.clone();
                                             ui.label(format!("Offset ({})", mode));
-                                            let mut off = self.config.iq_offset();
+                                            // (without what the wide filter adds, which is set below)
+                                            let wide = if rtl { self.config.rtl_wide_now } else { 0 };
+                                            let mut off = self.config.iq_offset() - wide;
                                             if ui
                                                 .add(
                                                     egui::DragValue::new(&mut off)
@@ -4415,7 +4421,7 @@ impl ElecraftP3App {
                                                 )
                                                 .changed()
                                             {
-                                                self.config.set_iq_offset(&mode, off);
+                                                self.config.set_iq_offset(&mode, off + wide);
                                                 self.config.save();
                                             }
                                             if ui
@@ -4453,6 +4459,7 @@ impl ElecraftP3App {
                                             ui.label(egui::RichText::new(&self.iq_note).small());
                                         }
                                         if rtl {
+                                            self.wide_filter_setup(ui);
                                             return;
                                         }
                                         ui.horizontal(|ui| {
@@ -5272,7 +5279,7 @@ impl ElecraftP3App {
         } else {
             Some(self.config.cw_audio_in.clone()).filter(|d| !d.is_empty()).map(skimmer::Ear::Sound)
         };
-        self.skimmer.set_offset(self.config.iq_offset());
+        self.skimmer.set_offset(self.config.iq_offset(), if self.config.iq_source == IqSource::Rtl { self.config.rtl_drift } else { 0 });
         if on && self.skim_spots.elapsed() >= Duration::from_secs(1) {
             // The spots it can use (whichever flags are hidden on the panadapter)
             self.skim_spots = Instant::now();
@@ -5304,6 +5311,54 @@ impl ElecraftP3App {
         }
     }
 
+    /// Setup: how far the picture jumps when the radio takes a wide filter in CW and CW-R.
+    /// (A K3 puts its IF elsewhere for it, one way in CW and the other in CW-R.)
+    fn wide_filter_setup(&mut self, ui: &mut egui::Ui) {
+        let c = &mut self.config;
+        let before = (c.rtl_wide_above, c.rtl_wide_cw, c.rtl_wide_cwr);
+        const TIP: &str = "A radio may move its IF when it changes from a narrow crystal filter to a wide \
+            one, and the whole picture jumps (a K3 does). Enter how far signals jump, to the right \
+            is +, and the picture stays where it is.\n\nCalibrate with the narrowest filter first.";
+        ui.horizontal(|ui| {
+            ui.label("CW filter wider than").on_hover_text(TIP);
+            ui.add(egui::DragValue::new(&mut c.rtl_wide_above).range(50..=4_000).speed(10).suffix(" Hz"))
+                .on_hover_text("The widest setting at which the narrow filter is still in use");
+            ui.label("moves signals:");
+        });
+        ui.horizontal(|ui| {
+            ui.label("CW");
+            ui.add(egui::DragValue::new(&mut c.rtl_wide_cw).range(-3_000..=3_000).suffix(" Hz")).on_hover_text(TIP);
+            ui.label("CW-R");
+            ui.add(egui::DragValue::new(&mut c.rtl_wide_cwr).range(-3_000..=3_000).suffix(" Hz")).on_hover_text(TIP);
+        });
+        if before != (c.rtl_wide_above, c.rtl_wide_cw, c.rtl_wide_cwr) {
+            c.save();
+        }
+        let bw = self.rig_state.lock().unwrap().bw_hz;
+        let mode = self.config.mode.clone();
+        let wide = matches!(mode.as_str(), "CW" | "CW-R") && bw.is_some_and(|b| b > self.config.rtl_wide_above);
+        let measure = ui
+            .add_enabled(wide, egui::Button::new("Measure the jump"))
+            .on_hover_text("Tuned to the carrier the narrow filter was calibrated on: fills in the jump for this mode")
+            .on_disabled_hover_text("In CW or CW-R, with the filter wider than the width set here");
+        if measure.clicked() {
+            let found = self.iq.spectrum().and_then(|sp| {
+                let floor = sp.median_db();
+                sp.strongest(-3_000.0, 3_000.0, 40.0).filter(|&(_, db)| db > floor + 15.0)
+            });
+            self.iq_note = match found {
+                None => "No clear carrier within 3 kHz of VFO A.".into(),
+                Some((f, _)) => {
+                    // Where it would be drawn without this correction
+                    let jump = (f + (self.config.iq_offset() - self.config.rtl_wide_now) as f64).round() as i32;
+                    *(if mode == "CW" { &mut self.config.rtl_wide_cw } else { &mut self.config.rtl_wide_cwr }) = jump;
+                    self.config.save();
+                    format!("{}: the wide filter moves signals by {:+} Hz.", mode, jump)
+                }
+            };
+        }
+    }
+
     /// The RTL-SDR's drift: measured against the radio's sound in CW and SSB, and taken up
     /// step by step when that is wanted.
     fn sync_drift(&mut self, ctx: &egui::Context) {
@@ -5317,19 +5372,6 @@ impl ElecraftP3App {
         if let Some(feed) = self.drift.set(device, range, &self.rig_state, ctx) {
             self.iq.set_drift_meter(feed);
         }
-        let sending = self.config.has_iq() && self.config.iq_source == IqSource::Rtl && self.iq.status().1;
-        // Where the K3's IF is: only shown so far (does it move with the filter?)
-        if sending && self.config.radio == Radio::K3 && self.if_asked.elapsed() >= Duration::from_secs(1) {
-            self.if_asked = Instant::now();
-            let idle = {
-                let st = self.rig_state.lock().unwrap();
-                st.connected && !st.is_tx
-            };
-            if idle {
-                self.send_cat("FI;");
-            }
-        }
-        self.warm_up.tick(Instant::now(), sending, self.drift.result().0);
         // By itself only from CW, where the radio's IF does not depend on the filter
         let Some(d) = self.drift.result().0.filter(|d| d.cw && d.number != self.drift_used) else { return };
         self.drift_used = d.number;
@@ -5397,28 +5439,6 @@ impl ElecraftP3App {
                 self.config.rtl_drift_auto = false;
                 self.config.save();
             }
-        }
-        if let Some(secs) = self.warm_up.secs(Instant::now()) {
-            let story = self.warm_up.story();
-            let mut tip = String::from("How long the RTL-SDR has been sending to this program.");
-            if let Some(first) = story.first() {
-                tip += "\n\nIts whole drift since then (and the change from the first):";
-                for (at, hz) in &story {
-                    tip += &format!("\n{:>8}   {:+5.0} Hz   ({:+.0})", drift::clock(*at), hz, (hz - first.1).round() + 0.0);
-                }
-            } else {
-                tip += "\n\nThe drift is noted here as it is measured.";
-            }
-            ui.label(egui::RichText::new(format!("on {}", drift::clock(secs))).monospace().color(widgets::dim()))
-                .on_hover_ui(|ui| {
-                    ui.label(egui::RichText::new(tip).monospace());
-                });
-        }
-        let digits = self.rig_state.lock().unwrap().if_digits;
-        if let Some(d) = digits.filter(|_| self.config.radio == Radio::K3) {
-            ui.separator();
-            ui.label(egui::RichText::new(format!("K3 IF ..{:04}", d)).monospace())
-                .on_hover_text("Where the K3 says the centre of its IF is: the last four digits, in Hz. Only shown; nothing is corrected by it.");
         }
     }
 
@@ -8520,6 +8540,8 @@ impl eframe::App for ElecraftP3App {
         }
         self.sync_cw_decode(ctx);
         self.sync_scope(ctx);
+        let bw = self.rig_state.lock().unwrap().bw_hz;
+        self.config.follow_width(bw);
         self.sync_skimmer(ctx);
         self.sync_drift(ctx);
         self.bset_tick();

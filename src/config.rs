@@ -435,6 +435,17 @@ pub struct AppConfig {
     pub rtl_drift: i32,
     #[serde(default)]
     pub rtl_drift_auto: bool,
+    /// A radio may put its IF elsewhere for a wide crystal filter (a K3 does): how far signals
+    /// jump in CW and CW-R when the filter is set wider than this, Hz, to the right is +
+    #[serde(default = "default_wide_above")]
+    pub rtl_wide_above: u32,
+    #[serde(default)]
+    pub rtl_wide_cw: i32,
+    #[serde(default)]
+    pub rtl_wide_cwr: i32,
+    /// What the display is moved for that now
+    #[serde(skip)]
+    pub rtl_wide_now: i32,
     // Start rtl_tcp when it is not running (this PC only), and where it is ("" = look in an
     // rtl-sdr folder beside the program, then beside the program)
     #[serde(default = "default_true")]
@@ -462,6 +473,10 @@ pub fn rtl_default_offset(mode: &str) -> i32 {
         "LSB" | "DATA-R" => -1_500,
         _ => 0,
     }
+}
+
+fn default_wide_above() -> u32 {
+    400
 }
 
 fn default_watchdog_ms() -> u32 {
@@ -786,6 +801,10 @@ impl Default for AppConfig {
             rtl_offsets: Default::default(),
             rtl_drift: 0,
             rtl_drift_auto: false,
+            rtl_wide_above: default_wide_above(),
+            rtl_wide_cw: 0,
+            rtl_wide_cwr: 0,
+            rtl_wide_now: 0,
             rtl_autostart: true,
             rtl_tcp_path: String::new(),
         }
@@ -1076,6 +1095,9 @@ impl AppConfig {
         all.insert("bare_skim".into(), false.into());
         all.insert("rtl_drift".into(), 0.into());
         all.insert("rtl_drift_auto".into(), false.into());
+        all.insert("rtl_wide_above".into(), default_wide_above().into());
+        all.insert("rtl_wide_cw".into(), 0.into());
+        all.insert("rtl_wide_cwr".into(), 0.into());
         all.insert("kpa15_used".into(), false.into());
         all.insert("kat_used".into(), false.into());
         all.insert("remote_spectrum".into(), default_remote_spectrum().into());
@@ -1319,16 +1341,30 @@ impl AppConfig {
             return 0; // it knows its own frequencies
         }
         if self.iq_source == IqSource::Rtl {
-            self.rtl_offsets.get(mode).copied().unwrap_or(rtl_default_offset(mode)) + self.rtl_drift
+            self.rtl_offsets.get(mode).copied().unwrap_or(rtl_default_offset(mode))
+                + self.rtl_drift
+                + if mode == self.mode { self.rtl_wide_now } else { 0 }
         } else {
             self.iq_offsets.get(mode).copied().unwrap_or(self.iq_offset_hz)
         }
     }
 
+    /// The radio's filter is this wide: move the display when it is the wide one in CW.
+    pub fn follow_width(&mut self, bw: Option<u32>) {
+        let jump = match self.mode.as_str() {
+            "CW" => self.rtl_wide_cw,
+            "CW-R" => self.rtl_wide_cwr,
+            _ => 0,
+        };
+        let wide = self.iq_source == IqSource::Rtl && bw.is_some_and(|b| b > self.rtl_wide_above);
+        self.rtl_wide_now = if wide { -jump } else { 0 };
+    }
+
     /// Set the I/Q offset for `mode` (for the source in use).
     pub fn set_iq_offset(&mut self, mode: &str, hz: i32) {
         if self.iq_source == IqSource::Rtl {
-            self.rtl_offsets.insert(mode.to_string(), hz - self.rtl_drift);
+            let wide = if mode == self.mode { self.rtl_wide_now } else { 0 };
+            self.rtl_offsets.insert(mode.to_string(), hz - self.rtl_drift - wide);
         } else {
             self.iq_offsets.insert(mode.to_string(), hz);
         }
@@ -1555,6 +1591,33 @@ mod tests {
         assert_eq!(c.rtl_drift, 85);
         c.iq_source = IqSource::Sound;
         assert_eq!(c.iq_offset_in("CW"), 0);
+    }
+
+    /// Larry's K3 on WWV: 652 Hz to the right in CW from the 400 to the 2100 Hz filter, 452 to
+    /// the left in CW-R
+    #[test]
+    fn the_wide_filter_does_not_move_the_picture() {
+        let mut c = AppConfig { iq_source: IqSource::Rtl, mode: "CW".into(), ..AppConfig::default() };
+        c.follow_width(Some(2100));
+        assert_eq!(c.iq_offset(), 0);
+        (c.rtl_wide_cw, c.rtl_wide_cwr) = (652, -452);
+        for (mode, bw, want) in [("CW", 400, 0), ("CW", 450, -652), ("CW", 250, 0), ("CW-R", 2100, 452), ("CW-R", 400, 0), ("USB", 2800, 1500)] {
+            c.mode = mode.into();
+            c.follow_width(Some(bw));
+            assert_eq!(c.iq_offset(), want, "{} {}", mode, bw);
+        }
+        // Another mode's offset is its own, and setting one leaves the jump out of it
+        c.mode = "CW".into();
+        c.follow_width(Some(2100));
+        assert_eq!((c.iq_offset_in("CW-R"), c.iq_offset_in("USB")), (0, 1500));
+        c.set_iq_offset("CW", -640);
+        assert_eq!((c.rtl_offsets["CW"], c.iq_offset()), (12, -640));
+        c.follow_width(None);
+        assert_eq!(c.iq_offset(), 12);
+        // Kept with the settings, but not what is in use now
+        c.follow_width(Some(2100));
+        let c = AppConfig::read(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!((c.rtl_wide_above, c.rtl_wide_cw, c.rtl_wide_cwr, c.rtl_wide_now), (400, 652, -452, 0));
     }
 
     /// The Audio deck is remembered, and a version without it still reads the settings
