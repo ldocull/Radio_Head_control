@@ -943,7 +943,7 @@ The Antennas menu also opens the **Antenna Selector** and the **KAT500**.
 - Set the middle and the range, or the start and the end, or click **Whole band**. The middle follows
   VFO A until you type one. Power (5 W at first, 20 W at most) and range are remembered.
 - **Listen first: SWEEP transmits.** The radio goes to CW at that power, TUNE comes on, and VFO A steps
-  through the range with about 40 readings, about 10 seconds. **CANCEL** or Esc stops it.
+  through the range with about 40 readings, about 10 to 20 seconds. **CANCEL** or Esc stops it.
 - Afterwards the frequency, mode and power are put back. Your call can be sent in CW at the end.
 - It stays within the US band edges, 500 Hz inside them; a sweep reaching past is cut. 60 m and 2 m
   are left out. **The edges are those of the whole band: your license may allow less.**

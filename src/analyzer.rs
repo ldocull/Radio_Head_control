@@ -239,12 +239,35 @@ impl<P: Read + Write + ?Sized> Radio<'_, P> {
         }))
     }
 
+    /// Send `set` until the answer to `ask` is `want`
+    fn until(&mut self, set: &str, ask: &str, want: &str) -> bool {
+        for _ in 0..12 {
+            if !set.is_empty() {
+                self.send(set);
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            if self.ask(ask, &want[..2], want.len()).as_deref() == Some(want) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        false
+    }
+
     /// Back to receive, and see that it is so
     fn unkey(&mut self) -> bool {
-        for _ in 0..6 {
-            self.send("RX;");
+        // A K3 may take more than a second to leave TUNE (seen on Larry's): RX goes at once
+        // and again now and then, and the answer is waited for
+        let t0 = Instant::now();
+        let mut sent: Option<Instant> = None;
+        while t0.elapsed() < Duration::from_secs(6) {
+            if sent.is_none_or(|t| t.elapsed() > Duration::from_millis(1000)) {
+                self.send("RX;");
+                sent = Some(Instant::now());
+            }
             std::thread::sleep(Duration::from_millis(60));
-            if self.tx() == Some(false) {
+            // (twice, as an answer may be a late one)
+            if self.tx() == Some(false) && self.tx() == Some(false) {
                 self.keyed = false;
                 return true;
             }
@@ -349,22 +372,25 @@ fn whole<P: Read + Write + ?Sized>(r: &mut Radio<P>, plan: &Plan, live: &Live, s
     if !silent {
         return failed("The radio may still be transmitting! Tap XMIT on it, or turn it off.");
     }
-    let mode = format!("{mode};");
-    r.send(&mode);
-    std::thread::sleep(Duration::from_millis(60));
-    let back = r.go(vfo).is_ok();
+    // Just after a transmission the radio may refuse a command, or take a while: each is sent
+    // again until the radio says it is so. The mode first, as it may move the VFO.
+    let md = r.until(&format!("{mode};"), "MD;", &mode);
+    let mut back = false;
+    for _ in 0..4 {
+        back = back || r.go(vfo).is_ok();
+    }
     // (tenths only where they matter: a K3 keeps whole watts otherwise)
     let p = &power[2..];
-    r.send(&match p.strip_suffix('0') {
+    let set = match p.strip_suffix('0') {
         Some(t) if plan.kx3 || !t.ends_with('0') => format!("K22;PC{t}0;K20;"),
         Some(t) => format!("PC{:03};", t.parse::<u32>().unwrap_or(50) / 10),
         None => format!("PC{};", &p[..3]),
-    });
-    std::thread::sleep(Duration::from_millis(60));
-    let same = r.ask("K22;PC;K20;", "PC", 5).is_some_and(|a| a == power);
-    let md = r.ask("MD;", "MD", 3).is_some_and(|a| format!("{a};") == mode);
-    if !(back && same && md) {
-        live.note("Check the radio's frequency, mode and power: not all of it came back as it was.");
+    };
+    let same = r.until(&set, "K22;PC;K20;", &power);
+    let md = md && r.until("", "MD;", &mode);
+    let not: Vec<&str> = [(back, "frequency"), (md, "mode"), (same, "power")].iter().filter(|x| !x.0).map(|x| x.1).collect();
+    if !not.is_empty() {
+        live.note(&format!("Not put back as it was: {}. Set it at the radio.", not.join(", ")));
     }
     if end == End::Done && live.progress.lock().unwrap().swr.is_empty() {
         end = failed("The radio gave no SWR reading.");
@@ -510,13 +536,19 @@ mod tests {
         aired: Vec<i64>,
         got: Vec<String>,
         sending: Option<Instant>,
+        /// Takes no settings for so long after a transmission
+        busy_ms: u64,
+        /// Is still transmitting for so long after RX
+        tail_ms: u64,
+        tail: Option<Instant>,
+        ended: Option<Instant>,
     }
 
     impl Default for Fake {
         fn default() -> Self {
             Fake {
                 fa: 14_250_000, md: 2, pc: "0601".into(), tx: false, tun: 0, split: false, fixed: false, knob: None,
-                k22: false, out: VecDeque::new(), aired: vec![], got: vec![], sending: None,
+                k22: false, out: VecDeque::new(), aired: vec![], got: vec![], sending: None, busy_ms: 0, tail_ms: 0, tail: None, ended: None,
             }
         }
     }
@@ -542,7 +574,15 @@ mod tests {
             for c in String::from_utf8_lossy(b).split_terminator(';') {
                 self.got.push(c.to_string());
                 if self.sending.is_some_and(|t| t.elapsed() > Duration::from_millis(300)) {
-                    (self.sending, self.tx) = (None, false);
+                    (self.sending, self.tx, self.ended) = (None, false, Some(Instant::now()));
+                }
+                if self.tail.is_some_and(|t| t.elapsed() > Duration::from_millis(self.tail_ms)) {
+                    (self.tail, self.tx, self.ended) = (None, false, Some(Instant::now()));
+                }
+                let sets = c.len() > 2 && ["MD", "FA", "PC"].iter().any(|p| c.starts_with(p));
+                if sets && self.ended.is_some_and(|t| t.elapsed() < Duration::from_millis(self.busy_ms)) {
+                    self.out.extend(b"?;");
+                    continue;
                 }
                 let mut say = |s: String| self.out.extend(format!("{s};").bytes());
                 match c {
@@ -567,7 +607,8 @@ mod tests {
                     }
                     "KY" => say("KY0".into()),
                     "SWH16" => self.tx = true,
-                    "RX" => self.tx = false,
+                    "RX" if self.tx && self.tail_ms > 0 => self.tail = self.tail.or(Some(Instant::now())),
+                    "RX" => (self.tx, self.ended) = (false, Some(Instant::now())),
                     c if c.starts_with("KY ") => (self.tx, self.sending) = (true, Some(Instant::now())),
                     c if c.starts_with("MD") => self.md = c[2..].parse().unwrap(),
                     c if c.starts_with("PC") => {
@@ -651,6 +692,18 @@ mod tests {
         assert!(k3.got[..key].contains(&"MD3".into()) && k3.got[..key].contains(&"PC005".into()));
         assert!(k3.got.contains(&"KY DE WR9R".into()));
         assert!(!k3.got.iter().any(|c| c.starts_with("MP0")), "TUN PWR must not be set");
+    }
+
+    #[test]
+    fn puts_back_also_when_the_radio_is_busy_at_first() {
+        let call = || Some("WR9R".to_string());
+        for (tail_ms, busy_ms, call) in [(0, 900, call()), (2500, 0, None), (2500, 900, call())] {
+            let (mut k3, live) = (Fake { busy_ms, tail_ms, ..Default::default() }, Live::default());
+            let p = Plan { points: points(5, 14_100_000, 14_100_300), call, ..plan(0, 0) };
+            assert_eq!(go(&mut k3, &p, &live, &mut || false), End::Done);
+            put_back(&k3);
+            assert_eq!(live.get().note, "");
+        }
     }
 
     #[test]
