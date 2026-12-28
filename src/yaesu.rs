@@ -159,6 +159,8 @@ enum Tune {
     Set { next: Instant, tries: u32 },
     /// Keyed
     On { since: Instant, checked: bool },
+    /// Unkeyed, with TUNE's mode and power kept for the next time (the analyzer)
+    Held,
     /// Unkeyed, putting the mode and power back until the radio confirms both
     Restore { next: Instant, tries: u32 },
 }
@@ -254,6 +256,12 @@ pub struct YaesuLink<P> {
     /// Keyed by the app's own PTT
     ptt: bool,
     tune: Tune,
+    /// Watts for TUNE, at most (the analyzer may want less)
+    tune_watts: u32,
+    /// The analyzer keys again and again: TUNE keeps its mode and power in between
+    tune_hold: bool,
+    /// The analyzer asked for the mode by the radio's own letter
+    raw_mode: bool,
     /// Mode and watts before TUNE
     before: (char, u32),
     /// CW, or RTTY once CW has been seen to give no carrier
@@ -304,6 +312,9 @@ impl<P: Read + Write> YaesuLink<P> {
             got_tx: None,
             ptt: false,
             tune: Tune::Off,
+            tune_watts: TUNE_WATTS,
+            tune_hold: false,
+            raw_mode: false,
             before: ('2', 0),
             tune_mode: '3',
             got_mode: None,
@@ -323,6 +334,11 @@ impl<P: Read + Write> YaesuLink<P> {
             pitch: 600,
             width: 2400,
         }
+    }
+
+    #[cfg(test)]
+    pub fn radio(&self) -> &P {
+        &self.port
     }
 
     /// Questions still unanswered (none once the radio has been silent for a second)
@@ -523,6 +539,10 @@ impl<P: Read + Write> YaesuLink<P> {
                 self.tune = Tune::Ask { until: Instant::now() + Duration::from_secs(2) };
                 format!("{}MD0;PC;", self.cw_stop())
             }
+            Tune::Held => {
+                self.tune = Tune::On { since: Instant::now(), checked: true };
+                "TX1;".into()
+            }
             // Pressed again before everything was back: `before` still holds
             Tune::Restore { .. } => self.tune_set(0),
             // Pressed while tuning: whatever the app thought, that means stop
@@ -532,7 +552,7 @@ impl<P: Read + Write> YaesuLink<P> {
 
     fn tune_set(&mut self, tries: u32) -> String {
         self.tune = Tune::Set { next: Instant::now() + Duration::from_millis(200), tries };
-        let watts = self.before.1.min(TUNE_WATTS);
+        let watts = self.before.1.min(self.tune_watts);
         self.set_and_ask(self.tune_mode, watts)
     }
 
@@ -541,6 +561,7 @@ impl<P: Read + Write> YaesuLink<P> {
         self.tune = match self.tune {
             Tune::Off | Tune::Ask { .. } => Tune::Off,
             r @ Tune::Restore { .. } => r,
+            Tune::On { checked: true, .. } | Tune::Held if self.tune_hold => Tune::Held,
             // The radio takes a moment to leave transmit before it accepts a mode
             _ => Tune::Restore { next: Instant::now() + Duration::from_millis(120), tries: 0 },
         };
@@ -563,7 +584,7 @@ impl<P: Read + Write> YaesuLink<P> {
                 }
             }
             Tune::Set { next, tries } => {
-                if has(self, self.tune_mode, self.before.1.min(TUNE_WATTS)) {
+                if has(self, self.tune_mode, self.before.1.min(self.tune_watts)) {
                     self.got_po = None;
                     self.tune = Tune::On { since: now, checked: false };
                     return "TX1;".into();
@@ -593,7 +614,7 @@ impl<P: Read + Write> YaesuLink<P> {
                     Some(_) => self.tune = Tune::On { since, checked: true },
                 }
             }
-            Tune::On { .. } => {}
+            Tune::On { .. } | Tune::Held => {}
             Tune::Restore { next, tries } => {
                 if tries > 0 && has(self, self.before.0, self.before.1) {
                     self.mode = self.before.0;
@@ -806,6 +827,28 @@ impl<P: Read + Write> YaesuLink<P> {
                 }
                 return String::new();
             }
+            // For the analyzer: the mode as the radio names it, its own tuner, the clarifier
+            "XM" => {
+                self.raw_mode = true;
+                return "MD0;".into();
+            }
+            // Is TUNE over, with what it changed put back?
+            "XT" => {
+                self.say(if matches!(self.tune, Tune::Off | Tune::Held) { "XT0;" } else { "XT1;" });
+                return String::new();
+            }
+            "XH1" => {
+                self.tune_hold = true;
+                return String::new();
+            }
+            "XH0" => {
+                self.tune_hold = false;
+                return if self.tune == Tune::Held { self.tune_stop() } else { String::new() };
+            }
+            "XA" => return "AC;".into(),
+            "XA0" => return "AC000;".into(),
+            "XA1" => return "AC001;".into(),
+            "IF" => return "IF;".into(),
             "FR" => return "VS;".into(),
             "FT" => return "ST;".into(),
             "TQ" => return "TX;".into(),
@@ -934,6 +977,13 @@ impl<P: Read + Write> YaesuLink<P> {
                     self.cw_text.push_str(&yaesu_text(arg.strip_prefix(' ').unwrap_or(arg)));
                     self.cw_last = Instant::now();
                 }
+                "XM" if arg.len() == 1 && arg.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                    self.mode = arg.chars().next().unwrap_or(self.mode);
+                    return format!("MD0{};", arg);
+                }
+                "XW" if digits(arg) => {
+                    self.tune_watts = arg.parse().unwrap_or(TUNE_WATTS).clamp(5, TUNE_WATTS);
+                }
                 // The same band numbers on both
                 "BN" if digits(arg) => return format!("BS{};", arg),
                 // RF power in watts (5-100 on both)
@@ -1045,6 +1095,9 @@ impl<P: Read + Write> YaesuLink<P> {
                 if let (Some(side), Some(m)) = (ch.next(), ch.next()) {
                     if side == '0' {
                         self.got_mode = Some(m);
+                        if std::mem::take(&mut self.raw_mode) {
+                            self.say(&format!("XM{};", m));
+                        }
                     }
                     if self.vfos.is_some() {
                         return; // maybe still the old one
@@ -1062,6 +1115,17 @@ impl<P: Read + Write> YaesuLink<P> {
                         self.say(&format!("MD{}{};", if side == '0' { "" } else { "$" }, k));
                     }
                 }
+            }
+            "AC" => {
+                if let Some(c) = arg.chars().nth(2) {
+                    self.say(&format!("XA{};", if c == '0' { '0' } else { '1' }));
+                }
+            }
+            // Memory channel, frequency, clarifier, and whether it is on in receive and transmit
+            "IF" if arg.len() >= 20 => {
+                let c = &arg[17..19];
+                let fa = self.fa;
+                self.say(&format!("IF{:011}     +0000{} 0000000001 ;", fa, c));
             }
             "VS" => {
                 self.vfo_b = flag(arg) == '1';
@@ -1087,6 +1151,7 @@ impl<P: Read + Write> YaesuLink<P> {
                     Tune::Set { .. } if self.tune_mode != '3' => self.say("TQ1;"),
                     Tune::On { checked: false, .. } => self.say("TQ1;"),
                     // Unkeyed at the radio: put things back
+                    Tune::On { checked: true, since } if tx == '0' && self.tune_hold && since.elapsed() < Duration::from_millis(300) => {}
                     Tune::On { checked: true, .. } if tx == '0' => {
                         self.say("TQ0;");
                         self.tune = Tune::Restore { next: Instant::now(), tries: 0 };
@@ -1234,7 +1299,7 @@ fn is_question(cmd: &str) -> bool {
         cmd,
         "FA" | "FB" | "MD0" | "MD1" | "VS" | "ST" | "TX" | "SM0" | "RM5" | "RM6" | "SH0" | "IS0" | "KP"
             | "PC" | "BI" | "KM5" | "NB0" | "NR0" | "BC0" | "GT0" | "PA0" | "RA0" | "VX" | "LK" | "KS" | "NA0"
-            | "OI" | "KR" | "EX1105" | "EX0809" | "EX0901" | "EX0605" | "EX010114" | "EX010414" | "EX010313" | "EX010214"
+            | "OI" | "IF" | "AC" | "KR" | "EX1105" | "EX0809" | "EX0901" | "EX0605" | "EX010114" | "EX010414" | "EX010313" | "EX010214"
     )
 }
 

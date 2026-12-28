@@ -844,7 +844,7 @@ fn serial_worker(
                 SerialCmd::Ptt(_) => {} // handled above
                 SerialCmd::Sweep(plan, live) => {
                     use crate::analyzer::End;
-                    let Some(p) = port.as_mut().filter(|_| matches!(target, CatTarget::Serial { yaesu: None, .. })) else {
+                    let Some(p) = port.as_mut().filter(|_| matches!(target, CatTarget::Serial { .. })) else {
                         live.finish(End::Failed("The radio is not connected.".into()));
                         continue;
                     };

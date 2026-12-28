@@ -1981,7 +1981,7 @@ impl ElecraftP3App {
         let hz = self.ana_vfo();
         let band = rigctl::band_of_hz(hz);
         Some(match () {
-            _ if self.config.remote_on || self.config.radio.is_yaesu() => "For a K3 or KX3, at the shack PC.".to_string(),
+            _ if self.config.remote_on => "Only at the shack PC.".to_string(),
             _ if !connected => "The radio is not connected.".to_string(),
             _ if !matches!(self.config.cat_target(), comms::CatTarget::Serial { .. }) => "The radio has to be on a COM port, not on Hamlib.".to_string(),
             _ if band.and_then(analyzer::limits).is_none() => match band {
@@ -1994,6 +1994,16 @@ impl ElecraftP3App {
             _ if self.ana_ends().is_none() => "Nothing of this range is within the band.".to_string(),
             _ => return None,
         })
+    }
+
+    /// The power a sweep may have on this radio, and the one set, within that
+    fn ana_power(&self) -> (f32, f32) {
+        if self.config.radio.is_yaesu() { analyzer::YAESU_WATTS } else { (1.0, analyzer::MOST_WATTS) }
+    }
+
+    fn ana_watts(&self) -> f32 {
+        let (least, most) = self.ana_power();
+        self.config.ana_watts.clamp(least, most).round()
     }
 
     fn ana_vfo(&self) -> i64 {
@@ -2072,9 +2082,12 @@ impl ElecraftP3App {
             (Some(band), Some((a, b))) if self.ana_hindrance().is_none() => analyzer::Plan {
                 band,
                 points: analyzer::points(band, a, b),
-                watts: self.config.ana_watts,
+                watts: self.ana_watts(),
                 kx3: self.config.radio == Radio::KX3,
-                tune: self.config.radio.switches().tune,
+                yaesu: self.config.radio.is_yaesu(),
+                no_tuner: self.config.ana_bypass,
+                // (yaesu.rs knows TUNE by the K3's number)
+                tune: if self.config.radio.is_yaesu() { 16 } else { self.config.radio.switches().tune },
                 call: Some(self.config.cw_my_call.trim().to_uppercase()).filter(|c| self.config.ana_call && !c.is_empty()),
                 fixed_ok: self.ana.fixed,
             },
@@ -2180,7 +2193,7 @@ impl ElecraftP3App {
         if !self.ana.open {
             return;
         }
-        if self.config.remote_on || self.config.radio.is_yaesu() {
+        if self.config.remote_on {
             self.ana_toggle();
             return;
         }
@@ -2277,8 +2290,13 @@ impl ElecraftP3App {
                     self.config.ana_range_khz = span as f64 / 1e3;
                 }
                 ui.label("Power");
-                ui.add_sized([70.0, 22.0], egui::DragValue::new(&mut self.config.ana_watts).speed(0.1).range(1.0..=analyzer::MOST_WATTS).fixed_decimals(0).suffix(" W"))
+                let (least, most) = self.ana_power();
+                let mut watts = self.ana_watts();
+                let r = ui.add_sized([70.0, 22.0], egui::DragValue::new(&mut watts).speed(0.1).range(least..=most).fixed_decimals(0).suffix(" W"))
                     .on_hover_text("For the sweep only: the radio's own setting is put back afterwards");
+                if r.changed() {
+                    self.config.ana_watts = watts;
+                }
                 ui.end_row();
                 let (mut a, mut b) = (self.ana.mid - self.ana.span / 2, self.ana.mid + self.ana.span / 2);
                 ui.label("Start-freq");
@@ -2306,11 +2324,13 @@ impl ElecraftP3App {
             });
             ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut self.config.ana_call, "Send my call at the end").on_hover_text("In CW, as DE and My call from the CW messages, on the last frequency");
-                if self.config.kat_used || self.config.atu_used {
-                    let what = match (self.config.kat_used, self.config.atu_used) {
-                        (true, true) => "Bypass the tuners",
-                        (true, false) => "Bypass the KAT500",
-                        _ => "Bypass the ATU-100",
+                let own = self.config.radio.is_yaesu();
+                if self.config.kat_used || self.config.atu_used || own {
+                    let what = match (self.config.kat_used, self.config.atu_used, own) {
+                        (true, false, false) => "Bypass the KAT500",
+                        (false, true, false) => "Bypass the ATU-100",
+                        (false, false, true) => "Bypass the radio's tuner",
+                        _ => "Bypass the tuners",
                     };
                     ui.checkbox(&mut self.config.ana_bypass, what).on_hover_text("During the sweep, to see the antenna itself; it is put back afterwards");
                 }
@@ -9994,7 +10014,7 @@ impl eframe::App for ElecraftP3App {
                     }
                     // The antenna switch and the KAT500 (only on a rig that has them)
                     let (switch, kat) = self.station_has();
-                    let analyzer = !self.config.remote_on && !self.config.radio.is_yaesu();
+                    let analyzer = !self.config.remote_on;
                     let name = if compact { "Ant ⏷" } else { "Antennas ⏷" };
                     let any = [station::Device::Switch, station::Device::Kat500].iter().any(|&d| self.station.is_open(d));
                     let name = egui::RichText::new(name);

@@ -935,13 +935,13 @@ near 20.6 MHz from folding onto the display.
 - The status bar shows TX/RX, the CAT connection, and the P3 video or I/Q input
   connection.
 
-### Antenna analyzer (K3 and KX3)
+### Antenna analyzer
 
 **Antennas > Antenna Analyzer** plots the SWR over part of a band, with the radio's own TUNE carrier.
 The Antennas menu also opens the **Antenna Selector** and the **KAT500**.
 
 - Set the middle and the range, or the start and the end, or click **Whole band**. The middle follows
-  VFO A until you type one. Power (5 W at first, 20 W at most) and range are remembered.
+  VFO A until you type one. Power (5 W at first, 20 W at most, 5 to 10 W on a Yaesu) and range are remembered.
 - **Listen first: SWEEP transmits.** The radio goes to CW at that power, TUNE comes on, and VFO A steps
   through the range with about 40 readings, about 10 to 20 seconds. **CANCEL** or Esc stops it.
 - Afterwards the frequency, mode and power are put back. Your call can be sent in CW at the end.
@@ -949,9 +949,12 @@ The Antennas menu also opens the **Antenna Selector** and the **KAT500**.
   are left out. **The edges are those of the whole band: your license may allow less.**
 - The frequency is read back with every reading. If the VFO is turned, the radio stops answering or
   anything else is wrong, it goes to receive.
-- It does not start in SPLIT, with RIT or XIT on, or with an amplifier in operate.
+- It does not start in SPLIT, with RIT, XIT or the clarifier on, or with an amplifier in operate.
+- FT-710 and FT-891: a radio that stays on its frequency while it transmits is keyed anew for each
+  reading, with half as many readings; that takes longer. The FT-710's own tuner is switched off for
+  the sweep and on again.
 - The KAT500 or the ATU-100 is put in bypass for the sweep, to show the antenna itself, and back
-  afterwards. Bypass a tuner inside the radio by hand.
+  afterwards. Bypass a tuner inside a K3 or KX3 by hand.
 - The GPA100's Bluetooth link is turned off for the sweep and on again afterwards. **Bypass the amplifier
   at its front as well:** a cable from the radio can key it without that link. The window reminds you.
 - With the K3's CONFIG:TUN PWR at a fixed power, TUNE gives that power and not the one set here. The

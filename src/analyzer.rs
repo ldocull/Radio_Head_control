@@ -20,6 +20,8 @@ const FINEST: i64 = 50;
 /// The longest the carrier may be on
 const MOST: Duration = Duration::from_secs(45);
 pub const MOST_WATTS: f32 = 20.0;
+/// TUNE on a Yaesu goes from 5 to 10 W
+pub const YAESU_WATTS: (f32, f32) = (5.0, 10.0);
 /// The graph's top; anything above is drawn there
 pub const TOP_SWR: f32 = 10.0;
 
@@ -63,6 +65,10 @@ pub struct Plan {
     pub points: Vec<i64>,
     pub watts: f32,
     pub kx3: bool,
+    /// An FT-710 or FT-891, spoken to through yaesu.rs
+    pub yaesu: bool,
+    /// The Yaesu's own tuner out of line for the sweep
+    pub no_tuner: bool,
     /// The TUNE switch (SWHnn)
     pub tune: u8,
     /// Sent in CW at the end
@@ -144,6 +150,7 @@ struct Now {
 struct Radio<'a, P: Read + Write + ?Sized> {
     p: &'a mut P,
     keyed: bool,
+    yaesu: bool,
     buf: String,
     log: &'a mut dyn FnMut(&str, &str),
 }
@@ -207,6 +214,12 @@ impl<P: Read + Write + ?Sized> Radio<'_, P> {
     fn now(&mut self) -> Option<Now> {
         let a = self.ask("IF;", "IF", 34)?;
         let c = a.as_bytes();
+        if self.yaesu {
+            let tx = self.tx()?;
+            // Listening on VFO B, or transmitting on the other one
+            let b = self.ask("FR;", "FR", 3)?.ends_with('1') || self.ask("FT;", "FT", 3)?.ends_with('1');
+            return Some(Now { offset_on: c[23] == b'1' || c[24] == b'1', tx, split: b });
+        }
         // IF [f 11] [5 spaces] [offset 5] r x [space] 00 t m v s ...
         Some(Now { offset_on: c[23] == b'1' || c[24] == b'1', tx: c[28] == b'1', split: c[31] == b'1' })
     }
@@ -241,17 +254,46 @@ impl<P: Read + Write + ?Sized> Radio<'_, P> {
 
     /// Send `set` until the answer to `ask` is `want`
     fn until(&mut self, set: &str, ask: &str, want: &str) -> bool {
+        let name = ask.trim_end_matches(';');
         for _ in 0..12 {
             if !set.is_empty() {
                 self.send(set);
                 std::thread::sleep(Duration::from_millis(80));
             }
-            if self.ask(ask, &want[..2], want.len()).as_deref() == Some(want) {
+            if self.ask(ask, if name.len() == 2 { name } else { &want[..2] }, want.len()).as_deref() == Some(want) {
                 return true;
             }
             std::thread::sleep(Duration::from_millis(150));
         }
         false
+    }
+
+    /// TUNE on, and wait until it is. `settle`: for the carrier to come up
+    fn key(&mut self, tune: u8, settle: u64, stop: &mut dyn FnMut() -> bool) -> Result<(), End> {
+        self.keyed = true;
+        self.send(&format!("SWH{tune};"));
+        let start = Instant::now();
+        // (a Yaesu first has the mode and power to confirm)
+        let most = Duration::from_millis(if self.yaesu { 4000 } else { 1500 });
+        while self.tx() != Some(true) {
+            if stop() {
+                return Err(End::Cancelled);
+            }
+            if start.elapsed() > most {
+                return Err(failed("The radio did not go into TUNE."));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // (asking meanwhile, as yaesu.rs takes its steps when it is read)
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_millis(settle) {
+            if stop() {
+                return Err(End::Cancelled);
+            }
+            let _ = self.tx();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
     }
 
     /// Back to receive, and see that it is so
@@ -269,6 +311,13 @@ impl<P: Read + Write + ?Sized> Radio<'_, P> {
             // (twice, as an answer may be a late one)
             if self.tx() == Some(false) && self.tx() == Some(false) {
                 self.keyed = false;
+                // (TUNE in yaesu.rs puts back what it changed: not to be crossed)
+                let t0 = Instant::now();
+                while self.yaesu && t0.elapsed() < Duration::from_secs(4) && self.ask("XT;", "XT", 3).as_deref() != Some("XT0") {
+                    // (yaesu.rs answers XT itself; this one has the radio's answers read)
+                    let _ = self.tx();
+                    std::thread::sleep(Duration::from_millis(20));
+                }
                 return true;
             }
         }
@@ -307,7 +356,7 @@ pub fn run<P: Read + Write + ?Sized>(
     stop: &mut dyn FnMut() -> bool,
     log: &mut dyn FnMut(&str, &str),
 ) {
-    let mut r = Radio { p: port, keyed: false, buf: String::new(), log };
+    let mut r = Radio { p: port, keyed: false, yaesu: plan.yaesu, buf: String::new(), log };
     let mut stop = || live.cancel.load(Ordering::SeqCst) || stop();
     let end = whole(&mut r, plan, live, &mut stop);
     live.finish(end);
@@ -328,20 +377,22 @@ fn whole<P: Read + Write + ?Sized>(r: &mut Radio<P>, plan: &Plan, live: &Live, s
         return failed("The radio is transmitting.");
     }
     if now.split {
-        return failed("Turn SPLIT off first.");
+        return failed(if plan.yaesu { "Turn SPLIT off, and listen on VFO A." } else { "Turn SPLIT off first." });
     }
     if now.offset_on {
-        return failed("Turn RIT and XIT off first.");
+        return failed(if plan.yaesu { "Turn the clarifier off first." } else { "Turn RIT and XIT off first." });
     }
+    // (a Yaesu's own letter for its mode, as some have no K3 mode)
+    let mode_q = if plan.yaesu { "XM;" } else { "MD;" };
     let (Some(vfo), Some(mode), Some(power)) =
-        (r.vfo(), r.ask("MD;", "MD", 3), r.ask("K22;PC;K20;", "PC", 5))
+        (r.vfo(), r.ask(mode_q, &mode_q[..2], 3), r.ask("K22;PC;K20;", "PC", 5))
     else {
         return failed("The radio does not answer.");
     };
     if !(lo - MARGIN..=hi + MARGIN).contains(&vfo) {
         return failed("Go to the band to sweep first.");
     }
-    if !plan.kx3 {
+    if !plan.kx3 && !plan.yaesu {
         // CONFIG:TUN PWR: 000 = NOR (as set), otherwise tenths of a watt. Only read.
         r.send("MN058;");
         std::thread::sleep(Duration::from_millis(40));
@@ -360,7 +411,15 @@ fn whole<P: Read + Write + ?Sized>(r: &mut Radio<P>, plan: &Plan, live: &Live, s
     }
 
     // From here on things are changed, and put back whatever happens
+    let tuner = plan.yaesu && plan.no_tuner && r.ask("XA;", "XA", 3).as_deref() == Some("XA1");
+    if tuner && !r.until("XA0;", "XA;", "XA0") {
+        r.send("XA1;");
+        return failed("The radio's own tuner did not go off.");
+    }
     let mut end = sweep(r, plan, live, stop);
+    if plan.yaesu {
+        r.send("RX;XH0;");
+    }
     let silent = r.unkey();
     if silent && end == End::Done {
         if let Some(call) = &plan.call {
@@ -374,7 +433,7 @@ fn whole<P: Read + Write + ?Sized>(r: &mut Radio<P>, plan: &Plan, live: &Live, s
     }
     // Just after a transmission the radio may refuse a command, or take a while: each is sent
     // again until the radio says it is so. The mode first, as it may move the VFO.
-    let md = r.until(&format!("{mode};"), "MD;", &mode);
+    let md = r.until(&format!("{mode};"), mode_q, &mode);
     let mut back = false;
     for _ in 0..4 {
         back = back || r.go(vfo).is_ok();
@@ -382,13 +441,18 @@ fn whole<P: Read + Write + ?Sized>(r: &mut Radio<P>, plan: &Plan, live: &Live, s
     // (tenths only where they matter: a K3 keeps whole watts otherwise)
     let p = &power[2..];
     let set = match p.strip_suffix('0') {
+        _ if p.len() == 3 => format!("PC{p};"),
         Some(t) if plan.kx3 || !t.ends_with('0') => format!("K22;PC{t}0;K20;"),
         Some(t) => format!("PC{:03};", t.parse::<u32>().unwrap_or(50) / 10),
         None => format!("PC{};", &p[..3]),
     };
     let same = r.until(&set, "K22;PC;K20;", &power);
-    let md = md && r.until("", "MD;", &mode);
-    let not: Vec<&str> = [(back, "frequency"), (md, "mode"), (same, "power")].iter().filter(|x| !x.0).map(|x| x.1).collect();
+    let md = md && r.until("", mode_q, &mode);
+    let atu = !tuner || r.until("XA1;", "XA;", "XA1");
+    if plan.yaesu {
+        r.send("XW10;");
+    }
+    let not: Vec<&str> = [(back, "frequency"), (md, "mode"), (same, "power"), (atu, "tuner")].iter().filter(|x| !x.0).map(|x| x.1).collect();
     if !not.is_empty() {
         live.note(&format!("Not put back as it was: {}. Set it at the radio.", not.join(", ")));
     }
@@ -401,8 +465,9 @@ fn whole<P: Read + Write + ?Sized>(r: &mut Radio<P>, plan: &Plan, live: &Live, s
 fn sweep<P: Read + Write + ?Sized>(r: &mut Radio<P>, plan: &Plan, live: &Live, stop: &mut dyn FnMut() -> bool) -> End {
     let inner = |r: &mut Radio<P>, stop: &mut dyn FnMut() -> bool| -> Result<(), End> {
         // CW first: a change of mode may move the VFO
-        if !r.until("MD3;", "MD;", "MD3") {
-            let is = r.ask("MD;", "MD", 3).unwrap_or("no answer".into());
+        let (set, ask, cw) = if plan.yaesu { ("XM3;", "XM;", "XM3") } else { ("MD3;", "MD;", "MD3") };
+        if !r.until(set, ask, cw) {
+            let is = r.ask(ask, &cw[..2], 3).unwrap_or("no answer".into());
             return Err(failed(format!("The radio did not go to CW ({is}).")));
         }
         if stop() {
@@ -426,20 +491,15 @@ fn sweep<P: Read + Write + ?Sized>(r: &mut Radio<P>, plan: &Plan, live: &Live, s
         if stop() {
             return Err(End::Cancelled);
         }
-        r.keyed = true;
-        r.send(&format!("SWH{};", plan.tune));
-        let start = Instant::now();
-        while r.tx() != Some(true) {
-            if stop() {
-                return Err(End::Cancelled);
-            }
-            if start.elapsed() > Duration::from_millis(1500) {
-                return Err(failed("The radio did not go into TUNE."));
-            }
-            std::thread::sleep(Duration::from_millis(20));
+        if plan.yaesu {
+            r.send(&format!("XW{};", tenths / 10));
         }
-        // The carrier comes up
-        std::thread::sleep(Duration::from_millis(300));
+        let start = Instant::now();
+        // (on a Yaesu TUNE may first find that CW gives no carrier, and go on in RTTY)
+        r.key(plan.tune, if plan.yaesu { 1600 } else { 300 }, stop)?;
+        // Set when a radio turns out to stay where it is while it transmits
+        let mut stepping = false;
+        let mut was = plan.points[0];
         // A KX3 tells its power: a fixed TUNE power of its own shows here
         if plan.kx3 {
             let w = r.ask("PO;", "PO", 5).and_then(|a| a[2..5].parse::<u32>().ok()).map_or(0.0, |v| v as f32 / 10.0);
@@ -452,11 +512,32 @@ fn sweep<P: Read + Write + ?Sized>(r: &mut Radio<P>, plan: &Plan, live: &Live, s
             if stop() {
                 return Err(End::Cancelled);
             }
-            if start.elapsed() > MOST {
+            // One by one takes longer, but the carrier is off in between: every other one will do
+            if stepping && i % 2 == 1 {
+                continue;
+            }
+            if start.elapsed() > if stepping { MOST * 2 } else { MOST } {
                 return Err(failed("Stopped: the carrier was on for too long."));
             }
             if i > 0 {
-                r.go(f)?;
+                if !stepping {
+                    if let Err(e) = r.go(f) {
+                        // Still where it was: this radio does not move in transmit
+                        if !plan.yaesu || i > 1 || r.vfo() != Some(was) {
+                            return Err(e);
+                        }
+                        stepping = true;
+                        r.send("XH1;");
+                    }
+                }
+                if stepping {
+                    if !r.unkey() {
+                        return Err(failed("The radio did not go to receive."));
+                    }
+                    r.go(f)?;
+                    r.key(plan.tune, 200, stop)?;
+                }
+                was = f;
                 // The bridge and the radio's own averaging catch up
                 std::thread::sleep(Duration::from_millis(120));
             }
@@ -491,7 +572,7 @@ fn identify<P: Read + Write + ?Sized>(r: &mut Radio<P>, call: &str, stop: &mut d
     r.send(&format!("KY DE {call};"));
     let t0 = Instant::now();
     let mut seen = false;
-    while t0.elapsed() < Duration::from_secs(if seen { 20 } else { 2 }) {
+    while t0.elapsed() < Duration::from_secs(if seen { 20 } else if r.yaesu { 6 } else { 2 }) {
         if stop() {
             break;
         }
@@ -657,7 +738,7 @@ mod tests {
     }
 
     fn plan(from: i64, to: i64) -> Plan {
-        Plan { band: 5, points: points(5, from, to), watts: 5.0, kx3: false, tune: 16, call: Some("WR9R".into()), fixed_ok: None }
+        Plan { band: 5, points: points(5, from, to), watts: 5.0, kx3: false, yaesu: false, no_tuner: false, tune: 16, call: Some("WR9R".into()), fixed_ok: None }
     }
 
     fn go(k3: &mut Fake, plan: &Plan, live: &Live, stop: &mut dyn FnMut() -> bool) -> End {
@@ -782,6 +863,127 @@ mod tests {
         // Told to go on with it
         let ok = Plan { fixed_ok: Some(15.0), points: points(5, 14_100_000, 14_100_200), ..p };
         assert_eq!(go(&mut Fake { tun: 150, ..Default::default() }, &ok, &Live::default(), &mut || false), End::Done);
+    }
+
+    /// An FT-710 or FT-891 behind yaesu.rs
+    struct Yaesu {
+        fa: i64,
+        md: char,
+        pc: u32,
+        tx: bool,
+        tuner: bool,
+        /// Changes frequency also while it transmits
+        moves: bool,
+        /// Makes a carrier in CW
+        cw: bool,
+        clar: bool,
+        playing: Option<Instant>,
+        memory: String,
+        out: VecDeque<u8>,
+        /// Frequency, mode, watts, tuner each time it was looked at on the air
+        aired: Vec<(i64, char, u32, bool)>,
+        keyed: usize,
+        got: String,
+    }
+
+    impl Yaesu {
+        fn new() -> Self {
+            Yaesu {
+                fa: 14_250_000, md: 'C', pc: 60, tx: false, tuner: true, moves: true, cw: true, clar: false, playing: None,
+                memory: "TEST".into(), out: VecDeque::new(), aired: vec![], keyed: 0, got: String::new(),
+            }
+        }
+    }
+
+    impl Read for Yaesu {
+        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+            if self.out.is_empty() {
+                std::thread::sleep(Duration::from_millis(1));
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            let n = b.len().min(self.out.len());
+            for (x, y) in b.iter_mut().zip(self.out.drain(..n)) {
+                *x = y;
+            }
+            Ok(n)
+        }
+    }
+
+    impl Write for Yaesu {
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            for c in String::from_utf8_lossy(b).split_terminator(';') {
+                self.got.push_str(c);
+                self.got.push(';');
+                if self.playing.is_some_and(|t| t.elapsed() > Duration::from_millis(900)) {
+                    self.playing = None;
+                }
+                let tx = self.tx || self.playing.is_some();
+                let mut say = |s: String| self.out.extend(format!("{s};").bytes());
+                match c {
+                    "FA" => say(format!("FA{:09}", self.fa)),
+                    "MD0" => say(format!("MD0{}", self.md)),
+                    "PC" => say(format!("PC{:03}", self.pc)),
+                    "TX" => say(format!("TX{}", tx as u8)),
+                    "ST" => say("ST0".into()),
+                    "VS" => say("VS0".into()),
+                    "AC" => say(format!("AC00{}", self.tuner as u8)),
+                    "IF" => say(format!("IF001{:09}+0000{}0{}00000", self.fa, self.clar as u8, self.md)),
+                    "RM5" => say(format!("RM5{}000", if self.tx && (self.cw || self.md == '6') { "044" } else { "000" })),
+                    "RM6" => say(format!("RM6{:03}000", 20 + ((self.fa - 14_100_000).abs() / 2_500).min(200))),
+                    "BI" => say("BI1".into()),
+                    "KM5" => say(format!("KM5{}", self.memory)),
+                    "KY05" => (self.playing, self.memory) = (Some(Instant::now()), self.memory.clone()),
+                    "TX1" => (self.tx, self.keyed) = (true, self.keyed + 1),
+                    "TX0" => self.tx = false,
+                    "AC002" => panic!("must not start the tuner"),
+                    // Settings are refused in transmit
+                    c if c.starts_with("FA") && (!tx || self.moves) => self.fa = c[2..].parse().unwrap(),
+                    _ if tx => {}
+                    c if c.starts_with("AC00") => self.tuner = c.ends_with('1'),
+                    c if c.starts_with("MD0") => self.md = c.chars().nth(3).unwrap(),
+                    c if c.starts_with("PC") => self.pc = c[2..].parse().unwrap(),
+                    c if c.starts_with("KM5") => self.memory = c[3..].trim_end_matches('}').to_string(),
+                    _ => {}
+                }
+                if self.tx {
+                    self.aired.push((self.fa, self.md, self.pc, self.tuner));
+                }
+            }
+            Ok(b.len())
+        }
+    }
+
+    #[test]
+    fn a_yaesu_moving_in_transmit_or_not() {
+        let me = || Some("WR9R".to_string());
+        for (moves, cw, call) in [(true, true, me()), (false, true, me()), (true, false, me()), (false, false, None)] {
+            let mut link = crate::yaesu::YaesuLink::new(Yaesu { moves, cw, ..Yaesu::new() }, crate::yaesu::Model::Ft710);
+            let live = Live::default();
+            let p = Plan { yaesu: true, no_tuner: true, points: points(5, 14_000_000, 14_350_000).into_iter().step_by(4).collect(), call, ..plan(0, 0) };
+            let mut lines = Vec::new();
+            let t0 = Instant::now();
+            run(&mut link, &p, &live, &mut || false, &mut |w, s| lines.push(format!("{w}{s}")));
+            let y = link.radio();
+            let got = live.get();
+            assert_eq!(got.end, Some(End::Done), "{moves} {cw} {:?}", &lines[lines.len().saturating_sub(12)..]);
+            assert_eq!(got.note, "", "moves {moves} cw {cw} {}", &y.got[y.got.len() - 700..]);
+            assert!(!y.tx && (y.fa, y.md, y.pc, y.tuner) == (14_250_000, 'C', 60, true), "{} {} {} {}", y.fa, y.md, y.pc, y.tuner);
+            assert_eq!(got.swr.len(), if moves { p.points.len() } else { p.points.len().div_ceil(2) + 1 });
+            assert_eq!(y.keyed, if !moves { got.swr.len() } else { 1 } + usize::from(!cw));
+            assert!(t0.elapsed() < Duration::from_secs(20), "{:?}", t0.elapsed());
+            assert!((best(&got.swr, 2.0).unwrap().0 .0 - 14_100_000).abs() < 40_000);
+            assert!(y.aired.iter().all(|a| (14_000_500..=14_349_500).contains(&a.0) && matches!(a.1, '3' | '6') && a.2 == 5 && !a.3));
+            assert_eq!(y.got.contains("DE WR9R"), p.call.is_some());
+        }
+        // The clarifier would put the carrier elsewhere
+        let mut link = crate::yaesu::YaesuLink::new(Yaesu { clar: true, ..Yaesu::new() }, crate::yaesu::Model::Ft891);
+        let (live, p) = (Live::default(), Plan { yaesu: true, ..plan(14_000_000, 14_350_000) });
+        run(&mut link, &p, &live, &mut || false, &mut |_, _| {});
+        assert!(matches!(live.get().end, Some(End::Failed(s)) if s.contains("clarifier")));
+        assert_eq!(link.radio().keyed, 0);
     }
 
     #[test]
