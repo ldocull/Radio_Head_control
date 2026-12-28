@@ -1,3 +1,4 @@
+<img width="1922" height="1052" alt="v2_10" src="https://github.com/user-attachments/assets/eb860b35-c971-4d88-b4e0-5fe005198c5d" />
 # Radio Head Control by WR9R
 
 A Windows and Linux desktop app for the **Elecraft K3 / K3S** and **KX3** and the **Yaesu
@@ -25,7 +26,7 @@ use it are just as welcome: [open an issue](https://github.com/ldocull/Radio_Hea
 - **No panadapter**: the **Deck** choice fills the window: a K3-style amber LCD, the
   meters, both, or nothing at all (for the least radio traffic in digital modes).
 
-<img width="1921" height="1043" alt="image" src="https://github.com/user-attachments/assets/8af65499-b06b-46d7-b89f-ebe3abc87415" />
+<img width="1922" height="1052" alt="v2_10" src="https://github.com/user-attachments/assets/82cb4173-4c14-4a08-bfb6-5999b050da1c" />
 
 Every way, it also has:
 
