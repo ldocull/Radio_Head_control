@@ -1336,6 +1336,20 @@ impl StationPanel {
     }
 
     /// A click in the window: carried out here, or asked of the base
+    /// For the antenna analyzer: the KAT500's mode as it reports it, while it is linked
+    pub fn kat_mode(&mut self) -> Option<String> {
+        self.start(false, self.kat_used);
+        let st = self.state.lock().unwrap();
+        (self.kat_used && st.kat_connected).then(|| st.mode.trim().to_string()).filter(|m| KAT_MODES.iter().any(|k| k.0.eq_ignore_ascii_case(m)))
+    }
+
+    /// Ask the KAT500 for a mode by its name; what `kat_mode` tells changes once it has done so
+    pub fn set_kat_mode(&mut self, name: &str) {
+        if let Some(i) = KAT_MODES.iter().position(|k| k.0.eq_ignore_ascii_case(name)) {
+            self.send_ask(Ask::KatMode(i as u8));
+        }
+    }
+
     fn click(&mut self, ask: Ask) {
         if let Some(far) = &mut self.far {
             far.asks.push(ask);

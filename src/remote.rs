@@ -2409,6 +2409,8 @@ impl Link {
             }
             while let Some(cmd) = queue.pop_front() {
                 match cmd {
+                    // (the analyzer is for the shack only)
+                    SerialCmd::Sweep(_, live) => live.finish(crate::analyzer::End::Failed("Only at the shack PC.".into())),
                     SerialCmd::Reconnect(t) => return Ok(Some(t)),
                     SerialCmd::Write(c) if radio.is_some_and(|r| allowed(&c, r)) || is_cw_text(&c) || c == CW_STOP => conn.send(&ToBase::Cat(c))?,
                     SerialCmd::Write(c) => {

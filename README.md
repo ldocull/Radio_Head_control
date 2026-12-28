@@ -935,6 +935,27 @@ near 20.6 MHz from folding onto the display.
 - The status bar shows TX/RX, the CAT connection, and the P3 video or I/Q input
   connection.
 
+### Antenna analyzer (K3 and KX3)
+
+**Antennas > Antenna Analyzer** plots the SWR over part of a band, with the radio's own TUNE carrier.
+The Antennas menu also opens the **Antenna Selector** and the **KAT500**.
+
+- Set the middle and the range, or the start and the end, or click **Whole band**. The middle follows
+  VFO A until you type one. Power (5 W at first, 20 W at most) and range are remembered.
+- **Listen first: SWEEP transmits.** The radio goes to CW at that power, TUNE comes on, and VFO A steps
+  through the range with about 40 readings, about 10 seconds. **CANCEL** or Esc stops it.
+- Afterwards the frequency, mode and power are put back. Your call can be sent in CW at the end.
+- It stays within the US band edges, 500 Hz inside them; a sweep reaching past is cut. 60 m and 2 m
+  are left out. **The edges are those of the whole band: your license may allow less.**
+- The frequency is read back with every reading. If the VFO is turned, the radio stops answering or
+  anything else is wrong, it goes to receive.
+- It does not start in SPLIT, with RIT or XIT on, or with an amplifier in operate.
+- The KAT500 is put in bypass for the sweep, to show the antenna itself. Bypass a tuner in the radio,
+  or an ATU-100, by hand.
+- With the K3's CONFIG:TUN PWR at a fixed power, TUNE gives that power and not the one set here. The
+  program says so and asks first; it does not change that setting.
+- The radio has to be on a COM port of this PC.
+
 ### Rotator compass (PstRotatorAz)
 
 A compass at the window's right edge, above the spectrum, shows where the antenna points,

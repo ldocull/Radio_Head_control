@@ -33,6 +33,7 @@ mod remote;
 mod rigctl;
 mod rotator;
 mod twin;
+mod analyzer;
 mod scope;
 mod skimmer;
 mod spotparse;
@@ -248,6 +249,43 @@ fn spot_mode(spot: &spots::Spot) -> String {
 /// The KPA500 window's inner width, and in how many frames it finds its place as it opens
 const KPA_W: f32 = 340.0;
 const KPA_SETTLE: u8 = 5;
+
+/// What the antenna analyzer waits for
+#[derive(Default, Clone, Copy, PartialEq)]
+enum AnaStage {
+    #[default]
+    Idle,
+    /// For the KAT500 to say it is in bypass
+    Bypass(Instant),
+    Sweep,
+}
+
+#[derive(Default)]
+struct Ana {
+    open: bool,
+    /// Frames left for putting the window in its place
+    settle: u8,
+    live: analyzer::Live,
+    stage: AnaStage,
+    /// Middle and width of the sweep, Hz; the middle goes with VFO A until one is typed
+    mid: i64,
+    span: i64,
+    typed: bool,
+    band: Option<u8>,
+    /// The sweep shown, and the one before it on the same band
+    shown: Vec<(i64, f32)>,
+    before: Vec<(i64, f32)>,
+    /// The ends of the graph
+    ends: Option<(i64, i64)>,
+    said: String,
+    bad: bool,
+    /// The K3's own TUNE power, when that is what a sweep would use
+    fixed: Option<f32>,
+    /// The KAT500's mode to go back to
+    kat_was: Option<String>,
+    /// When an amplifier was last seen in operate
+    oper_at: Option<Instant>,
+}
 
 /// The ATU-100's readings and buttons (None: it does not answer). Returns the button clicked.
 fn atu_panel(ui: &mut egui::Ui, st: Option<&atu::AtuStatus>) -> Option<atu::Ask> {
@@ -687,6 +725,8 @@ struct ElecraftP3App {
     kpa: kpa500::Kpa,
     /// The KPA500's window
     kpa_open: bool,
+    // The antenna analyzer's window and what it is doing
+    ana: Ana,
     /// Its window's inner height, and frames left in which it is put to its place
     kpa_height: f32,
     /// The KPA1500's address while it is typed in Setup
@@ -994,6 +1034,7 @@ impl ElecraftP3App {
             atu_settle: KPA_SETTLE,
             kpa: Default::default(),
             kpa_open: false,
+            ana: Ana::default(),
             kpa_height: 140.0,
             kpa15_host: None,
             kpa_settle: KPA_SETTLE,
@@ -1915,6 +1956,438 @@ impl ElecraftP3App {
         self.kpa_open &= open;
     }
 
+    fn ana_toggle(&mut self) {
+        self.ana.open = !self.ana.open;
+        self.ana.settle = KPA_SETTLE;
+        if self.ana.open {
+            self.ana.typed = false;
+            self.ana.span = (self.config.ana_range_khz * 1e3) as i64;
+            (self.ana.said, self.ana.fixed) = (String::new(), None);
+        } else {
+            self.ana.live.cancel();
+            self.config.save();
+        }
+    }
+
+    /// Why no sweep can start now
+    fn ana_hindrance(&self) -> Option<String> {
+        let (connected, tx) = {
+            let st = self.rig_state.lock().unwrap();
+            (st.connected, st.is_tx)
+        };
+        let hz = self.ana_vfo();
+        let band = rigctl::band_of_hz(hz);
+        Some(match () {
+            _ if self.config.remote_on || self.config.radio.is_yaesu() => "For a K3 or KX3, at the shack PC.".to_string(),
+            _ if !connected => "The radio is not connected.".to_string(),
+            _ if !matches!(self.config.cat_target(), comms::CatTarget::Serial { .. }) => "The radio has to be on a COM port, not on Hamlib.".to_string(),
+            _ if band.and_then(analyzer::limits).is_none() => match band {
+                Some(b) => format!("{} is not swept: only its own small segments may be used.", comms::band_name_of(Some(b)).unwrap_or("This band")),
+                None => "VFO A is outside the ham bands.".to_string(),
+            },
+            _ if self.kpa_view().is_some_and(|v| v.operate) => "Put the amplifier in STBY first.".to_string(),
+            _ if self.ana.oper_at.is_some_and(|t| t.elapsed() < Duration::from_secs(4)) => "Waiting for the amplifier to be out of the line...".to_string(),
+            _ if self.config.gpa_used && self.config.amp_enabled => "Turn AMP off first.".to_string(),
+            _ if tx || self.tune_on => "The radio is transmitting.".to_string(),
+            _ if self.ana_ends().is_none() => "Nothing of this range is within the band.".to_string(),
+            _ => return None,
+        })
+    }
+
+    fn ana_vfo(&self) -> i64 {
+        self.rig_state.lock().unwrap().frequency
+    }
+
+    /// The sweep's ends, cut to the band
+    fn ana_ends(&self) -> Option<(i64, i64)> {
+        analyzer::trim(self.ana.band?, self.ana.mid - self.ana.span / 2, self.ana.mid + self.ana.span / 2)
+    }
+
+    fn ana_say(&mut self, said: impl Into<String>, bad: bool) {
+        (self.ana.said, self.ana.bad) = (said.into(), bad);
+    }
+
+    /// SWEEP was clicked. `fixed`: yes to the K3's own TUNE power
+    fn ana_start(&mut self, fixed: Option<f32>) {
+        if self.ana.stage != AnaStage::Idle || self.ana_hindrance().is_some() {
+            return;
+        }
+        self.config.save();
+        self.ana.fixed = fixed;
+        self.ana_say("", false);
+        if self.config.kat_used && self.config.ana_bypass {
+            match self.station.kat_mode() {
+                None => {
+                    let said = "The KAT500 does not answer. Bypass it by hand and untick \"Bypass the KAT500\", or link it first.";
+                    return self.ana_say(said, true);
+                }
+                Some(m) if !m.eq_ignore_ascii_case("Bypass") => {
+                    self.ana.kat_was = Some(m);
+                    self.station.set_kat_mode("Bypass");
+                }
+                _ => {}
+            }
+            self.ana.stage = AnaStage::Bypass(Instant::now());
+        } else {
+            self.ana_go();
+        }
+    }
+
+    /// Hand the sweep to the CAT thread
+    fn ana_go(&mut self) {
+        let plan = match (self.ana.band, self.ana_ends()) {
+            (Some(band), Some((a, b))) if self.ana_hindrance().is_none() => analyzer::Plan {
+                band,
+                points: analyzer::points(band, a, b),
+                watts: self.config.ana_watts,
+                kx3: self.config.radio == Radio::KX3,
+                tune: self.config.radio.switches().tune,
+                call: Some(self.config.cw_my_call.trim().to_uppercase()).filter(|c| self.config.ana_call && !c.is_empty()),
+                fixed_ok: self.ana.fixed,
+            },
+            _ => {
+                let said = self.ana_hindrance().unwrap_or("Nothing to sweep.".into());
+                self.ana_say(said, true);
+                return self.ana_end();
+            }
+        };
+        let ends = (plan.points[0], *plan.points.last().unwrap());
+        let last = std::mem::take(&mut self.ana.shown);
+        if last.len() > 1 {
+            self.ana.before = last;
+        }
+        self.ana.ends = Some(ends);
+        self.ana.live.begin();
+        self.ana.stage = AnaStage::Sweep;
+        if self.serial_tx.send(SerialCmd::Sweep(Box::new(plan), self.ana.live.clone())).is_err() {
+            self.ana.live.finish(analyzer::End::Failed("The radio is not connected.".into()));
+        }
+    }
+
+    fn ana_end(&mut self) {
+        self.ana.stage = AnaStage::Idle;
+        if let Some(m) = self.ana.kat_was.take() {
+            self.station.set_kat_mode(&m);
+        }
+    }
+
+    /// Every frame, with the window open or not
+    fn ana_frame(&mut self) {
+        if self.kpa_view().is_some_and(|v| v.operate) {
+            self.ana.oper_at = Some(Instant::now());
+        }
+        match self.ana.stage {
+            AnaStage::Idle => {
+                if self.ana.open {
+                    let _ = self.station.kat_mode(); // (links it, for SWEEP to find it there)
+                }
+                let hz = self.ana_vfo();
+                let band = rigctl::band_of_hz(hz).filter(|&b| analyzer::limits(b).is_some());
+                if band != self.ana.band {
+                    self.ana.band = band;
+                    self.ana.typed = false;
+                    self.ana.shown.clear();
+                    self.ana.before.clear();
+                    self.ana.ends = None;
+                    self.ana.span = (self.config.ana_range_khz * 1e3) as i64;
+                }
+                if !self.ana.typed {
+                    self.ana.mid = hz;
+                }
+            }
+            AnaStage::Bypass(since) => {
+                if !self.ana.open {
+                    self.ana_end();
+                } else if self.station.kat_mode().is_some_and(|m| m.eq_ignore_ascii_case("Bypass")) {
+                    // (its relays have moved)
+                    if since.elapsed() > Duration::from_millis(500) {
+                        self.ana_go();
+                    }
+                } else if since.elapsed() > Duration::from_secs(4) {
+                    self.ana_say("The KAT500 did not go into bypass.", true);
+                    self.ana_end();
+                }
+            }
+            AnaStage::Sweep => {
+                let p = self.ana.live.get();
+                self.ana.shown = p.swr;
+                if p.running {
+                    return;
+                }
+                self.ana_end();
+                match p.end {
+                    Some(analyzer::End::FixedPower(w)) => self.ana.fixed = Some(w),
+                    end => {
+                        self.ana.fixed = None;
+                        let (said, bad) = match end {
+                            Some(analyzer::End::Failed(s)) => (s, true),
+                            Some(analyzer::End::Cancelled) => ("Cancelled.".to_string(), false),
+                            _ => (String::new(), false),
+                        };
+                        self.ana_say(format!("{} {}", said, p.note).trim(), bad || !p.note.is_empty());
+                    }
+                }
+            }
+        }
+    }
+
+    /// The antenna analyzer's window
+    fn ana_window(&mut self, ctx: &egui::Context) {
+        if !self.ana.open {
+            return;
+        }
+        if self.config.remote_on || self.config.radio.is_yaesu() {
+            self.ana_toggle();
+            return;
+        }
+        let mut open = true;
+        let mut builder = egui::ViewportBuilder::default()
+            .with_title("Antenna Analyzer")
+            .with_inner_size([640.0, 470.0])
+            .with_min_inner_size([560.0, 400.0])
+            .with_window_level(if self.config.stay_on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal });
+        let put = self.config.ana_window_px.filter(|p| self.ana.settle > 0 && platform::window_place_visible(p[0], p[1]));
+        if let Some([x, y]) = put {
+            let k = ctx.pixels_per_point();
+            builder = builder.with_position([x / k, y / k]);
+        }
+        let mut place: Option<[f32; 2]> = None;
+        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("analyzer_window"), builder, |ctx, class| {
+            if ctx.input(|i| i.viewport().close_requested()) {
+                open = false;
+            }
+            let k = ctx.pixels_per_point();
+            place = ctx.input(|i| {
+                let v = i.viewport();
+                (v.minimized != Some(true)).then_some(v.outer_rect).flatten().map(|r| [(r.min.x * k).round(), (r.min.y * k).round()])
+            });
+            if let (Some(want), Some(is)) = (put, place) {
+                if want != is {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(want[0] / k, want[1] / k)));
+                }
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.ana_cancel();
+            }
+            let mut exit = false;
+            if class == egui::ViewportClass::Immediate {
+                egui::CentralPanel::default().show(ctx, |ui| exit = self.ana_ui(ui));
+            } else {
+                egui::Window::new("Antenna Analyzer").open(&mut open).default_size([600.0, 430.0]).show(ctx, |ui| exit = self.ana_ui(ui));
+            }
+            open &= !exit;
+        });
+        if self.ana.settle > 0 {
+            self.ana.settle -= 1;
+            ctx.request_repaint();
+        } else if place.is_some() {
+            self.config.ana_window_px = place;
+        }
+        if self.ana.stage != AnaStage::Idle {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+        if !open {
+            self.ana_toggle();
+        }
+    }
+
+    fn ana_cancel(&mut self) {
+        match self.ana.stage {
+            AnaStage::Sweep => self.ana.live.cancel(),
+            AnaStage::Bypass(_) => {
+                self.ana_say("Cancelled.", false);
+                self.ana_end();
+            }
+            AnaStage::Idle => {}
+        }
+        self.ana.fixed = self.ana.fixed.filter(|_| self.ana.stage != AnaStage::Idle);
+    }
+
+    /// What is in the window; true to close it
+    fn ana_ui(&mut self, ui: &mut egui::Ui) -> bool {
+        let busy = self.ana.stage != AnaStage::Idle;
+        let mut exit = false;
+        let band = self.ana.band;
+        let (lo, hi) = band.and_then(analyzer::limits).unwrap_or((1_800_000, 54_000_000));
+        ui.add_enabled_ui(!busy, |ui| {
+            egui::Grid::new("ana_fields").num_columns(6).spacing([10.0, 6.0]).show(ui, |ui| {
+                let khz = |ui: &mut egui::Ui, hz: &mut i64, from: i64, to: i64, step: f64| {
+                    let mut v = *hz as f64 / 1e3;
+                    let d = egui::DragValue::new(&mut v).speed(step).range(from as f64 / 1e3..=to as f64 / 1e3).fixed_decimals(1).suffix(" kHz");
+                    let r = ui.add_sized([110.0, 22.0], d);
+                    if r.changed() {
+                        *hz = (v * 1e3).round() as i64;
+                    }
+                    r.changed()
+                };
+                let width = hi - lo;
+                ui.label("Mid-freq");
+                let mut mid = self.ana.mid;
+                if khz(ui, &mut mid, lo, hi, 1.0) {
+                    (self.ana.mid, self.ana.typed) = (mid, true);
+                }
+                ui.label("Range");
+                let mut span = self.ana.span;
+                if khz(ui, &mut span, 1_000, width, 1.0) {
+                    self.ana.span = span;
+                    self.config.ana_range_khz = span as f64 / 1e3;
+                }
+                ui.label("Power");
+                ui.add_sized([70.0, 22.0], egui::DragValue::new(&mut self.config.ana_watts).speed(0.1).range(1.0..=analyzer::MOST_WATTS).fixed_decimals(0).suffix(" W"))
+                    .on_hover_text("For the sweep only: the radio's own setting is put back afterwards");
+                ui.end_row();
+                let (mut a, mut b) = (self.ana.mid - self.ana.span / 2, self.ana.mid + self.ana.span / 2);
+                ui.label("Start-freq");
+                let ca = khz(ui, &mut a, lo, hi, 1.0);
+                ui.label("End-freq");
+                let cb = khz(ui, &mut b, lo, hi, 1.0);
+                if ca || cb {
+                    // The other end moves along rather than the two crossing
+                    if a > b - 1_000 {
+                        if ca { b = a + 1_000 } else { a = b - 1_000 }
+                    }
+                    (self.ana.mid, self.ana.span, self.ana.typed) = ((a + b) / 2, b - a, true);
+                }
+                ui.label("");
+                ui.horizontal(|ui| {
+                    if ui.button("VFO A").on_hover_text("Around VFO A, with the range as set").clicked() {
+                        self.ana.typed = false;
+                        self.ana.span = (self.config.ana_range_khz * 1e3) as i64;
+                    }
+                    if ui.button("Whole band").clicked() {
+                        (self.ana.mid, self.ana.span, self.ana.typed) = ((lo + hi) / 2, width, true);
+                    }
+                });
+                ui.end_row();
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut self.config.ana_call, "Send my call at the end").on_hover_text("In CW, as DE and My call from the CW messages, on the last frequency");
+                if self.config.kat_used {
+                    ui.checkbox(&mut self.config.ana_bypass, "Bypass the KAT500").on_hover_text("During the sweep, to see the antenna itself; its mode is put back afterwards");
+                }
+            });
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let button = |text: &str| egui::Button::new(egui::RichText::new(text).size(15.0).strong()).min_size(egui::vec2(96.0, 30.0));
+            let hindrance = self.ana_hindrance();
+            let mut sweep = button("SWEEP");
+            if busy {
+                sweep = egui::Button::new(egui::RichText::new("SWEEP").size(15.0).strong().color(egui::Color32::WHITE)).min_size(egui::vec2(96.0, 30.0)).fill(widgets::TX_COLOR);
+            }
+            let ok = !busy && hindrance.is_none();
+            if ui.add_enabled(ok || busy, sweep).on_hover_text("Transmits a carrier over this range. Listen first: is it clear?").clicked() && ok {
+                self.ana_start(None);
+            }
+            if ui.add_enabled(busy || self.ana.fixed.is_some(), button("CANCEL")).on_hover_text("Back to receive at once (Esc)").clicked() {
+                self.ana_cancel();
+            }
+            if ui.add(button("EXIT")).clicked() {
+                exit = true;
+            }
+            ui.vertical(|ui| {
+                let red = widgets::readable(egui::Color32::from_rgb(230, 80, 70));
+                match (self.ana.stage, hindrance) {
+                    (AnaStage::Bypass(_), _) => drop(ui.label("KAT500 to bypass...")),
+                    (AnaStage::Sweep, _) => {
+                        let at = self.ana.shown.last().map_or(String::new(), |&(f, v)| format!("{:.1} kHz   {:.1} : 1", f as f64 / 1e3, v));
+                        ui.label(egui::RichText::new(at).monospace().size(15.0));
+                    }
+                    (AnaStage::Idle, _) if !self.ana.said.is_empty() => {
+                        let t = egui::RichText::new(&self.ana.said);
+                        ui.label(if self.ana.bad { t.color(red) } else { t });
+                    }
+                    (AnaStage::Idle, Some(why)) => drop(ui.label(egui::RichText::new(why).dim())),
+                    (AnaStage::Idle, None) => {
+                        if let Some((a, b)) = self.ana_ends() {
+                            let cut = self.ana.mid - self.ana.span / 2 < a - 10 || self.ana.mid + self.ana.span / 2 > b + 10;
+                            let t = format!("{:.1} to {:.1} kHz{}", a as f64 / 1e3, b as f64 / 1e3, if cut { ", cut to the band" } else { "" });
+                            ui.label(egui::RichText::new(t).dim());
+                        }
+                        if self.config.atu_used {
+                            ui.label(egui::RichText::new("Bypass the ATU-100 first.").dim());
+                        }
+                    }
+                }
+            });
+        });
+        if let Some(w) = self.ana.fixed.filter(|_| !busy) {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("The K3's CONFIG:TUN PWR is fixed at {} W, so TUNE gives that, not {} W. Nothing was sent.", w, self.config.ana_watts));
+                if w <= analyzer::MOST_WATTS && ui.button(format!("Sweep with {} W", w)).clicked() {
+                    self.ana_start(Some(w));
+                }
+            });
+        }
+        ui.add_space(4.0);
+        self.ana_graph(ui);
+        exit
+    }
+
+    fn ana_graph(&self, ui: &mut egui::Ui) {
+        let c = twin::colors(self.config.dark_mode);
+        let small = egui::FontId::proportional(11.5);
+        let foot = 24.0;
+        let size = egui::vec2(ui.available_width(), (ui.available_height() - foot).max(120.0));
+        let (all, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+        let p = ui.painter().with_clip_rect(all);
+        p.rect(all, 6.0, c.face, egui::Stroke::new(1.0_f32, c.edge));
+        let g = egui::Rect::from_min_max(all.min + egui::vec2(38.0, 12.0), all.max - egui::vec2(16.0, 24.0));
+        let y = |swr: f32| g.bottom() - analyzer::height(swr) * g.height();
+        for s in [1.0_f32, 1.5, 2.0, 3.0, 5.0, 10.0] {
+            p.hline(g.x_range(), y(s), egui::Stroke::new(1.0_f32, if s == 2.0 { c.dim.gamma_multiply(0.8) } else { c.edge }));
+            p.text(egui::pos2(g.left() - 6.0, y(s)), egui::Align2::RIGHT_CENTER, format!("{s}"), small.clone(), c.dim);
+        }
+        let Some((a, b)) = self.ana.ends.filter(|e| e.1 > e.0 && !(self.ana.shown.is_empty() && self.ana.stage == AnaStage::Idle)).or_else(|| self.ana_ends()) else { return };
+        let x = |f: i64| g.left() + (f - a) as f32 / (b - a) as f32 * g.width();
+        // Round frequencies, five to ten of them
+        let step = [100, 200, 500, 1_000, 2_000, 5_000, 10_000, 20_000, 50_000, 100_000, 200_000, 500_000, 1_000_000].into_iter().find(|s| (b - a) / s <= 7).unwrap_or(1_000_000);
+        let mut f = (a + step - 1) / step * step;
+        while f <= b {
+            p.vline(x(f), g.y_range(), egui::Stroke::new(1.0_f32, c.edge));
+            let t = if step < 1_000 { format!("{:.1}", f as f64 / 1e3) } else { format!("{}", f / 1000) };
+            p.text(egui::pos2(x(f), g.bottom() + 5.0), egui::Align2::CENTER_TOP, t, small.clone(), c.dim);
+            f += step;
+        }
+        let inside = p.with_clip_rect(g.expand(3.0));
+        let line = |swr: &[(i64, f32)]| swr.iter().map(|&(f, v)| egui::pos2(x(f), y(v))).collect::<Vec<_>>();
+        if self.ana.before.len() > 1 {
+            inside.add(egui::Shape::line(line(&self.ana.before), egui::Stroke::new(1.2_f32, c.dim.gamma_multiply(0.6))));
+        }
+        let now = &self.ana.shown;
+        let best = analyzer::best(now, 2.0);
+        if let (Some((_, Some((l, r)))), AnaStage::Idle) = (best, self.ana.stage) {
+            let part = egui::Rect::from_x_y_ranges(x(l)..=x(r), g.y_range());
+            inside.rect_filled(part, 0.0, egui::Color32::from_rgb(60, 190, 110).gamma_multiply(0.13));
+        }
+        inside.add(egui::Shape::line(line(now), egui::Stroke::new(2.2_f32, c.needle)));
+        // Where it is, or the reading under the mouse
+        let at = match (self.ana.stage, resp.hover_pos().filter(|m| g.contains(*m))) {
+            (AnaStage::Idle, Some(m)) => now.iter().min_by(|p, q| (x(p.0) - m.x).abs().total_cmp(&(x(q.0) - m.x).abs())),
+            (AnaStage::Sweep, _) => now.last(),
+            _ => None,
+        };
+        if let Some(&(f, v)) = at {
+            inside.vline(x(f), g.y_range(), egui::Stroke::new(1.0_f32, c.needle.gamma_multiply(0.5)));
+            inside.circle_filled(egui::pos2(x(f), y(v)), 4.0, c.needle);
+            if self.ana.stage == AnaStage::Idle {
+                let right = x(f) > g.center().x;
+                let (dx, side) = if right { (-8.0, egui::Align2::RIGHT_TOP) } else { (8.0, egui::Align2::LEFT_TOP) };
+                p.text(egui::pos2(x(f) + dx, g.top() + 4.0), side, format!("{:.1} kHz   {:.1} : 1", f as f64 / 1e3, v), egui::FontId::monospace(13.0), c.ink);
+            }
+        }
+        ui.horizontal(|ui| {
+            let Some(((f, v), part)) = best.filter(|_| self.ana.stage == AnaStage::Idle) else { return };
+            ui.label(egui::RichText::new(format!("Lowest: {:.1} : 1 at {:.1} kHz", v, f as f64 / 1e3)).strong());
+            if let Some((l, r)) = part {
+                ui.label(format!("     2:1 or better: {:.1} to {:.1} kHz", l as f64 / 1e3, r as f64 / 1e3));
+            }
+            if self.ana.before.len() > 1 {
+                ui.label(egui::RichText::new("     (dim line: the sweep before)").dim());
+            }
+        });
+    }
+
     /// Every frame: the ATU-100 only on a rig that has it, linked or let go as the rig changes
     fn atu_frame(&mut self) {
         let used = self.config.atu_used && !self.config.remote_on;
@@ -2154,12 +2627,14 @@ impl ElecraftP3App {
         ctx.send_viewport_cmd_to(egui::ViewportId::from_hash_of("kpa500_window"), at(200.0, 200.0));
         ctx.send_viewport_cmd_to(egui::ViewportId::from_hash_of("atu100_window"), at(280.0, 280.0));
         ctx.send_viewport_cmd_to(station::Device::Kat500.window_id(), at(360.0, 360.0));
+        ctx.send_viewport_cmd_to(egui::ViewportId::from_hash_of("analyzer_window"), at(440.0, 440.0));
         (self.config.window_x, self.config.window_y) = (40.0, 40.0);
         let k = ctx.pixels_per_point();
         self.config.switch_window_px = Some([120.0 * k, 120.0 * k]);
         self.config.kpa_window_px = Some([200.0 * k, 200.0 * k]);
         self.config.atu_window_px = Some([280.0 * k, 280.0 * k]);
         self.config.kat_window_px = Some([360.0 * k, 360.0 * k]);
+        self.config.ana_window_px = Some([440.0 * k, 440.0 * k]);
         self.config.save();
     }
 
@@ -6178,6 +6653,14 @@ impl ElecraftP3App {
 
     /// Never leave the transmitter keyed: if TUNE is on, drop back to receive.
     fn stop_tune_if_active(&mut self) {
+        if self.ana.stage != AnaStage::Idle {
+            self.ana.live.cancel();
+            let t0 = Instant::now();
+            while self.ana.live.is_running() && self.ana.stage == AnaStage::Sweep && t0.elapsed() < Duration::from_secs(4) {
+                thread::sleep(Duration::from_millis(20));
+            }
+            self.ana_frame();
+        }
         if self.tune_on {
             self.link.set_key(None);
             self.send_cat("RX;");
@@ -9460,18 +9943,32 @@ impl eframe::App for ElecraftP3App {
                     }
                     // The antenna switch and the KAT500 (only on a rig that has them)
                     let (switch, kat) = self.station_has();
-                    for (device, shown, text, short, tip) in [
-                        (station::Device::Switch, switch, " Antennas ", " Ant ", "WR9R antenna switch (its own window)"),
-                        (station::Device::Kat500, kat, " KAT500 ", " KAT ", "Elecraft KAT500 tuner (its own window)"),
-                    ] {
-                        let text = if compact { short } else { text };
-                        let open = self.station.is_open(device);
-                        if shown && ui.selectable_label(open, text).on_hover_text(tip).clicked() {
-                            self.station.toggle(device);
-                            if open {
-                                self.config.save(); // (where its window was)
+                    let analyzer = !self.config.remote_on && !self.config.radio.is_yaesu();
+                    let name = if compact { "Ant ⏷" } else { "Antennas ⏷" };
+                    let any = [station::Device::Switch, station::Device::Kat500].iter().any(|&d| self.station.is_open(d));
+                    let name = egui::RichText::new(name);
+                    let name = if any || self.ana.open { name.color(ui.visuals().strong_text_color()).strong() } else { name };
+                    if switch || kat || analyzer {
+                        ui.menu_button(name, |ui| {
+                            for (device, shown, text, tip) in [
+                                (station::Device::Switch, switch, "Antenna Selector", "WR9R antenna switch (its own window)"),
+                                (station::Device::Kat500, kat, "KAT500", "Elecraft KAT500 tuner (its own window)"),
+                            ] {
+                                let open = self.station.is_open(device);
+                                if shown && ui.selectable_label(open, text).on_hover_text(tip).clicked() {
+                                    self.station.toggle(device);
+                                    if open {
+                                        self.config.save(); // (where its window was)
+                                    }
+                                    ui.close_menu();
+                                }
                             }
-                        }
+                            let tip = "Sweeps the SWR over part of the band (transmits)";
+                            if analyzer && ui.selectable_label(self.ana.open, "Antenna Analyzer").on_hover_text(tip).clicked() {
+                                self.ana_toggle();
+                                ui.close_menu();
+                            }
+                        });
                     }
 
                     self.enter_log_toggle(ui, compact);
@@ -10606,6 +11103,8 @@ impl eframe::App for ElecraftP3App {
         self.power_frame();
         self.pc_speaker_frame();
         self.kpa_window(ctx);
+        self.ana_frame();
+        self.ana_window(ctx);
         self.atu_frame();
         self.atu_window(ctx);
         // IP connected switch / KAT500: set them for VFO A's band when it changes.

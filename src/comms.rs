@@ -292,6 +292,8 @@ pub enum SerialCmd {
     Pause(u64),
     /// Send nothing, but switch to fast polling for a while (e.g. a KAT500 tune is starting)
     Wake,
+    /// The antenna analyzer's sweep: the radio is its own until that ends
+    Sweep(Box<crate::analyzer::Plan>, crate::analyzer::Live),
     /// Key (true) or unkey the transmitter: sent ahead of anything queued, with polling
     /// held off for a moment so the radio acts on it at once
     Ptt(bool),
@@ -840,6 +842,42 @@ fn serial_worker(
             let Some(cmd) = pending.pop_front() else { break };
             match cmd {
                 SerialCmd::Ptt(_) => {} // handled above
+                SerialCmd::Sweep(plan, live) => {
+                    use crate::analyzer::End;
+                    let Some(p) = port.as_mut().filter(|_| matches!(target, CatTarget::Serial { yaesu: None, .. })) else {
+                        live.finish(End::Failed("The radio is not connected.".into()));
+                        continue;
+                    };
+                    rig_state.lock().unwrap().is_tx = true; // (nobody else keys it now)
+                    // Whatever comes meanwhile is dropped, or a program's PTT would key the radio
+                    // just after. Anything that unkeys, or another connection, ends the sweep.
+                    let mut kept = Vec::new();
+                    let mut stop = || {
+                        let mut end = !running.load(Ordering::SeqCst) || !kept.is_empty();
+                        while let Ok(cmd) = rx.try_recv() {
+                            match cmd {
+                                SerialCmd::Ptt(_) => end = true,
+                                SerialCmd::Write(s) if s.split(';').any(|c| c == "RX") => end = true,
+                                SerialCmd::Reconnect(_) => {
+                                    kept.push(cmd);
+                                    end = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                        end
+                    };
+                    crate::analyzer::run(p, &plan, &live, &mut stop, &mut |way, s| cat_log(way, s));
+                    stop();
+                    pending.clear();
+                    pending.extend(kept);
+                    read_buf.clear();
+                    let mut st = rig_state.lock().unwrap();
+                    st.is_tx = false;
+                    (st.pwr_bars, st.pwr_watts, st.swr_val) = (0.0, 0.0, 1.0);
+                    drop(st);
+                    active_until = Instant::now() + ACTIVE_HOLD;
+                }
                 SerialCmd::Write(s) => {
                     active_until = Instant::now() + ACTIVE_HOLD;
                     // An amplifier in use: no power above its limit, whoever asks
