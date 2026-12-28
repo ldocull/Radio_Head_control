@@ -950,8 +950,10 @@ The Antennas menu also opens the **Antenna Selector** and the **KAT500**.
 - The frequency is read back with every reading. If the VFO is turned, the radio stops answering or
   anything else is wrong, it goes to receive.
 - It does not start in SPLIT, with RIT or XIT on, or with an amplifier in operate.
-- The KAT500 is put in bypass for the sweep, to show the antenna itself. Bypass a tuner in the radio,
-  or an ATU-100, by hand.
+- The KAT500 or the ATU-100 is put in bypass for the sweep, to show the antenna itself, and back
+  afterwards. Bypass a tuner inside the radio by hand.
+- The GPA100's Bluetooth link is turned off for the sweep and on again afterwards. **Bypass the amplifier
+  at its front as well:** a cable from the radio can key it without that link. The window reminds you.
 - With the K3's CONFIG:TUN PWR at a fixed power, TUNE gives that power and not the one set here. The
   program says so and asks first; it does not change that setting.
 - The radio has to be on a COM port of this PC.

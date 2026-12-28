@@ -255,7 +255,7 @@ const KPA_SETTLE: u8 = 5;
 enum AnaStage {
     #[default]
     Idle,
-    /// For the KAT500 to say it is in bypass
+    /// For the tuner to say it is in bypass, and the GPA100's link to be off
     Bypass(Instant),
     Sweep,
 }
@@ -283,6 +283,9 @@ struct Ana {
     fixed: Option<f32>,
     /// The KAT500's mode to go back to
     kat_was: Option<String>,
+    /// The ATU-100 was in line, the GPA100 linked: to be so again
+    atu_was: bool,
+    gpa_was: bool,
     /// When an amplifier was last seen in operate
     oper_at: Option<Instant>,
 }
@@ -1987,7 +1990,6 @@ impl ElecraftP3App {
             },
             _ if self.kpa_view().is_some_and(|v| v.operate) => "Put the amplifier in STBY first.".to_string(),
             _ if self.ana.oper_at.is_some_and(|t| t.elapsed() < Duration::from_secs(4)) => "Waiting for the amplifier to be out of the line...".to_string(),
-            _ if self.config.gpa_used && self.config.amp_enabled => "Turn AMP off first.".to_string(),
             _ if tx || self.tune_on => "The radio is transmitting.".to_string(),
             _ if self.ana_ends().is_none() => "Nothing of this range is within the band.".to_string(),
             _ => return None,
@@ -2018,7 +2020,7 @@ impl ElecraftP3App {
         if self.config.kat_used && self.config.ana_bypass {
             match self.station.kat_mode() {
                 None => {
-                    let said = "The KAT500 does not answer. Bypass it by hand and untick \"Bypass the KAT500\", or link it first.";
+                    let said = "The KAT500 does not answer. Bypass it by hand and untick the bypass box, or link it first.";
                     return self.ana_say(said, true);
                 }
                 Some(m) if !m.eq_ignore_ascii_case("Bypass") => {
@@ -2027,10 +2029,41 @@ impl ElecraftP3App {
                 }
                 _ => {}
             }
-            self.ana.stage = AnaStage::Bypass(Instant::now());
-        } else {
-            self.ana_go();
         }
+        if self.config.atu_used && self.config.ana_bypass {
+            match self.atu.status().filter(|_| self.atu.is_ready()) {
+                None => {
+                    self.ana_say("The ATU-100 does not answer. Bypass it by hand and untick the bypass box, or link it first.", true);
+                    return self.ana_end();
+                }
+                Some(s) if !s.bypass => {
+                    self.ana.atu_was = true;
+                    self.atu.ask(atu::Ask::Bypass(true));
+                }
+                _ => {}
+            }
+        }
+        if self.config.gpa_used && self.config.amp_enabled {
+            self.ana.gpa_was = true;
+            self.amp.disconnect();
+        }
+        self.ana.stage = AnaStage::Bypass(Instant::now());
+    }
+
+    /// Tuner in bypass and GPA100 let go, as far as either was asked to. Otherwise what is
+    /// waited for.
+    fn ana_waits_for(&mut self) -> Option<&'static str> {
+        let bypass = self.config.ana_bypass;
+        if bypass && self.config.kat_used && !self.station.kat_mode().is_some_and(|m| m.eq_ignore_ascii_case("Bypass")) {
+            return Some("The KAT500 did not go into bypass.");
+        }
+        if bypass && self.config.atu_used && !self.atu.status().is_some_and(|s| s.bypass && !s.tuning) {
+            return Some("The ATU-100 did not go into bypass.");
+        }
+        if self.ana.gpa_was && matches!(self.amp.link(), amp::AmpLink::Connected(_)) {
+            return Some("The GPA100's link did not close.");
+        }
+        None
     }
 
     /// Hand the sweep to the CAT thread
@@ -2069,6 +2102,14 @@ impl ElecraftP3App {
         if let Some(m) = self.ana.kat_was.take() {
             self.station.set_kat_mode(&m);
         }
+        if std::mem::take(&mut self.ana.atu_was) {
+            self.atu.ask(atu::Ask::Bypass(false));
+        }
+        if std::mem::take(&mut self.ana.gpa_was) && self.config.gpa_used && self.config.amp_enabled {
+            if let Some(addr) = self.config.amp_address.clone() {
+                self.amp.connect(&addr);
+            }
+        }
     }
 
     /// Every frame, with the window open or not
@@ -2098,14 +2139,17 @@ impl ElecraftP3App {
             AnaStage::Bypass(since) => {
                 if !self.ana.open {
                     self.ana_end();
-                } else if self.station.kat_mode().is_some_and(|m| m.eq_ignore_ascii_case("Bypass")) {
+                } else if let Some(what) = self.ana_waits_for() {
+                    if since.elapsed() > Duration::from_secs(6) {
+                        self.ana_say(what, true);
+                        self.ana_end();
+                    }
+                } else {
                     // (its relays have moved)
-                    if since.elapsed() > Duration::from_millis(500) {
+                    let relays = self.ana.kat_was.is_some() || self.ana.atu_was || self.ana.gpa_was;
+                    if !relays || since.elapsed() > Duration::from_millis(600) {
                         self.ana_go();
                     }
-                } else if since.elapsed() > Duration::from_secs(4) {
-                    self.ana_say("The KAT500 did not go into bypass.", true);
-                    self.ana_end();
                 }
             }
             AnaStage::Sweep => {
@@ -2262,11 +2306,21 @@ impl ElecraftP3App {
             });
             ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut self.config.ana_call, "Send my call at the end").on_hover_text("In CW, as DE and My call from the CW messages, on the last frequency");
-                if self.config.kat_used {
-                    ui.checkbox(&mut self.config.ana_bypass, "Bypass the KAT500").on_hover_text("During the sweep, to see the antenna itself; its mode is put back afterwards");
+                if self.config.kat_used || self.config.atu_used {
+                    let what = match (self.config.kat_used, self.config.atu_used) {
+                        (true, true) => "Bypass the tuners",
+                        (true, false) => "Bypass the KAT500",
+                        _ => "Bypass the ATU-100",
+                    };
+                    ui.checkbox(&mut self.config.ana_bypass, what).on_hover_text("During the sweep, to see the antenna itself; it is put back afterwards");
                 }
             });
         });
+        // (the link is let go for the sweep, but a cable may key the amplifier all the same)
+        if self.config.gpa_used {
+            let amber = widgets::readable(egui::Color32::from_rgb(230, 170, 40));
+            ui.label(egui::RichText::new("Make sure the GPA100 is bypassed: do that at the amplifier itself.").strong().color(amber));
+        }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             let button = |text: &str| egui::Button::new(egui::RichText::new(text).size(15.0).strong()).min_size(egui::vec2(96.0, 30.0));
@@ -2288,7 +2342,7 @@ impl ElecraftP3App {
             ui.vertical(|ui| {
                 let red = widgets::readable(egui::Color32::from_rgb(230, 80, 70));
                 match (self.ana.stage, hindrance) {
-                    (AnaStage::Bypass(_), _) => drop(ui.label("KAT500 to bypass...")),
+                    (AnaStage::Bypass(_), _) => drop(ui.label("Tuner and amplifier out of the line...")),
                     (AnaStage::Sweep, _) => {
                         let at = self.ana.shown.last().map_or(String::new(), |&(f, v)| format!("{:.1} kHz   {:.1} : 1", f as f64 / 1e3, v));
                         ui.label(egui::RichText::new(at).monospace().size(15.0));
@@ -2303,9 +2357,6 @@ impl ElecraftP3App {
                             let cut = self.ana.mid - self.ana.span / 2 < a - 10 || self.ana.mid + self.ana.span / 2 > b + 10;
                             let t = format!("{:.1} to {:.1} kHz{}", a as f64 / 1e3, b as f64 / 1e3, if cut { ", cut to the band" } else { "" });
                             ui.label(egui::RichText::new(t).dim());
-                        }
-                        if self.config.atu_used {
-                            ui.label(egui::RichText::new("Bypass the ATU-100 first.").dim());
                         }
                     }
                 }

@@ -401,17 +401,26 @@ fn whole<P: Read + Write + ?Sized>(r: &mut Radio<P>, plan: &Plan, live: &Live, s
 fn sweep<P: Read + Write + ?Sized>(r: &mut Radio<P>, plan: &Plan, live: &Live, stop: &mut dyn FnMut() -> bool) -> End {
     let inner = |r: &mut Radio<P>, stop: &mut dyn FnMut() -> bool| -> Result<(), End> {
         // CW first: a change of mode may move the VFO
-        r.send("MD3;");
-        std::thread::sleep(Duration::from_millis(80));
-        if r.ask("MD;", "MD", 3).as_deref() != Some("MD3") {
-            return Err(failed("The radio did not go to CW."));
+        if !r.until("MD3;", "MD;", "MD3") {
+            let is = r.ask("MD;", "MD", 3).unwrap_or("no answer".into());
+            return Err(failed(format!("The radio did not go to CW ({is}).")));
+        }
+        if stop() {
+            return Err(End::Cancelled);
         }
         let tenths = (plan.watts * 10.0).round() as u32;
-        r.send(&if plan.kx3 { format!("K22;PC{tenths:03}0;K20;") } else { format!("PC{:03};", (tenths + 5) / 10) });
-        std::thread::sleep(Duration::from_millis(80));
-        let set = r.ask("K22;PC;K20;", "PC", 5).and_then(|a| crate::power::parse(&a));
+        let cmd = if plan.kx3 { format!("K22;PC{tenths:03}0;K20;") } else { format!("PC{:03};", (tenths + 5) / 10) };
+        let mut set = None;
+        for _ in 0..8 {
+            r.send(&cmd);
+            std::thread::sleep(Duration::from_millis(100));
+            set = r.ask("K22;PC;K20;", "PC", 5).and_then(|a| crate::power::parse(&a));
+            if set.is_some_and(|w| w <= plan.watts + 0.55) {
+                break;
+            }
+        }
         if !set.is_some_and(|w| w <= plan.watts + 0.55) {
-            return Err(failed("The radio did not take the power setting."));
+            return Err(failed(format!("The radio did not take the power setting (it is on {}).", set.map_or("?".into(), |w| format!("{w} W")))));
         }
         r.go(plan.points[0])?;
         if stop() {
@@ -431,6 +440,13 @@ fn sweep<P: Read + Write + ?Sized>(r: &mut Radio<P>, plan: &Plan, live: &Live, s
         }
         // The carrier comes up
         std::thread::sleep(Duration::from_millis(300));
+        // A KX3 tells its power: a fixed TUNE power of its own shows here
+        if plan.kx3 {
+            let w = r.ask("PO;", "PO", 5).and_then(|a| a[2..5].parse::<u32>().ok()).map_or(0.0, |v| v as f32 / 10.0);
+            if w > plan.watts * 1.3 + 1.0 {
+                return Err(failed(format!("Stopped: TUNE gives {w:.0} W, not {} W. See TUN PWR in the KX3's menu.", plan.watts)));
+            }
+        }
         let mut missed = 0;
         for (i, &f) in plan.points.iter().enumerate() {
             if stop() {
@@ -542,13 +558,18 @@ mod tests {
         tail_ms: u64,
         tail: Option<Instant>,
         ended: Option<Instant>,
+        /// Takes a mode only this long after it was first asked for
+        slow_ms: u64,
+        asked: Option<Instant>,
+        /// Watts it says it gives, in tenths
+        po: u32,
     }
 
     impl Default for Fake {
         fn default() -> Self {
             Fake {
                 fa: 14_250_000, md: 2, pc: "0601".into(), tx: false, tun: 0, split: false, fixed: false, knob: None,
-                k22: false, out: VecDeque::new(), aired: vec![], got: vec![], sending: None, busy_ms: 0, tail_ms: 0, tail: None, ended: None,
+                k22: false, out: VecDeque::new(), aired: vec![], got: vec![], sending: None, busy_ms: 0, tail_ms: 0, tail: None, ended: None, slow_ms: 0, asked: None, po: 50,
             }
         }
     }
@@ -600,6 +621,8 @@ mod tests {
                     "K22" => self.k22 = true,
                     "K20" => self.k22 = false,
                     "PC" => say(format!("PC{}", if self.k22 { &self.pc[..] } else { &self.pc[..3] })),
+                    "PO" => say(format!("PO{:03}", self.po)),
+                    "MD3" if self.asked.get_or_insert_with(Instant::now).elapsed() < Duration::from_millis(self.slow_ms) => say("?".into()),
                     "MP" => say(format!("MP{:03}", self.tun)),
                     "SW" => {
                         let off = (self.fa - 14_100_000).abs() as f32 / 1e5;
@@ -704,6 +727,24 @@ mod tests {
             put_back(&k3);
             assert_eq!(live.get().note, "");
         }
+    }
+
+    #[test]
+    fn a_kx3_may_take_its_time() {
+        let p = Plan { kx3: true, points: points(5, 14_100_000, 14_100_300), call: None, ..plan(0, 0) };
+        let new = || Fake { slow_ms: 700, tail_ms: 300, busy_ms: 300, pc: "0105".into(), ..Default::default() };
+        let mut k = Fake { pc: "0100".into(), ..new() };
+        assert_eq!(go(&mut k, &p, &Live::default(), &mut || false), End::Done);
+        assert_eq!((k.fa, k.md, &k.pc[..]), (14_250_000, 2, "0100"));
+        assert!(!k.got.iter().any(|c| c.starts_with("MN")));
+        // Its TUNE power is fixed at 10 W
+        let mut k = Fake { pc: "0100".into(), po: 100, ..new() };
+        assert!(matches!(go(&mut k, &p, &Live::default(), &mut || false), End::Failed(s) if s.contains("TUN PWR")));
+        assert_eq!((k.fa, k.md, &k.pc[..]), (14_250_000, 2, "0100"));
+        // It never takes CW: nothing goes out
+        let mut k = Fake { slow_ms: 60_000, ..new() };
+        assert!(matches!(go(&mut k, &p, &Live::default(), &mut || false), End::Failed(s) if s.contains("CW")));
+        assert!(k.aired.is_empty());
     }
 
     #[test]
