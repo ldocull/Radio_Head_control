@@ -1,4 +1,4 @@
-<img width="1922" height="1052" alt="v2_10" src="https://github.com/user-attachments/assets/eb860b35-c971-4d88-b4e0-5fe005198c5d" />
+
 # Radio Head Control by WR9R
 
 A Windows and Linux desktop app for the **Elecraft K3 / K3S** and **KX3** and the **Yaesu
