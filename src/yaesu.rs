@@ -50,6 +50,15 @@ struct Key {
     since: Instant,
 }
 
+/// TX0 sent: seen through until the radio says that CAT no longer holds it. A key-up it
+/// missed would leave it transmitting.
+struct LetGo {
+    next: Instant,
+    again: u32,
+    said: Option<char>,
+    since: Instant,
+}
+
 /// How often TX1 is sent again in one transmission, and how long after the last one
 const KEY_AGAIN: u8 = 5;
 const KEY_LOOK: Duration = Duration::from_millis(120);
@@ -313,6 +322,8 @@ pub struct YaesuLink<P> {
     sv_turns: bool,
     /// PTT by CAT, being watched
     key: Option<Key>,
+    /// The end of it, being watched
+    let_go: Option<LetGo>,
     /// The CW audio peak filter
     apf: bool,
     /// The FT-891 has one SSB, one CW and one DATA mode (MD01 and MD02 alike, and so on). Which
@@ -375,6 +386,7 @@ impl<P: Read + Write> YaesuLink<P> {
             vs_set: None,
             sv_turns: false,
             key: None,
+            let_go: None,
             apf: false,
             bfo: [None; 3],
             bfo_band: None,
@@ -414,6 +426,15 @@ impl<P: Read + Write> YaesuLink<P> {
         }
         self.waiting += cmds.split(';').filter(|c| is_question(c)).count();
         crate::comms::cat_log("  >yaesu", cmds);
+        // Whoever unkeys it here (PTT, TUNE, CW): make sure that it happens
+        match cmds.split(';').rev().find(|c| matches!(*c, "TX0" | "TX1")) {
+            Some("TX1") => self.let_go = None,
+            Some(_) if self.let_go.is_none() => {
+                let now = Instant::now();
+                self.let_go = Some(LetGo { next: now + KEY_LOOK, again: 0, said: None, since: now });
+            }
+            _ => {}
+        }
         self.port.write_all(cmds.as_bytes())
     }
 
@@ -874,6 +895,33 @@ impl<P: Read + Write> YaesuLink<P> {
 
     /// Carry out clicks on the preamp button (IPO, AMP1, AMP2 and round) and the attenuator
     /// button (18, 12, 6 dB, off and round), from where the radio says each is now.
+    fn let_go_step(&mut self) -> String {
+        let Some(l) = self.let_go.as_mut().filter(|l| Instant::now() >= l.next) else {
+            return String::new();
+        };
+        l.next = Instant::now() + KEY_LOOK;
+        match l.said.take() {
+            // (asked now, as an answer from just before TX0 may still say 1)
+            None => "TX;".into(),
+            // As often as it takes: nothing else here holds it
+            Some('1') => {
+                l.again += 1;
+                crate::comms::ptt_log(&format!("THE RADIO STILL TRANSMITS BY CAT {} ms after the key-up: TX0 again", l.since.elapsed().as_millis()));
+                "TX0;TX;".into()
+            }
+            Some(c) => {
+                if l.again > 0 {
+                    crate::comms::ptt_log(&format!("let go after {} ms, TX0 sent {}x", l.since.elapsed().as_millis(), l.again + 1));
+                }
+                if c == '2' {
+                    crate::comms::ptt_log("CAT let go, but the radio's own jack, mic or RTS line holds it");
+                }
+                self.let_go = None;
+                String::new()
+            }
+        }
+    }
+
     fn key_step(&mut self) -> String {
         let Some(k) = self.key.as_mut().filter(|k| Instant::now() >= k.next) else {
             return String::new();
@@ -1364,6 +1412,9 @@ impl<P: Read + Write> YaesuLink<P> {
             "TX" => {
                 let tx = flag(arg);
                 self.got_tx = Some(tx == '1');
+                if let (Some(l), Some(c)) = (&mut self.let_go, arg.chars().next()) {
+                    l.said = Some(c);
+                }
                 if let (Some(k), Some(c)) = (&mut self.key, arg.chars().next()) {
                     k.said = Some(c);
                     if c == '1' && !std::mem::replace(&mut k.taken, true) {
@@ -1560,6 +1611,8 @@ impl<P: Read + Write> Read for YaesuLink<P> {
         let step = self.tune_step();
         self.send(&step)?;
         let step = self.cw_step();
+        self.send(&step)?;
+        let step = self.let_go_step();
         self.send(&step)?;
         let step = self.key_step();
         self.send(&step)?;
@@ -2112,6 +2165,47 @@ mod tests {
             assert_eq!(run(&mut l, 99, true, 2000), (false, 1 + KEY_AGAIN as usize));
             l.write_all(b"RX;").unwrap();
             assert_eq!(run(&mut l, 0, true, 400), (false, 0));
+        }
+    }
+
+    #[test]
+    fn a_missed_key_up_is_sent_again() {
+        // `cat`: keyed by CAT; the radio misses the first `deaf` TX0
+        let run = |l: &mut YaesuLink<Fake>, cat: &mut bool, mut deaf: usize, jack: bool, ms: u64| {
+            let (mut ups, start) = (0, Instant::now());
+            while start.elapsed() < Duration::from_millis(ms) {
+                for c in std::mem::take(&mut l.port.sent).split(';') {
+                    match c {
+                        "TX1" => *cat = true,
+                        "TX0" => {
+                            ups += 1;
+                            *cat &= deaf > 0;
+                            deaf = deaf.saturating_sub(1);
+                        }
+                        "TX" => l.port.reply.extend(if jack { *b"TX2;" } else if *cat { *b"TX1;" } else { *b"TX0;" }),
+                        _ => {}
+                    }
+                }
+                heard(l, "");
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            ups
+        };
+        for mut l in [link(), link_891()] {
+            let mut cat = false;
+            for (deaf, jack, want) in [(0, false, 1), (3, false, 4), (12, false, 13), (0, true, 1)] {
+                l.write_all(b"TX;").unwrap();
+                assert_eq!(run(&mut l, &mut cat, 0, false, 300), 0);
+                assert!(cat);
+                l.write_all(b"RX;").unwrap();
+                assert_eq!(run(&mut l, &mut cat, deaf, jack, 2500), want, "{deaf} {jack}");
+                assert!(!cat);
+            }
+            // Keyed again before that was settled: left alone
+            l.write_all(b"RX;").unwrap();
+            l.write_all(b"TX;").unwrap();
+            assert_eq!(run(&mut l, &mut cat, 0, false, 600), 1);
+            assert!(cat);
         }
     }
 
