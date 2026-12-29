@@ -35,8 +35,8 @@ struct FrontEnd {
     since: Option<Instant>,
 }
 
-/// While a program has the radio keyed by CAT, send it nothing until the key-up: no meters, no
-/// questions (Setup). Set by the window, read in the CAT thread.
+/// While a program has the radio keyed by CAT, send it nothing until the key-up (once it is seen
+/// to transmit): no meters, no questions (Setup). Set by the window, read in the CAT thread.
 pub(crate) static QUIET_TX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Keyed by CAT for a program: seen through until the radio says that CAT holds it. An
@@ -945,6 +945,12 @@ impl<P: Read + Write> YaesuLink<P> {
             return String::new();
         };
         k.next = Instant::now() + KEY_LOOK;
+        // Quiet: once it is seen to transmit, not another word
+        if self.quiet && matches!(k.said, Some('1' | '2')) {
+            crate::comms::ptt_log(&format!("quiet: the radio says TX{}, nothing more is sent until the key-up", k.said.unwrap_or('?')));
+            self.key = None;
+            return String::new();
+        }
         match k.said.take() {
             None => "TX;".into(),
             Some('1') => String::new(),
@@ -1163,10 +1169,7 @@ impl<P: Read + Write> YaesuLink<P> {
             "TX" => {
                 self.ptt = true;
                 self.quiet = QUIET_TX.load(std::sync::atomic::Ordering::Relaxed);
-                if self.quiet {
-                    crate::comms::ptt_log("quiet: nothing more is sent until the key-up");
-                }
-                self.key = (!self.quiet).then(|| Key { next: Instant::now() + KEY_LOOK, again: 0, said: None, taken: false, jack: false, since: Instant::now() });
+                self.key = Some(Key { next: Instant::now() + KEY_LOOK, again: 0, said: None, taken: false, jack: false, since: Instant::now() });
                 return format!("{}TX1;", self.cw_stop());
             }
             "RX" => {
@@ -2211,6 +2214,16 @@ mod tests {
             assert_eq!(sent(&mut l, "TQ;BG;SW;PO;FA;FB;MD;SWT11;FA00014074000;"), "");
             assert_eq!(heard(&mut l, ""), "TQ1;");
             assert_eq!(sent(&mut l, "RX;TQ;"), "TX0;TX;");
+            // Whether the key-down was taken is still looked at, and then no more
+            let key = |said, l: &mut YaesuLink<Fake>| {
+                l.quiet = true;
+                l.key = Some(Key { next: Instant::now(), again: 0, said, taken: false, jack: false, since: Instant::now() });
+                (l.key_step(), l.key.is_some())
+            };
+            assert_eq!(key(None, &mut l), ("TX;".into(), true));
+            assert_eq!(key(Some('0'), &mut l), ("TX1;TX;".into(), true));
+            assert_eq!(key(Some('1'), &mut l), (String::new(), false));
+            assert_eq!(key(Some('2'), &mut l), (String::new(), false));
         }
     }
 

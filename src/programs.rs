@@ -48,6 +48,8 @@ struct Fared {
     silent: usize,
     holes: u32,
     longest: f32,
+    /// Where the first few were: seconds after the PTT at which the sound went on, and ms
+    at: Vec<(f32, f32)>,
     /// The last block from the cable, and the longest wait for one, ms
     block: Option<Instant>,
     late: f32,
@@ -250,6 +252,9 @@ impl State {
             if begun && hole >= 3.0 {
                 f.holes += 1;
                 f.longest = f.longest.max(hole);
+                if f.at.len() < 8 {
+                    f.at.push((now.saturating_duration_since(o.since).as_secs_f32(), hole));
+                }
             }
             (begun, f.silent) = (true, 0);
         }
@@ -295,8 +300,9 @@ impl State {
                 let r = self.radio.lock().unwrap();
                 (r.underruns - f.dry, r.wait_ms())
             };
+            let at: String = f.at.iter().map(|(s, ms)| format!(" [{ms:.0} ms to {s:.2} s]")).collect();
             crate::comms::ptt_log(&format!(
-                "app's sound, {:.1} s: {}; {} holes in it as it came (longest {:.0} ms), blocks up to {:.0} ms apart; our buffer ran dry {} times ({} ms waiting)",
+                "app's sound, {:.1} s: {}; {} silences in it as the app made it (longest {:.0} ms){at}, blocks up to {:.0} ms apart; our buffer ran dry {} times ({} ms waiting)",
                 o.since.elapsed().as_secs_f32(),
                 if o.loud.is_some() { "heard" } else { "NONE HEARD" },
                 f.holes, f.longest, f.late, dry, wait
@@ -401,6 +407,7 @@ mod tests {
         s.sound(&[0.0; 480], 48_000, t + ms(105)); // its end
         let f = &s.over.as_ref().unwrap().fared;
         assert_eq!((f.holes, f.longest.round(), f.late.round()), (1, 15.0, 45.0));
+        assert_eq!(f.at.iter().map(|a| (a.0 * 1000.0).round()).collect::<Vec<_>>(), [85.0]);
     }
 
     #[test]
