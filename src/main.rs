@@ -2168,6 +2168,16 @@ impl ElecraftP3App {
             AnaStage::Sweep => {
                 let p = self.ana.live.get();
                 self.ana.shown = p.swr;
+                if p.running && self.ana.live.is_stuck() {
+                    // The CAT thread hangs. The window does not wait with it, and if that does
+                    // come back, it finds a cancel and an RX.
+                    self.ana.live.cancel();
+                    let _ = self.serial_tx.send(SerialCmd::Ptt(false));
+                    self.ana.live = analyzer::Live::default();
+                    self.ana_end();
+                    let said = "The radio's connection hangs. If it still transmits, turn the radio off! Then restart the program.";
+                    return self.ana_say(said, true);
+                }
                 if p.running {
                     return;
                 }

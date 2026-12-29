@@ -867,7 +867,12 @@ fn serial_worker(
                         }
                         end
                     };
-                    crate::analyzer::run(p, &plan, &live, &mut stop, &mut |way, s| cat_log(way, s));
+                    let mut trace = crate::analyzer::Trace::new(&crate::platform::config_write_path("analyzer.log"), &crate::platform::config_write_path("analyzer-before.log"), &plan);
+                    crate::analyzer::run(p, &plan, &live, &mut stop, &mut |way, s| {
+                        trace.line(way, s);
+                        cat_log(way, s)
+                    });
+                    trace.line("end", &format!("{:?} {}", live.get().end, live.get().note));
                     stop();
                     pending.clear();
                     pending.extend(kept);

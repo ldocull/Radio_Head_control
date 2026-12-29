@@ -100,7 +100,12 @@ pub struct Progress {
 pub struct Live {
     pub progress: Arc<Mutex<Progress>>,
     cancel: Arc<AtomicBool>,
+    /// When the CAT thread last did something for it
+    beat: Arc<Mutex<Option<Instant>>>,
 }
+
+/// Longer than anything in a sweep takes without a word to or from the radio
+pub const STUCK: Duration = Duration::from_secs(8);
 
 impl Live {
     pub fn get(&self) -> Progress {
@@ -110,6 +115,14 @@ impl Live {
     pub fn begin(&self) {
         self.cancel.store(false, Ordering::SeqCst);
         *self.progress.lock().unwrap() = Progress { running: true, ..Default::default() };
+        self.beat();
+    }
+    fn beat(&self) {
+        *self.beat.lock().unwrap() = Some(Instant::now());
+    }
+    /// The CAT thread has not been heard of for too long: it hangs, or is gone
+    pub fn is_stuck(&self) -> bool {
+        self.is_running() && self.beat.lock().unwrap().is_some_and(|t| t.elapsed() > STUCK)
     }
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::SeqCst);
@@ -174,7 +187,7 @@ impl<P: Read + Write + ?Sized> Radio<'_, P> {
             }
             let mut b = [0u8; 256];
             match self.p.read(&mut b) {
-                Ok(n) if n > 0 => self.buf.extend(b[..n].iter().map(|&c| c as char)),
+                Ok(n) if n > 0 => self.buf.extend(b[..n].iter().map(|&c| if c.is_ascii() { c as char } else { '?' })),
                 _ => std::thread::sleep(Duration::from_millis(2)),
             }
         }
@@ -356,10 +369,46 @@ pub fn run<P: Read + Write + ?Sized>(
     stop: &mut dyn FnMut() -> bool,
     log: &mut dyn FnMut(&str, &str),
 ) {
-    let mut r = Radio { p: port, keyed: false, yaesu: plan.yaesu, buf: String::new(), log };
     let mut stop = || live.cancel.load(Ordering::SeqCst) || stop();
-    let end = whole(&mut r, plan, live, &mut stop);
+    let mut log = |way: &str, s: &str| {
+        live.beat();
+        log(way, s)
+    };
+    // Whatever goes wrong in here, the radio is unkeyed and the window told
+    let end = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut r = Radio { p: &mut *port, keyed: false, yaesu: plan.yaesu, buf: String::new(), log: &mut log };
+        whole(&mut r, plan, live, &mut stop)
+    }));
+    let end = end.unwrap_or_else(|_| {
+        for _ in 0..3 {
+            let _ = port.write_all(b"RX;");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        failed("Stopped by a fault in the program (see crash.log). Check the radio's mode, frequency and power.")
+    });
     live.finish(end);
+}
+
+/// Each sweep's talk with the radio, in analyzer.log beside the settings: the last one and the
+/// one before it (analyzer-before.log). Written as it goes, so a hang leaves its last line.
+pub struct Trace {
+    file: Option<std::fs::File>,
+    t0: Instant,
+}
+
+impl Trace {
+    pub fn new(path: &std::path::Path, before: &std::path::Path, plan: &Plan) -> Trace {
+        let _ = std::fs::rename(path, before);
+        let mut t = Trace { file: std::fs::File::create(path).ok(), t0: Instant::now() };
+        let ends = plan.points.first().zip(plan.points.last());
+        t.line("", &format!("{} {:?} {} steps, {} W, yaesu {}, kx3 {}", env!("CARGO_PKG_VERSION"), ends, plan.points.len(), plan.watts, plan.yaesu, plan.kx3));
+        t
+    }
+    pub fn line(&mut self, way: &str, s: &str) {
+        if let Some(f) = &mut self.file {
+            let _ = writeln!(f, "{:8.3} {} {}", self.t0.elapsed().as_secs_f32(), way, s);
+        }
+    }
 }
 
 fn whole<P: Read + Write + ?Sized>(r: &mut Radio<P>, plan: &Plan, live: &Live, stop: &mut dyn FnMut() -> bool) -> End {
@@ -429,7 +478,11 @@ fn whole<P: Read + Write + ?Sized>(r: &mut Radio<P>, plan: &Plan, live: &Live, s
         }
     }
     if !silent {
-        return failed("The radio may still be transmitting! Tap XMIT on it, or turn it off.");
+        return failed(if plan.yaesu {
+            "The radio does not answer and may still be transmitting! If it is, turn it off."
+        } else {
+            "The radio may still be transmitting! Tap XMIT on it, or turn it off."
+        });
     }
     // Just after a transmission the radio may refuse a command, or take a while: each is sent
     // again until the radio says it is so. The mode first, as it may move the VFO.
@@ -984,6 +1037,22 @@ mod tests {
         run(&mut link, &p, &live, &mut || false, &mut |_, _| {});
         assert!(matches!(live.get().end, Some(End::Failed(s)) if s.contains("clarifier")));
         assert_eq!(link.radio().keyed, 0);
+    }
+
+    #[test]
+    fn a_fault_unkeys_and_is_told() {
+        // (the question whether to stop fails, half way)
+        let (mut k3, live) = (Fake::default(), Live::default());
+        live.begin();
+        let seen = live.clone();
+        run(&mut k3, &plan(14_000_000, 14_350_000), &live, &mut || if seen.get().swr.len() > 5 { panic!("on purpose") } else { false }, &mut |_, _| {});
+        assert!(!k3.tx && !live.is_running() && !live.is_stuck());
+        assert!(matches!(live.get().end, Some(End::Failed(s)) if s.contains("fault")));
+        // A CAT thread that says nothing any more
+        live.begin();
+        assert!(!live.is_stuck());
+        *live.beat.lock().unwrap() = Instant::now().checked_sub(STUCK + Duration::from_secs(1));
+        assert!(live.is_stuck());
     }
 
     #[test]

@@ -960,6 +960,10 @@ The Antennas menu also opens the **Antenna Selector** and the **KAT500**.
 - With the K3's CONFIG:TUN PWR at a fixed power, TUNE gives that power and not the one set here. The
   program says so and asks first; it does not change that setting.
 - The radio has to be on a COM port of this PC.
+- On an FT-710 the low end is coarse: below about 1.6 : 1 its meter drops nearly to the bottom, so read
+  the 2 : 1 edges and the middle of the dip, not the exact lowest figure.
+- Each sweep's talk with the radio is kept in `analyzer.log` beside the settings file (the one before
+  in `analyzer-before.log`). If a sweep ever hangs or stops for no clear reason, send that file.
 
 ### Rotator compass (PstRotatorAz)
 
