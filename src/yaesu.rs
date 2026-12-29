@@ -1110,7 +1110,9 @@ impl<P: Read + Write> YaesuLink<P> {
                 }
                 "IS" => {
                     if let Ok(v) = arg.trim().parse::<i64>() {
-                        let shift = ((v - self.centre()) as f64 / 20.0).round() as i64 * 20;
+                        // (9999 is the K3's way to say "centre it", not a frequency)
+                        let shift = if v == 9999 { 0 } else { v - self.centre() };
+                        let shift = (shift as f64 / 20.0).round() as i64 * 20;
                         let shift = shift.clamp(-1200, 1200);
                         // (the FT-891's second digit turns the shift on)
                         let sw = on(self.model == Model::Ft891 && shift != 0);
@@ -1748,6 +1750,7 @@ mod tests {
         assert_eq!(sent(&mut l, "BW;"), "NA0;SH0;");
         assert_eq!(heard(&mut l, "MD02;NA00;SH0114;IS01+0200;"), "MD2;BW0240;IS 1700;");
         assert_eq!(sent(&mut l, "BW0270;BW0150;IS 1500;IS 1400;"), "NA00;SH0117;NA01;SH0107;IS00+0000;IS01-0100;");
+        assert_eq!(sent(&mut l, "IS 9999;"), "IS00+0000;");
         assert_eq!(heard(&mut l, "NA01;SH0014;IS00+0200;"), "BW0150;IS 1500;");
         // As in Yaesu's older CAT book, without that digit
         assert_eq!(heard(&mut l, "SH014;IS0-0200;"), "BW0240;IS 1300;");
@@ -1836,11 +1839,14 @@ mod tests {
         assert_eq!(heard(&mut l, "MD02;SH0013;"), "MD2;BW0240;"); // as on WR9R's radio
         assert_eq!(heard(&mut l, "MD02;SH0014;IS00+0000;"), "MD2;BW0245;IS 1500;");
         assert_eq!(sent(&mut l, "BW0270;IS 1700;"), "SH0017;IS00+0200;");
+        // A double click on the filter centres it
+        assert_eq!(sent(&mut l, "IS 9999;"), "IS00+0000;");
         assert_eq!(heard(&mut l, "SH0017;IS00-0300;"), "BW0270;IS 1200;");
         // A small step always moves to the next width, never sticks
         assert_eq!(sent(&mut l, "BW0275;"), "SH0018;");
         assert_eq!(sent(&mut l, "BW0275;"), "SH0017;");
         assert_eq!(heard(&mut l, "MD03;KP30;SH0010;IS00+0000;"), "MD3;CW60;BW0050;IS 0600;");
+        assert_eq!(sent(&mut l, "IS 9999;"), "IS00+0000;");
     }
 
     #[test]
