@@ -2175,7 +2175,7 @@ impl ElecraftP3App {
                     let _ = self.serial_tx.send(SerialCmd::Ptt(false));
                     self.ana.live = analyzer::Live::default();
                     self.ana_end();
-                    let said = "The radio's connection hangs. If it still transmits, turn the radio off! Then restart the program.";
+                    let said = "The radio's connection hangs. If it still transmits, tap XMIT (MOX on a Yaesu) or turn the radio off! Then restart the program.";
                     return self.ana_say(said, true);
                 }
                 if p.running {

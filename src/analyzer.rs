@@ -479,7 +479,7 @@ fn whole<P: Read + Write + ?Sized>(r: &mut Radio<P>, plan: &Plan, live: &Live, s
     }
     if !silent {
         return failed(if plan.yaesu {
-            "The radio does not answer and may still be transmitting! If it is, turn it off."
+            "The radio does not answer and may still be transmitting! If it is, tap MOX on it, or turn it off."
         } else {
             "The radio may still be transmitting! Tap XMIT on it, or turn it off."
         });
