@@ -43,6 +43,11 @@ struct VfoChange {
     asked: Option<Instant>,
     fa: Option<i64>,
     fb: Option<i64>,
+    /// The FT-710's main side (see `vs`), as answered since, and before the change
+    vs: Option<bool>,
+    vs_was: bool,
+    /// By the A/B button here
+    button: bool,
 }
 
 const VFO_FIRST_ASK: Duration = Duration::from_millis(120);
@@ -280,6 +285,14 @@ pub struct YaesuLink<P> {
     fa: i64,
     fb: i64,
     mode: char,
+    /// The FT-710 swaps its VFOs by choosing which of the two is on its main side (VS1: VFO B),
+    /// while FA and FB stay with their own VFO. The app's VFO A is the main side.
+    vs: bool,
+    /// VS was set just now: until then answers may still tell the old side
+    vs_set: Option<Instant>,
+    /// SV turned the sides over (and did not exchange the contents), as seen the last time
+    sv_turns: bool,
+    /// The app receives on its VFO B (FR1)
     vfo_b: bool,
     split: bool,
     nr: bool,
@@ -327,6 +340,9 @@ impl<P: Read + Write> YaesuLink<P> {
             fa: 0,
             fb: 0,
             mode: '2',
+            vs: false,
+            vs_set: None,
+            sv_turns: false,
             vfo_b: false,
             split: false,
             nr: false,
@@ -686,7 +702,25 @@ impl<P: Read + Write> YaesuLink<P> {
             self.say(&format!("MD${};", m));
         }
         self.say_vfos();
-        self.vfos = Some(VfoChange { since: Instant::now(), asked: None, fa: None, fb: None });
+        self.vfos = Some(VfoChange {
+            since: Instant::now(),
+            asked: None,
+            fa: None,
+            fb: None,
+            vs: None,
+            vs_was: self.vs,
+            button: false,
+        });
+    }
+
+    /// The app's VFO A is the radio's VFO B, and the other way round
+    fn crossed(&self) -> bool {
+        self.model == Model::Ft710 && self.vs != self.vfo_b
+    }
+
+    /// What the radio calls the app's FA or FB (and the other way round)
+    fn vfo_name(&self, name: &str) -> &'static str {
+        if (name == "FB") != self.crossed() { "FB" } else { "FA" }
     }
 
     /// Tell the app both frequencies and their bands
@@ -703,8 +737,16 @@ impl<P: Read + Write> YaesuLink<P> {
     fn vfo_step(&mut self) -> String {
         let Some(v) = &mut self.vfos else { return String::new() };
         let age = v.since.elapsed();
-        if let (Some(fa), Some(fb)) = (v.fa, v.fb) {
+        let sides = self.model == Model::Ft710;
+        if let (Some(fa), Some(fb), true) = (v.fa, v.fb, v.vs.is_some() || !sides || age >= VFO_SETTLED) {
+            let vs = v.vs.unwrap_or(self.vs);
+            let (fa, fb) = if sides && vs != self.vfo_b { (fb, fa) } else { (fa, fb) };
             if (fa, fb) == (self.fa, self.fb) || age >= VFO_SETTLED {
+                if v.button && (vs != v.vs_was || fa != fb) {
+                    self.sv_turns = vs != v.vs_was;
+                }
+                self.vs = vs;
+                self.vs_set = None;
                 self.vfos = None;
                 if (fa, fb) != (self.fa, self.fb) {
                     // It did something else: the radio is right
@@ -722,7 +764,7 @@ impl<P: Read + Write> YaesuLink<P> {
         }
         if age >= VFO_FIRST_ASK && v.asked.is_none_or(|t| t.elapsed() >= VFO_ASK_AGAIN) {
             v.asked = Some(Instant::now());
-            return "FA;FB;".into();
+            return if sides { "VS;FA;FB;" } else { "FA;FB;" }.into();
         }
         String::new()
     }
@@ -919,10 +961,23 @@ impl<P: Read + Write> YaesuLink<P> {
             // The K3's buttons
             "SWT11" => {
                 self.vfo_change(true);
+                if let Some(v) = &mut self.vfos {
+                    v.button = true;
+                }
+                if self.sv_turns {
+                    // (so that tuning right after goes to the right one)
+                    self.vs = !self.vs;
+                    self.vs_set = Some(Instant::now());
+                }
                 return "SV;".into();
             }
             "SWT13" => {
+                let crossed = self.crossed() && self.fa != 0;
                 self.vfo_change(false);
+                if crossed {
+                    // AB would copy the radio's VFO A, the one not in use, over the other
+                    return format!("FA{:09};MD1{};", self.fa, self.mode);
+                }
                 return "AB;".into();
             }
             "SWH13" => {
@@ -953,7 +1008,8 @@ impl<P: Read + Write> YaesuLink<P> {
                     return String::new();
                 }
                 *f += d;
-                return format!("F{}{:09};", if b { 'B' } else { 'A' }, f);
+                let f = *f;
+                return format!("{}{:09};", self.vfo_name(if b { "FB" } else { "FA" }), f);
             }
         }
         if c.len() > 2 && c.is_char_boundary(2) {
@@ -967,7 +1023,7 @@ impl<P: Read + Write> YaesuLink<P> {
                     } else {
                         self.fb = hz;
                     }
-                    return format!("{}{:09};", name, hz);
+                    return format!("{}{:09};", self.vfo_name(name), hz);
                 }
                 "KY" => {
                     if arg.contains('\u{4}') {
@@ -1005,8 +1061,11 @@ impl<P: Read + Write> YaesuLink<P> {
                 }
                 // RX on VFO A or B, then TX: split is "TX on the other one"
                 "FR" if digits(arg) => {
+                    let crossed = self.crossed();
                     self.vfo_b = arg == "1";
-                    return format!("VS{};", on(self.vfo_b));
+                    self.vs = self.vfo_b != crossed;
+                    self.vs_set = Some(Instant::now());
+                    return format!("VS{};", on(self.vs));
                 }
                 "FT" if digits(arg) => {
                     self.split = (arg == "1") != self.vfo_b;
@@ -1082,6 +1141,7 @@ impl<P: Read + Write> YaesuLink<P> {
                         }
                         return;
                     }
+                    let name = self.vfo_name(name);
                     if name == "FA" {
                         self.fa = hz;
                     } else {
@@ -1128,8 +1188,20 @@ impl<P: Read + Write> YaesuLink<P> {
                 self.say(&format!("IF{:011}     +0000{} 0000000001 ;", fa, c));
             }
             "VS" => {
-                self.vfo_b = flag(arg) == '1';
-                self.say(&format!("FR{};", flag(arg)));
+                let vs = flag(arg) == '1';
+                if let Some(v) = &mut self.vfos {
+                    if v.asked.is_some() {
+                        v.vs = Some(vs);
+                    }
+                } else if vs == self.vs {
+                    self.vs_set = None;
+                } else if self.vs_set.is_none_or(|t| t.elapsed() >= VFO_SETTLED) {
+                    // Its own A/B button
+                    self.vs_set = None;
+                    self.vs = vs;
+                    self.vfo_change(true);
+                }
+                self.say(if self.vfo_b { "FR1;" } else { "FR0;" });
             }
             "ST" => {
                 self.split = flag(arg) == '1';
@@ -1540,6 +1612,118 @@ mod tests {
                 assert!(l.vfos.is_none());
             }
         }
+    }
+
+    /// A radio (FT-710) that swaps by turning its sides over: FA and FB stay as they are
+    #[derive(Clone)]
+    struct Sides {
+        fa: i64,
+        fb: i64,
+        vs: char,
+        main: char,
+        sub: char,
+    }
+
+    impl Sides {
+        fn turn(&mut self) {
+            self.vs = if self.vs == '0' { '1' } else { '0' };
+            std::mem::swap(&mut self.main, &mut self.sub);
+        }
+        /// Run for `ms`, polled as the app does it; what the app was told
+        fn run(&mut self, l: &mut YaesuLink<Fake>, ms: u64, lag: u64) -> Vec<String> {
+            let (start, mut told, mut polls, mut due) = (Instant::now(), String::new(), 0, None);
+            while start.elapsed() < Duration::from_millis(ms) {
+                if start.elapsed().as_millis() / 100 >= polls {
+                    polls += 1;
+                    l.write_all(b"FA;FB;MD;MD$;FR;").unwrap();
+                }
+                if due.is_some_and(|t| Instant::now() >= t) {
+                    due = None;
+                    self.turn();
+                }
+                for c in std::mem::take(&mut l.port.sent).split(';') {
+                    let r = match (c, c.len()) {
+                        ("FA", _) => format!("FA{:09};", self.fa),
+                        ("FB", _) => format!("FB{:09};", self.fb),
+                        ("VS", _) => format!("VS{};", self.vs),
+                        ("MD0", _) => format!("MD0{};", self.main),
+                        ("MD1", _) => format!("MD1{};", self.sub),
+                        ("SV", _) => {
+                            due = Some(Instant::now() + Duration::from_millis(lag));
+                            continue;
+                        }
+                        (_, 11) if c.starts_with("FA") => {
+                            self.fa = c[2..].parse().unwrap();
+                            continue;
+                        }
+                        (_, 11) if c.starts_with("FB") => {
+                            self.fb = c[2..].parse().unwrap();
+                            continue;
+                        }
+                        (_, 4) if c.starts_with("MD1") => {
+                            self.sub = c.chars().nth(3).unwrap();
+                            continue;
+                        }
+                        ("", _) => continue,
+                        _ => panic!("sent {}", c),
+                    };
+                    l.port.reply.extend(r.bytes());
+                }
+                told += &heard(l, "");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            told.split(';').filter(|s| !s.is_empty()).map(String::from).collect()
+        }
+    }
+
+    #[test]
+    fn ft710_turns_its_sides_over() {
+        let last = |told: &[String], p: &str| {
+            let is = |s: &&String| s.starts_with(p) && s[p.len()..].bytes().all(|b| b.is_ascii_digit());
+            told.iter().filter(is).next_back().unwrap()[p.len()..].parse::<i64>().unwrap()
+        };
+        let (x, y) = (14_074_000, 7_030_000);
+        let mut l = link();
+        let mut r = Sides { fa: x, fb: y, vs: '0', main: '2', sub: '3' };
+        let told = r.run(&mut l, 300, 0);
+        assert_eq!((last(&told, "FA"), last(&told, "FB")), (x, y));
+        // A/B here, again and again: told at once, and never the old state after it
+        for (i, lag) in [0u64, 300, 300, 0].into_iter().enumerate() {
+            let (a, b, ma, mb) = if i % 2 == 0 { (y, x, "MD3", "MD$2") } else { (x, y, "MD2", "MD$3") };
+            l.write_all(b"SWT11;FA;FB;").unwrap();
+            let told = r.run(&mut l, 1300, lag);
+            for s in &told {
+                let want = [format!("FA{:011}", a), format!("FB{:011}", b), ma.into(), mb.into(), "FR0".into()];
+                assert!(s.starts_with("BN") || want.contains(s), "{} {}: {:?}", i, lag, told);
+            }
+            assert_eq!((last(&told, "FA"), last(&told, "FB")), (a, b));
+        }
+        // Tuning straight after A/B goes to the one now in use
+        l.write_all(b"SWT11;").unwrap();
+        l.write_all(b"FA00007040000;FA;").unwrap();
+        let told = r.run(&mut l, 1500, 0);
+        assert_eq!((r.fa, r.fb), (x, 7_040_000));
+        assert_eq!((last(&told, "FA"), last(&told, "FB")), (7_040_000, x));
+        // The radio's own button
+        r.turn();
+        let told = r.run(&mut l, 1500, 0);
+        assert_eq!((last(&told, "FA"), last(&told, "FB"), last(&told, "MD")), (x, 7_040_000, 2));
+        r.turn();
+        let told = r.run(&mut l, 1500, 0);
+        assert_eq!((last(&told, "FA"), last(&told, "FB"), last(&told, "MD")), (7_040_000, x, 3));
+        // A>B: the one in use onto the other
+        l.write_all(b"SWT13;").unwrap();
+        let told = r.run(&mut l, 1300, 0);
+        assert_eq!((r.fa, r.fb, r.main, r.sub), (7_040_000, 7_040_000, '3', '3'));
+        assert_eq!(last(&told, "FB"), 7_040_000);
+        // The wheel on each card
+        assert_eq!(sent(&mut l, "UP3;"), "FB007040050;");
+        assert_eq!(sent(&mut l, "DNB3;"), "FA007039950;");
+        // Started with the sides turned already
+        let mut l = link();
+        let mut r = Sides { fa: x, fb: y, vs: '1', main: '3', sub: '2' };
+        let told = r.run(&mut l, 1500, 0);
+        assert_eq!((last(&told, "FA"), last(&told, "FB")), (y, x));
     }
 
     #[test]
