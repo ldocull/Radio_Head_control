@@ -4474,9 +4474,9 @@ impl ElecraftP3App {
             ui.end_row();
             if self.config.radio == Radio::FT891 {
                 ui.label("");
-                ui.checkbox(&mut self.config.app_on_mic, "FT-891: the interface is on the mic jack").on_hover_text(
-                    "Off: apps may transmit only with the radio on REAR, where a SignaLink or DigiRig \
-                     is on the RTTY/DATA jack",
+                ui.checkbox(&mut self.config.app_on_mic, "FT-891: apps may transmit on MIC too").on_hover_text(
+                    "For an interface on the mic jack. Off: apps may transmit only with the radio on REAR, where \
+                     a SignaLink or DigiRig is on the RTTY/DATA jack. It changes nothing while the radio is on REAR.",
                 );
                 ui.end_row();
             }

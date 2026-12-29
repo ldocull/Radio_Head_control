@@ -826,7 +826,7 @@ near 20.6 MHz from folding onto the display.
     goes out in place of its tones. Programs need **LINE** on a K3 / KX3, **REAR** on an
     FT-891 (the button left of VFO A, read from the radio; menu 11-05 in SSB, 08-09 in DATA)
     and MOD SOURCE AUTO (or USB) on an FT-710. With an FT-891 whose interface is on the mic
-    jack, tick that in Setup.
+    jack, tick *apps may transmit on MIC too* in Setup.
   - A line in the window shows the apps on Hamlib, both sound levels, PTT, and why an app
     cannot transmit.
   - FT-891 with a SignaLink: turn its DLY fully down. For digital modes the radio must be on
@@ -839,6 +839,10 @@ near 20.6 MHz from folding onto the display.
   beside the settings file (on Windows the folder the program runs from, next to
   `p3_config.json`; on Linux `~/.config/k3_p3/`), with the time (UTC) and version. Send it
   along with a report. It starts again once it reaches 1 MB.
+- **ptt.log**, beside `crash.log`: when a program keyed the radio, whether the radio took it,
+  and when it transmitted without being keyed from here. New with every start. On a Yaesu
+  the app looks 0.1 s after keying by CAT whether CAT holds the radio, and keys again if not:
+  an interface that keys by sound (SignaLink) lets go in every dip of the sound.
 - **CW decode**: a ticker of decoded CW, shown in CW and CW-REV only, over a little more than half
   the window's width so that the newest text stays in sight.
   Turn it on with the **CW Decode** button. In other modes the line goes, the decoder is

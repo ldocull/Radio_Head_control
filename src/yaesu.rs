@@ -35,6 +35,25 @@ struct FrontEnd {
     since: Option<Instant>,
 }
 
+/// Keyed by CAT for a program: seen through until the radio says that CAT holds it. An
+/// interface that keys by sound (SignaLink) lets go in every dip of the sound, so it must not
+/// be the only one holding the radio.
+struct Key {
+    /// When to look (again)
+    next: Instant,
+    /// TX1 sent again so far
+    again: u8,
+    /// The radio's last answer: '1' by CAT, '2' by its own jacks only, '0' not transmitting
+    said: Option<char>,
+    /// It has been '1'
+    taken: bool,
+    since: Instant,
+}
+
+/// How often TX1 is sent again in one transmission, and how long after the last one
+const KEY_AGAIN: u8 = 5;
+const KEY_LOOK: Duration = Duration::from_millis(120);
+
 /// After A/B or A>B the radio needs a moment, longer when it changes bands, and until then it
 /// still answers with the old frequencies. So the app is told the outcome at once, and the
 /// radio's answers count again once they agree with it (or have had time enough).
@@ -292,6 +311,8 @@ pub struct YaesuLink<P> {
     vs_set: Option<Instant>,
     /// SV turned the sides over (and did not exchange the contents), as seen the last time
     sv_turns: bool,
+    /// PTT by CAT, being watched
+    key: Option<Key>,
     /// The CW audio peak filter
     apf: bool,
     /// The FT-891 has one SSB, one CW and one DATA mode (MD01 and MD02 alike, and so on). Which
@@ -353,6 +374,7 @@ impl<P: Read + Write> YaesuLink<P> {
             vs: false,
             vs_set: None,
             sv_turns: false,
+            key: None,
             apf: false,
             bfo: [None; 3],
             bfo_band: None,
@@ -852,6 +874,26 @@ impl<P: Read + Write> YaesuLink<P> {
 
     /// Carry out clicks on the preamp button (IPO, AMP1, AMP2 and round) and the attenuator
     /// button (18, 12, 6 dB, off and round), from where the radio says each is now.
+    fn key_step(&mut self) -> String {
+        let Some(k) = self.key.as_mut().filter(|k| Instant::now() >= k.next) else {
+            return String::new();
+        };
+        k.next = Instant::now() + KEY_LOOK;
+        match k.said.take() {
+            None => "TX;".into(),
+            Some('1') => String::new(),
+            // It went to receive after all was well: somebody at the radio wants that
+            Some('0') if k.taken => String::new(),
+            Some(_) if k.again >= KEY_AGAIN => String::new(),
+            Some(c) => {
+                k.again += 1;
+                let what = if c == '0' { "is not transmitting" } else { "is held by its own jack only (sound or mic), not by CAT" };
+                crate::comms::ptt_log(&format!("the radio {} after {} ms: TX1 again", what, k.since.elapsed().as_millis()));
+                "TX1;TX;".into()
+            }
+        }
+    }
+
     fn front_end_step(&mut self) -> String {
         let f = &mut self.front_end;
         if f.pre_clicks == 0 && f.att_clicks == 0 {
@@ -1040,10 +1082,12 @@ impl<P: Read + Write> YaesuLink<P> {
             "IC" => return if self.is_cw() { "CO02;".into() } else { String::new() },
             "TX" => {
                 self.ptt = true;
+                self.key = Some(Key { next: Instant::now() + KEY_LOOK, again: 0, said: None, taken: false, since: Instant::now() });
                 return format!("{}TX1;", self.cw_stop());
             }
             "RX" => {
                 self.ptt = false;
+                self.key = None;
                 return format!("{}{}", self.cw_stop(), self.tune_stop());
             }
             // Room for more text?
@@ -1320,6 +1364,12 @@ impl<P: Read + Write> YaesuLink<P> {
             "TX" => {
                 let tx = flag(arg);
                 self.got_tx = Some(tx == '1');
+                if let (Some(k), Some(c)) = (&mut self.key, arg.chars().next()) {
+                    k.said = Some(c);
+                    if c == '1' && !std::mem::replace(&mut k.taken, true) {
+                        crate::comms::ptt_log(&format!("CAT holds the radio after {} ms, TX1 sent {}x", k.since.elapsed().as_millis(), k.again + 1));
+                    }
+                }
                 if let Cw::Play { until, .. } = self.cw {
                     // Break-in drops to receive between words: still sending
                     if Instant::now() < until {
@@ -1510,6 +1560,8 @@ impl<P: Read + Write> Read for YaesuLink<P> {
         let step = self.tune_step();
         self.send(&step)?;
         let step = self.cw_step();
+        self.send(&step)?;
+        let step = self.key_step();
         self.send(&step)?;
         let step = self.front_end_step();
         self.send(&step)?;
@@ -2014,6 +2066,52 @@ mod tests {
             // Turned on at the radio: the next click turns it off
             heard(&mut l, "CO020001;");
             assert_eq!(sent(&mut l, "SWT20;"), "CO020000;");
+        }
+    }
+
+    #[test]
+    fn ptt_by_cat_is_seen_through() {
+        // A radio that misses the first `deaf` TX1; `jack`: a SignaLink keys it meanwhile
+        let run = |l: &mut YaesuLink<Fake>, mut deaf: usize, jack: bool, ms: u64| {
+            let (mut cat, mut keyed, start) = (false, 0, Instant::now());
+            while start.elapsed() < Duration::from_millis(ms) {
+                for c in std::mem::take(&mut l.port.sent).split(';') {
+                    match c {
+                        "TX1" => {
+                            keyed += 1;
+                            cat |= deaf == 0;
+                            deaf = deaf.saturating_sub(1);
+                        }
+                        "TX0" => cat = false,
+                        "TX" => l.port.reply.extend(if cat { *b"TX1;" } else if jack { *b"TX2;" } else { *b"TX0;" }),
+                        _ => {}
+                    }
+                }
+                heard(l, "");
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            (cat, keyed)
+        };
+        for mut l in [link(), link_891()] {
+            // Taken at once: sent once
+            l.write_all(b"TX;").unwrap();
+            assert_eq!(run(&mut l, 0, true, 500), (true, 1));
+            // Back to receive at the radio itself: not keyed again
+            assert_eq!(run(&mut l, 9, false, 500), (false, 0));
+            l.write_all(b"RX;").unwrap();
+            assert_eq!(run(&mut l, 0, false, 300), (false, 0));
+            // Missed, with and without the SignaLink holding it
+            for jack in [true, false] {
+                l.write_all(b"TX;").unwrap();
+                assert_eq!(run(&mut l, 2, jack, 900), (true, 3), "{jack}");
+                l.write_all(b"RX;").unwrap();
+                assert_eq!(run(&mut l, 0, jack, 400), (false, 0), "{jack}");
+            }
+            // A radio that never does: not for ever, and nothing after RX
+            l.write_all(b"TX;").unwrap();
+            assert_eq!(run(&mut l, 99, true, 2000), (false, 1 + KEY_AGAIN as usize));
+            l.write_all(b"RX;").unwrap();
+            assert_eq!(run(&mut l, 0, true, 400), (false, 0));
         }
     }
 

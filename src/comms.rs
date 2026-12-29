@@ -40,6 +40,26 @@ pub(crate) fn cat_log(dir: &str, s: &str) {
     }
 }
 
+/// Who keyed the radio and whether it took it: ptt.log beside the config, always kept, new with
+/// every start of the program. For faults that come and go.
+pub(crate) fn ptt_log(s: &str) {
+    use std::sync::OnceLock;
+    static LOG: OnceLock<Option<Mutex<(std::fs::File, usize)>>> = OnceLock::new();
+    cat_log("  ptt", s);
+    if cfg!(test) {
+        return;
+    }
+    let log = LOG.get_or_init(|| std::fs::File::create(crate::platform::config_write_path("ptt.log")).ok().map(|f| Mutex::new((f, 0))));
+    if let Some(mut g) = log.as_ref().and_then(|m| m.lock().ok()) {
+        if g.1 < 1_000_000 {
+            let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_millis());
+            let line = format!("{} .{:03}  {}\n", crate::utc_now(), ms, s);
+            g.1 += line.len();
+            let _ = g.0.write_all(line.as_bytes());
+        }
+    }
+}
+
 /// Where the radio is: a COM port, or a Hamlib rigctld server that has the radio.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CatTarget {
@@ -818,6 +838,7 @@ fn serial_worker(
         // change); everything else joins the queue
         while let Some(cmd) = early.take().or_else(|| rx.try_recv().ok()) {
             if let SerialCmd::Ptt(on) = cmd {
+                ptt_log(if on { "PTT on, by CAT" } else { "PTT off, by CAT" });
                 if let Some(p) = port.as_mut() {
                     cat_log("->", if on { "TX;" } else { "RX;" });
                     let _ = p.write_all(if on { b"TX;" } else { b"RX;" });
@@ -970,6 +991,13 @@ fn serial_worker(
                         if let Some(m) = re_tq.find(&msg) {
                             // TQ0; = receive, TQ1; = transmit (cheap TX query when meters are off)
                             let tx = if ptt_settled { m.as_str().as_bytes()[2] == b'1' } else { st.is_tx };
+                            if st.is_tx != tx {
+                                ptt_log(if tx {
+                                    "the radio transmits without PTT from here (sound at its jack, mic, TUNE or CW text)"
+                                } else {
+                                    "the radio went to receive by itself"
+                                });
+                            }
                             changed |= st.is_tx != tx;
                             st.is_tx = tx;
                             if !tx {

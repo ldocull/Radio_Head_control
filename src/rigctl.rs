@@ -447,6 +447,7 @@ fn handle_command(line: &str, sh: &Shared, keyed: &mut bool) -> (String, bool) {
                 // Ahead of anything queued, so the radio keys / unkeys at once
                 Ok(false) => drop(sh.tx.send(SerialCmd::Ptt(on))),
                 Err(why) => {
+                    crate::comms::ptt_log(&format!("PTT from a program refused: {}", why));
                     push_log(&sh.log, format!("PTT refused: {}", why));
                     return (rprt(-9), false);
                 }
