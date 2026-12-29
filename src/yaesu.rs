@@ -1250,6 +1250,9 @@ impl<P: Read + Write> YaesuLink<P> {
                     let name = self.vfo_name(name);
                     if name == "FA" {
                         self.fa = hz;
+                        if self.going.is_some_and(|(b, _)| Self::band_code(hz) == Some(b)) {
+                            self.going = None; // arrived
+                        }
                     } else {
                         self.fb = hz;
                     }
@@ -1972,6 +1975,11 @@ mod tests {
         assert_eq!(sent(&mut l, "BN03;MD2;MD;"), "BS03;EX11070;MD02;EX1107;MD0;EX1107;");
         assert_eq!(heard(&mut l, "FA007200000;MD02;EX11070;"), "FA00007200000;MD2;");
         assert_eq!(sent(&mut l, "MD;"), "MD0;EX1107;");
+        // By the band buttons too: AUTO as soon as the radio is there
+        assert_eq!(sent(&mut l, "BN01;MD;"), "BS01;MD0;EX1107;");
+        heard(&mut l, "FA003800000;MD02;EX11070;");
+        assert_eq!(sent(&mut l, "MD;"), "EX11072;MD0;EX1107;");
+        heard(&mut l, "FA007200000;MD02;EX11072;");
         // Set to LSB at the radio itself: shown, and left alone
         let mut l = link_891();
         assert_eq!(heard(&mut l, "FA014200000;MD02;EX11071;"), "FA00014200000;MD2;MD1;");
