@@ -284,6 +284,8 @@ pub fn allowed(cmds: &str, radio: Radio) -> bool {
             || [sw.nr, sw.ntch].iter().any(|s| s.trim_end_matches(';') == c)
             // BSET and the dual passband
             || (radio == Radio::K3 && (c == "SWH11" || c == "SWH29"))
+            // APF
+            || (radio != Radio::K3 && c == "SWT20")
     };
     let mut list = cmds.split(';');
     // Nothing may follow the last ';', or it would join the next command

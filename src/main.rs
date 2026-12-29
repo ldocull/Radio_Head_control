@@ -6263,7 +6263,7 @@ impl ElecraftP3App {
                 bw_hz,
                 vox,
                 nb,
-                qsk: full_qsk.filter(|_| cw),
+                qsk: full_qsk.filter(|_| cw && !self.config.radio.is_yaesu()),
                 center_hz,
                 nominal_hz,
                 adjust_shift: self.filter_adjust_shift,
@@ -7089,17 +7089,17 @@ impl ElecraftP3App {
             self.send_cat(if on { "NB1;NB;" } else { "NB0;NB;" });
         }
 
-        // K3 / KX3 in CW: XFIL (K3) or APF (KX3) in NTCH's place, as an on/off for DUAL PB
+        // In CW: XFIL (K3) or APF (the others) in NTCH's place, as an on/off for DUAL PB
         // (XFIL held at the K3) or APF (tapped at the KX3), lit from the radio's own reading (IC byte c bit 5)
-        let elecraft = matches!(self.config.radio, Radio::K3 | Radio::KX3);
-        if elecraft && self.cw_decode_mode() {
-            let kx3 = self.config.radio == Radio::KX3;
+        let peak = self.cw_decode_mode();
+        if peak {
+            let kx3 = self.config.radio != Radio::K3;
             if widgets::pill_button(
                 ui,
                 if kx3 { "APF" } else { "XFIL" },
                 dual_pb == Some(true),
                 if kx3 {
-                    "APF on/off (the KX3's APF switch): the CW audio peaking filter. Lit while it is on."
+                    "APF on/off: the radio's CW audio peaking filter. Lit while it is on."
                 } else {
                     "DUAL PB on/off (holds XFIL on the K3): the CW dual passband filter. Lit while it is on."
                 },
@@ -7110,10 +7110,7 @@ impl ElecraftP3App {
                 self.send_cat(if kx3 { "SWT20;IC;" } else { "SWH29;IC;" });
                 self.send_cat(comms::PASSBAND_QUERY);
             }
-            return;
-        }
-
-        if widgets::pill_button(
+        } else if widgets::pill_button(
             ui,
             "NTCH",
             ntch == Some(true),
@@ -9395,8 +9392,8 @@ impl eframe::App for ElecraftP3App {
         self.sync_skimmer(ctx);
         self.sync_drift(ctx);
         self.bset_tick();
-        if read_filter && matches!(self.config.radio, Radio::K3 | Radio::KX3) && self.cw_decode_mode() {
-            // XFIL's light: DUAL PB (K3) or APF (KX3) on or off for this band / mode
+        if read_filter && self.cw_decode_mode() {
+            // XFIL's light: DUAL PB (K3) or APF (the others) on or off for this band / mode
             self.send_cat("IC;");
         }
 

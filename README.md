@@ -255,7 +255,7 @@ Under the centre buttons:
 | NB | Noise blanker on / off (`NB0` / `NB1`) |
 | NTCH | Notch on / off (K3: taps NTCH; KX3: holds APF). Lit for the auto or the manual notch |
 | XFIL | K3 in CW / CW-R, in NTCH's place: DUAL PB on / off (holds XFIL on the K3). Lit from the K3's own reading (`IC` byte c bit 5). Fine-tune the width with the slider under VFO A |
-| APF | KX3 in CW / CW-R, in NTCH's place: the audio peaking filter on / off (taps APF on the KX3). Lit from the KX3's own reading (`IC` byte c bit 5) |
+| APF | KX3, FT-710 and FT-891 in CW / CW-R, in NTCH's place: the radio's audio peaking filter on / off. Lit from the radio's own reading |
 
 All three light from the radio's own state, so a change made at the radio shows too. They
 are read when the radio connects, on every band or mode change, and after each click.
@@ -496,6 +496,10 @@ radio: menu **05-06 CAT RATE** the same as the baud rate in Setup (38400 is best
 **05-08 CAT RTS** to **DISABLE** (with it enabled the radio does not answer). Everything
 under FT-710 applies except its scope, and:
 
+- **USB / LSB, CW / CW-R, DATA / DATA-R:** the FT-891 keeps the sideband in its menus (11-07, 07-07,
+  08-12), one setting for all bands, so choosing a mode here changes the menu. For SSB it goes to AUTO
+  where that gives the sideband you chose; the other sideband lasts until you change bands, then AUTO
+  comes back.
 - **Panadapter: RTL-SDR (IF tap)** shows the first IF, 69.450 MHz, from a tap inside the
   radio, 200 kHz wide. It starts with the spectrum swapped, since this IF runs backwards.
   Tune to a steady carrier and click **Calibrate on carrier**. The tap must be buffered or

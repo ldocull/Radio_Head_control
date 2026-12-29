@@ -292,6 +292,16 @@ pub struct YaesuLink<P> {
     vs_set: Option<Instant>,
     /// SV turned the sides over (and did not exchange the contents), as seen the last time
     sv_turns: bool,
+    /// The CW audio peak filter
+    apf: bool,
+    /// The FT-891 has one SSB, one CW and one DATA mode (MD01 and MD02 alike, and so on). Which
+    /// sideband: a menu for each (`side_menu`), for all bands, '0' USB, '1' LSB, '2' AUTO (by
+    /// the frequency). None: not read yet
+    bfo: [Option<char>; 3],
+    /// The band on which the app chose the SSB sideband AUTO would not. On another one: AUTO again
+    bfo_band: Option<u8>,
+    /// A band just chosen (BN): the frequency is not read from there yet
+    going: Option<(u8, Instant)>,
     /// The app receives on its VFO B (FR1)
     vfo_b: bool,
     split: bool,
@@ -343,6 +353,10 @@ impl<P: Read + Write> YaesuLink<P> {
             vs: false,
             vs_set: None,
             sv_turns: false,
+            apf: false,
+            bfo: [None; 3],
+            bfo_band: None,
+            going: None,
             vfo_b: false,
             split: false,
             nr: false,
@@ -713,6 +727,73 @@ impl<P: Read + Write> YaesuLink<P> {
         });
     }
 
+    /// Does the FT-891 take LSB on this frequency with its SSB BFO on AUTO?
+    fn auto_lsb(hz: i64) -> bool {
+        hz < 10_000_000 && !(5_000_000..5_500_000).contains(&hz)
+    }
+
+    /// The FT-891's menu for the sideband in this mode: its place in `bfo`, its number, and the
+    /// mode's name on USB and on LSB
+    fn side_menu(m: char) -> Option<(usize, &'static str, char, char)> {
+        Some(match m {
+            '1' | '2' => (0, "1107", '2', '1'), // SSB BFO
+            '3' | '7' => (1, "0707", '3', '7'), // CW BFO
+            '8' | 'C' => (2, "0812", 'C', '8'), // DATA BFO
+            _ => return None,
+        })
+    }
+
+    /// The radio's mode, with the sideband an FT-891 really is on
+    fn true_mode(&self, m: char, hz: i64) -> char {
+        if self.model != Model::Ft891 {
+            return m;
+        }
+        let Some((i, _, usb, lsb)) = Self::side_menu(m) else {
+            return m;
+        };
+        match self.bfo[i] {
+            Some('0') => usb,
+            Some('1') => lsb,
+            Some(_) if hz != 0 => if Self::auto_lsb(hz) { lsb } else { usb },
+            _ => m,
+        }
+    }
+
+    /// The question for the menu of the mode in use
+    fn ask_side(&self) -> String {
+        Self::side_menu(self.mode).map(|(_, n, ..)| format!("EX{};", n)).unwrap_or_default()
+    }
+
+    /// A mode on the FT-891, with its sideband
+    fn set_side(&mut self, m: char) -> String {
+        let Some((i, menu, _, l)) = Self::side_menu(m) else {
+            return format!("MD0{};", m);
+        };
+        // (just after a change of band the frequency known is still the old one)
+        let going = self.going.filter(|(_, t)| t.elapsed() < Duration::from_secs(2)).map(|(b, _)| b);
+        let (band, auto_lsb) = match going {
+            Some(b) => (Some(b), matches!(b, 0 | 1 | 3)),
+            None => (Self::band_code(self.fa), Self::auto_lsb(self.fa)),
+        };
+        let lsb = m == l;
+        let have = match self.bfo[i] {
+            Some('2') => lsb == auto_lsb,
+            Some(b) => lsb == (b == '1'),
+            None => false,
+        };
+        if have {
+            return format!("MD0{};", m);
+        }
+        // In SSB the menu goes for as little and as short as can be: AUTO where that gives it
+        let natural = i == 0 && lsb == auto_lsb;
+        let v = if natural { '2' } else if lsb { '1' } else { '0' };
+        self.bfo[i] = Some(v);
+        if i == 0 {
+            self.bfo_band = if natural { None } else { band };
+        }
+        format!("EX{}{};MD0{};EX{};", menu, v, m, menu)
+    }
+
     /// The app's VFO A is the radio's VFO B, and the other way round
     fn crossed(&self) -> bool {
         self.model == Model::Ft710 && self.vs != self.vfo_b
@@ -844,6 +925,16 @@ impl<P: Read + Write> YaesuLink<P> {
         if self.model == Model::Ft891 {
             match c {
                 "MD$" => return "OI;".into(),
+                "MD" if self.vfos.is_none() => {
+                    let moved = self.going.is_none_or(|(_, t)| t.elapsed() >= Duration::from_secs(2));
+                    let left = self.bfo_band.is_some_and(|b| Self::band_code(self.fa).is_some_and(|now| now != b));
+                    if left && moved && self.tune == Tune::Off {
+                        self.bfo_band = None;
+                        self.bfo[0] = Some('2');
+                        return format!("EX11072;MD0;{}", self.ask_side());
+                    }
+                    return format!("MD0;{}", self.ask_side());
+                }
                 "FR" => {
                     self.say("FR0;");
                     return String::new();
@@ -945,6 +1036,8 @@ impl<P: Read + Write> YaesuLink<P> {
             "RA" => return "RA0;".into(),
             // NR and notch, which the K3 reports together
             "DS" => return "NR0;BC0;".into(),
+            // The K3's icons, of which only APF is wanted
+            "IC" => return if self.is_cw() { "CO02;".into() } else { String::new() },
             "TX" => {
                 self.ptt = true;
                 return format!("{}TX1;", self.cw_stop());
@@ -993,6 +1086,10 @@ impl<P: Read + Write> YaesuLink<P> {
                 self.nr = !self.nr;
                 return format!("NR0{};", on(self.nr));
             }
+            "SWT20" if self.is_cw() => {
+                self.apf = !self.apf;
+                return format!("CO02000{};", on(self.apf));
+            }
             "SWT32" => {
                 self.notch = !self.notch;
                 return format!("BC0{};", on(self.notch));
@@ -1020,6 +1117,7 @@ impl<P: Read + Write> YaesuLink<P> {
                     self.vfos = None; // tuned since: no longer the outcome told
                     if name == "FA" {
                         self.fa = hz;
+                        self.going = None;
                     } else {
                         self.fb = hz;
                     }
@@ -1041,7 +1139,10 @@ impl<P: Read + Write> YaesuLink<P> {
                     self.tune_watts = arg.parse().unwrap_or(TUNE_WATTS).clamp(5, TUNE_WATTS);
                 }
                 // The same band numbers on both
-                "BN" if digits(arg) => return format!("BS{};", arg),
+                "BN" if digits(arg) => {
+                    self.going = arg.parse().ok().map(|b| (b, Instant::now()));
+                    return format!("BS{};", arg);
+                }
                 // RF power in watts (5-100 on both)
                 "PC" if digits(arg) && arg.len() == 3 => {
                     let w: u32 = arg.parse().unwrap_or(0);
@@ -1055,6 +1156,9 @@ impl<P: Read + Write> YaesuLink<P> {
                     if let Some(y) = yaesu_mode(m) {
                         if side == '0' {
                             self.mode = y;
+                            if self.model == Model::Ft891 {
+                                return self.set_side(y);
+                            }
                         }
                         return format!("MD{}{};", side, y);
                     }
@@ -1164,6 +1268,7 @@ impl<P: Read + Write> YaesuLink<P> {
                     if self.vfos.is_some() {
                         return; // maybe still the old one
                     }
+                    let m = self.true_mode(m, if side == '0' { self.fa } else { self.fb });
                     if side == '0' {
                         self.mode = m;
                         if self.tune != Tune::Off {
@@ -1268,6 +1373,19 @@ impl<P: Read + Write> YaesuLink<P> {
             }
             // For the app: 0 the mic, 1 what programs use, 2 a jack they do not
             "EX" => {
+                let side = ['1', '3', '8'].iter().filter_map(|&m| Self::side_menu(m));
+                let side = side.filter_map(|(i, n, ..)| Some((i, arg.strip_prefix(n)?))).next();
+                if let (Model::Ft891, Some((i, v))) = (self.model, side) {
+                    self.bfo[i] = v.chars().next().filter(|v| matches!(v, '0'..='2')).or(self.bfo[i]);
+                    let m = self.true_mode(self.mode, self.fa);
+                    if m != self.mode && self.vfos.is_none() && self.tune == Tune::Off {
+                        self.mode = m;
+                        if let Some(k) = k3_mode(m) {
+                            self.say(&format!("MD{};", k));
+                        }
+                    }
+                    return;
+                }
                 let menu = self.sound_menu().and_then(|m| arg.strip_prefix(&m[2..]));
                 match (self.model, menu) {
                     (_, Some("0")) => self.say("XS0;"),
@@ -1279,7 +1397,8 @@ impl<P: Read + Write> YaesuLink<P> {
             "NA" => self.narrow = flag(&arg[1..]) == '1',
             // VFO B: memory channel, frequency, clarifier (5) and its two switches, then mode
             "OI" => {
-                if let (Some(k), None) = (arg.chars().nth(19).and_then(k3_mode), &self.vfos) {
+                let m = arg.chars().nth(19).map(|m| self.true_mode(m, self.fb));
+                if let (Some(k), None) = (m.and_then(k3_mode), &self.vfos) {
                     self.mode_b = Some(k);
                     self.say(&format!("MD${};", k));
                 }
@@ -1329,6 +1448,12 @@ impl<P: Read + Write> YaesuLink<P> {
                 self.out.push_back(f);
                 self.out.push_back(b';');
             }
+            "CO" if arg.starts_with("02") && arg.len() > 2 => {
+                self.apf = arg.ends_with('1');
+                // The K3's icon answer: five bytes of flags, APF is bit 5 of the third
+                let c = 0x80 | (self.apf as u8) << 5;
+                self.out.extend([b'I', b'C', 0x80, 0x80, c, 0x80, 0x80, b';']);
+            }
             "LK" => {
                 let f = flag(arg);
                 self.say(&format!("LK{};LK${};", f, f));
@@ -1373,7 +1498,7 @@ fn is_question(cmd: &str) -> bool {
         cmd,
         "FA" | "FB" | "MD0" | "MD1" | "VS" | "ST" | "TX" | "SM0" | "RM5" | "RM6" | "SH0" | "IS0" | "KP"
             | "PC" | "BI" | "KM5" | "NB0" | "NR0" | "BC0" | "GT0" | "PA0" | "RA0" | "VX" | "LK" | "KS" | "NA0"
-            | "OI" | "IF" | "AC" | "KR" | "EX1105" | "EX0809" | "EX0901" | "EX0605" | "EX010114" | "EX010414" | "EX010313" | "EX010214"
+            | "OI" | "IF" | "AC" | "KR" | "EX1105" | "CO02" | "EX1107" | "EX0707" | "EX0812" | "EX0809" | "EX0901" | "EX0605" | "EX010114" | "EX010414" | "EX010313" | "EX010214"
     )
 }
 
@@ -1819,6 +1944,68 @@ mod tests {
             let s = sent(&mut l, c);
             assert!(!s.contains("TX1") && !s.contains("AC"), "{} -> {}", c, s);
             assert!(!s.contains("KY") && !s.contains("KM"), "{} -> {}", c, s);
+        }
+    }
+
+    #[test]
+    fn ft891_sideband_is_its_menu() {
+        let mut l = link_891();
+        assert_eq!(heard(&mut l, "FA007200000;FB014200000;EX11072;MD02;"), "FA00007200000;FB00014200000;MD1;MD1;");
+        assert_eq!(heard(&mut l, "OI000014200000+00000010000;"), "MD$2;");
+        // What AUTO gives already needs no menu
+        assert_eq!(sent(&mut l, "MD1;MD;"), "MD01;MD0;EX1107;");
+        // USB on 40 m, and what the radio then says
+        assert_eq!(sent(&mut l, "MD2;MD;"), "EX11070;MD02;EX1107;MD0;EX1107;");
+        assert_eq!(heard(&mut l, "EX11070;MD01;EX11070;"), "MD2;");
+        // and back: AUTO, not LSB for all bands
+        assert_eq!(sent(&mut l, "MD1;"), "EX11072;MD01;EX1107;");
+        assert_eq!(heard(&mut l, "EX11072;MD02;"), "MD1;");
+        // The other sideband is for this band only
+        assert_eq!(sent(&mut l, "MD2;"), "EX11070;MD02;EX1107;");
+        assert_eq!(heard(&mut l, "EX11070;FA003800000;"), "FA00003800000;");
+        assert_eq!(sent(&mut l, "MD;"), "EX11072;MD0;EX1107;");
+        assert_eq!(heard(&mut l, "MD02;EX11072;"), "MD1;");
+        assert_eq!(sent(&mut l, "MD;"), "MD0;EX1107;");
+        // Band and sideband chosen together, the frequency still the old band's
+        assert_eq!(sent(&mut l, "BN05;MD2;"), "BS05;MD02;"); // USB on 20 m is AUTO
+        assert_eq!(heard(&mut l, "FA014200000;MD02;"), "FA00014200000;MD2;");
+        assert_eq!(sent(&mut l, "BN03;MD2;MD;"), "BS03;EX11070;MD02;EX1107;MD0;EX1107;");
+        assert_eq!(heard(&mut l, "FA007200000;MD02;EX11070;"), "FA00007200000;MD2;");
+        assert_eq!(sent(&mut l, "MD;"), "MD0;EX1107;");
+        // Set to LSB at the radio itself: shown, and left alone
+        let mut l = link_891();
+        assert_eq!(heard(&mut l, "FA014200000;MD02;EX11071;"), "FA00014200000;MD2;MD1;");
+        assert_eq!(sent(&mut l, "MD1;MD;"), "MD01;MD0;EX1107;");
+        // CW and DATA have their own menus, USB and LSB only
+        assert_eq!(heard(&mut l, "FA007030000;MD03;EX07070;"), "FA00007030000;MD3;");
+        assert_eq!(sent(&mut l, "MD3;MD;"), "MD03;MD0;EX0707;");
+        assert_eq!(sent(&mut l, "MD7;"), "EX07071;MD07;EX0707;");
+        assert_eq!(heard(&mut l, "MD03;EX07071;"), "MD7;");
+        assert_eq!(heard(&mut l, "FA014030000;"), "FA00014030000;");
+        assert_eq!(sent(&mut l, "MD;"), "MD0;EX0707;");
+        assert_eq!(sent(&mut l, "MD3;"), "EX07070;MD03;EX0707;");
+        assert_eq!(heard(&mut l, "MD07;EX07070;"), "MD3;");
+        assert_eq!(heard(&mut l, "MD0C;EX08121;"), "MD6;MD9;");
+        assert_eq!(sent(&mut l, "MD6;"), "EX08120;MD0C;EX0812;");
+        assert_eq!(heard(&mut l, "MD08;EX08120;"), "MD6;");
+        // AM has none, nor has the FT-710
+        assert_eq!(sent(&mut l, "MD5;MD;"), "MD05;MD0;");
+        assert_eq!(sent(&mut link(), "MD1;MD;"), "MD01;MD0;");
+    }
+
+    #[test]
+    fn apf_in_cw() {
+        for mut l in [link(), link_891()] {
+            heard(&mut l, "MD02;");
+            assert_eq!(sent(&mut l, "SWT20;IC;"), ""); // not in SSB
+            heard(&mut l, "MD03;");
+            assert_eq!(sent(&mut l, "SWT20;IC;"), "CO020001;CO02;");
+            assert_eq!(heard(&mut l, "CO020001;"), "IC\u{80}\u{80}\u{a0}\u{80}\u{80};");
+            assert_eq!(sent(&mut l, "SWT20;"), "CO020000;");
+            assert_eq!(heard(&mut l, "CO020000;"), "IC\u{80}\u{80}\u{80}\u{80}\u{80};");
+            // Turned on at the radio: the next click turns it off
+            heard(&mut l, "CO020001;");
+            assert_eq!(sent(&mut l, "SWT20;"), "CO020000;");
         }
     }
 
