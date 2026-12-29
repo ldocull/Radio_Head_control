@@ -829,6 +829,12 @@ near 20.6 MHz from folding onto the display.
     jack, tick *apps may transmit on MIC too* in Setup.
   - A line in the window shows the apps on Hamlib, both sound levels, PTT, and why an app
     cannot transmit.
+  - FT-891 with a SignaLink: tick *The interface keys the radio (SignaLink)* in Setup (kept
+    per rig). A SignaLink keys the radio by itself when it hears sound. Keyed by CAT as well,
+    the FT-891 drops to receive for a moment whenever the SignaLink lets go: the power clicks.
+    With the box ticked the apps stay as on any rig (the cable, PTT by Hamlib), and Radio Head
+    passes the sound on without keying by CAT. Menus 08-10 and 11-08 stay on DAKY. TUNE and CW
+    still key by CAT. A DigiRig, or a radio with its own USB sound, does not need this.
   - FT-891 with a SignaLink: turn its DLY fully down. For digital modes the radio must be on
     USB: DATA BFO (08-12) comes set to LSB, and SSB BFO (11-07) AUTO is LSB on 40 m and below.
 - **Sound to this PC** (Setup, under Radio and video, per rig): plays **Sound from the
@@ -839,9 +845,6 @@ near 20.6 MHz from folding onto the display.
   beside the settings file (on Windows the folder the program runs from, next to
   `p3_config.json`; on Linux `~/.config/k3_p3/`), with the time (UTC) and version. Send it
   along with a report. It starts again once it reaches 1 MB.
-- **Quiet on CAT while apps transmit** (Setup, under App Audio Interface; FT-710 and FT-891):
-  once an app has the radio keyed, nothing more is sent until it lets go. The meters stand
-  still meanwhile.
 - **ptt.log**, beside `crash.log`: when a program keyed the radio, whether the radio took it,
   and when it transmitted without being keyed from here. New with every start. On a Yaesu
   the app looks 0.1 s after keying by CAT whether CAT holds the radio, and keys again if not:

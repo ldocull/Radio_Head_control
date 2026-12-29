@@ -3019,7 +3019,7 @@ impl ElecraftP3App {
         let out = Some(c.radio_sound_out.as_str())
             .filter(|d| !c.remote_on && !d.is_empty() && ((c.share_tx && self.base.peer().is_some()) || self.app_audio_on()));
         self.radio_out.set(out);
-        crate::yaesu::QUIET_TX.store(self.config.quiet_tx, std::sync::atomic::Ordering::Relaxed);
+        crate::yaesu::IFACE_KEYS.store(self.config.iface_keys && self.config.radio.is_yaesu(), std::sync::atomic::Ordering::Relaxed);
         self.app_audio_frame();
         if self.config.remote_on {
             self.remote_key();
@@ -4515,11 +4515,13 @@ impl ElecraftP3App {
         ui.end_row();
         if self.config.radio.is_yaesu() {
             ui.label("");
-            let quiet = ui.checkbox(&mut self.config.quiet_tx, "Quiet on CAT while apps transmit").on_hover_text(
-                "Once an app has the radio keyed, nothing more is sent to it until the app lets go: no \
-                 meters, no questions. The meters stand still meanwhile.",
+            let keys = ui.checkbox(&mut self.config.iface_keys, "The interface keys the radio (SignaLink)").on_hover_text(
+                "For an interface that keys the radio by itself when it hears sound. The apps keep PTT by \
+                 Hamlib, and their sound goes out as before, but Radio Head does not key the radio by CAT \
+                 as well: an FT-891 keyed by both drops out in every pause of the sound. TUNE and CW still \
+                 key by CAT. On the FT-891, menus 08-10 and 11-08 must be on DAKY.",
             );
-            if quiet.changed() {
+            if keys.changed() {
                 self.config.save();
             }
             ui.end_row();

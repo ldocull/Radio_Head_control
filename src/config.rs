@@ -129,9 +129,10 @@ pub struct AppConfig {
     // they are heard, usually the two ends of one virtual cable.
     #[serde(default)]
     pub app_sound_to: String,
-    /// Yaesu: nothing but PTT on CAT while an app transmits
+    /// Yaesu (per rig): the sound interface keys the radio by itself (SignaLink), so an app's
+    /// PTT is not sent by CAT as well
     #[serde(default)]
-    pub quiet_tx: bool,
+    pub iface_keys: bool,
     #[serde(default)]
     pub app_sound_from: String,
     // FT-891: the programs' interface is on the mic jack, so MIC is right for them
@@ -732,7 +733,7 @@ impl Default for AppConfig {
             radio_sound_out: String::new(),
             pc_speaker: String::new(),
             app_sound_to: String::new(),
-            quiet_tx: false,
+            iface_keys: false,
             app_sound_from: String::new(),
             app_on_mic: false,
             window_x: 100.0,
@@ -957,12 +958,12 @@ pub struct Rig {
 
 /// The settings a rig keeps, with everything that starts "iq_", "rtl_" or "remote_". The rest (window,
 /// logger, spots, CW messages, rotator, amplifier, ...) is the same for every rig.
-const RIG_SETTINGS: [&str; 34] = [
+const RIG_SETTINGS: [&str; 35] = [
     "radio", "comm_port", "comm_rate", "cat_link", "rigctld_host", "rigctld_port", "video_source",
     "p3_present", "p3_deck", "bare_deck", "show_meters", "mic_line_in", "two_speakers", "has_2m",
     "scope_avg", "classic_meter", "cw_audio_in", "radio_sound_out", "kpa_port", "kpa_rate",
     "pc_speaker", "kpa_used", "gpa_used", "atu_used", "app_sound_to", "app_sound_from",
-    "app_on_mic", "switch_used", "kat_used", "kpa15_used",
+    "app_on_mic", "iface_keys", "switch_used", "kat_used", "kpa15_used",
     "pan_audio", "bare_audio", "pan_skim", "bare_skim",
 ];
 
@@ -1144,6 +1145,7 @@ impl AppConfig {
         all.insert("app_sound_to".into(), "".into());
         all.insert("app_sound_from".into(), "".into());
         all.insert("app_on_mic".into(), false.into());
+        all.insert("iface_keys".into(), false.into());
         all.insert("kpa_used".into(), false.into());
         all.insert("gpa_used".into(), false.into());
         all.insert("atu_used".into(), false.into());
