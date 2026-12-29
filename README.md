@@ -839,6 +839,9 @@ near 20.6 MHz from folding onto the display.
   beside the settings file (on Windows the folder the program runs from, next to
   `p3_config.json`; on Linux `~/.config/k3_p3/`), with the time (UTC) and version. Send it
   along with a report. It starts again once it reaches 1 MB.
+- **Quiet on CAT while apps transmit** (Setup, under App Audio Interface; FT-710 and FT-891):
+  once an app has the radio keyed, nothing more is sent until it lets go. The meters stand
+  still meanwhile.
 - **ptt.log**, beside `crash.log`: when a program keyed the radio, whether the radio took it,
   and when it transmitted without being keyed from here. New with every start. On a Yaesu
   the app looks 0.1 s after keying by CAT whether CAT holds the radio, and keys again if not:

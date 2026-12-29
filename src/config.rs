@@ -129,6 +129,9 @@ pub struct AppConfig {
     // they are heard, usually the two ends of one virtual cable.
     #[serde(default)]
     pub app_sound_to: String,
+    /// Yaesu: nothing but PTT on CAT while an app transmits
+    #[serde(default)]
+    pub quiet_tx: bool,
     #[serde(default)]
     pub app_sound_from: String,
     // FT-891: the programs' interface is on the mic jack, so MIC is right for them
@@ -729,6 +732,7 @@ impl Default for AppConfig {
             radio_sound_out: String::new(),
             pc_speaker: String::new(),
             app_sound_to: String::new(),
+            quiet_tx: false,
             app_sound_from: String::new(),
             app_on_mic: false,
             window_x: 100.0,

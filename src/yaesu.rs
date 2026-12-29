@@ -35,6 +35,10 @@ struct FrontEnd {
     since: Option<Instant>,
 }
 
+/// While a program has the radio keyed by CAT, send it nothing until the key-up: no meters, no
+/// questions (Setup). Set by the window, read in the CAT thread.
+pub(crate) static QUIET_TX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Keyed by CAT for a program: seen through until the radio says that CAT holds it. An
 /// interface that keys by sound (SignaLink) lets go in every dip of the sound, so it must not
 /// be the only one holding the radio.
@@ -47,6 +51,8 @@ struct Key {
     said: Option<char>,
     /// It has been '1'
     taken: bool,
+    /// Held by its own jack at the last look
+    jack: bool,
     since: Instant,
 }
 
@@ -60,7 +66,9 @@ struct LetGo {
 }
 
 /// How often TX1 is sent again in one transmission, and how long after the last one
-const KEY_AGAIN: u8 = 5;
+const KEY_AGAIN: u8 = 50;
+/// How often to look while the radio's own jack holds it
+const KEY_WATCH: Duration = Duration::from_millis(25);
 const KEY_LOOK: Duration = Duration::from_millis(120);
 
 /// After A/B or A>B the radio needs a moment, longer when it changes bands, and until then it
@@ -324,6 +332,8 @@ pub struct YaesuLink<P> {
     key: Option<Key>,
     /// The end of it, being watched
     let_go: Option<LetGo>,
+    /// Nothing more until the key-up (`QUIET_TX` when it was keyed)
+    quiet: bool,
     /// The CW audio peak filter
     apf: bool,
     /// The FT-891 has one SSB, one CW and one DATA mode (MD01 and MD02 alike, and so on). Which
@@ -387,6 +397,7 @@ impl<P: Read + Write> YaesuLink<P> {
             sv_turns: false,
             key: None,
             let_go: None,
+            quiet: false,
             apf: false,
             bfo: [None; 3],
             bfo_band: None,
@@ -426,6 +437,13 @@ impl<P: Read + Write> YaesuLink<P> {
         }
         self.waiting += cmds.split(';').filter(|c| is_question(c)).count();
         crate::comms::cat_log("  >yaesu", cmds);
+        if self.ptt {
+            // Whatever else goes to the radio while a program has it keyed
+            let other: Vec<&str> = cmds.split(';').filter(|c| !c.is_empty() && !matches!(*c, "TX" | "TX1" | "RM5" | "RM6")).collect();
+            if !other.is_empty() {
+                crate::comms::ptt_log(&format!("sent while keyed: {};", other.join(";")));
+            }
+        }
         // Whoever unkeys it here (PTT, TUNE, CW): make sure that it happens
         match cmds.split(';').rev().find(|c| matches!(*c, "TX0" | "TX1")) {
             Some("TX1") => self.let_go = None,
@@ -930,12 +948,20 @@ impl<P: Read + Write> YaesuLink<P> {
         match k.said.take() {
             None => "TX;".into(),
             Some('1') => String::new(),
+            // Held by its own jack: it takes no TX1 then. When that lets go it is the moment
+            Some('2') => {
+                if !std::mem::replace(&mut k.jack, true) {
+                    crate::comms::ptt_log(&format!("the radio is held by its own jack (sound or mic), not by CAT, after {} ms", k.since.elapsed().as_millis()));
+                }
+                k.next = Instant::now() + KEY_WATCH;
+                "TX;".into()
+            }
             // It went to receive after all was well: somebody at the radio wants that
-            Some('0') if k.taken => String::new(),
+            Some(_) if k.taken && !k.jack => String::new(),
             Some(_) if k.again >= KEY_AGAIN => String::new(),
-            Some(c) => {
+            Some(_) => {
                 k.again += 1;
-                let what = if c == '0' { "is not transmitting" } else { "is held by its own jack only (sound or mic), not by CAT" };
+                let what = if std::mem::take(&mut k.jack) { "was let go by its own jack" } else { "is not transmitting" };
                 crate::comms::ptt_log(&format!("the radio {} after {} ms: TX1 again", what, k.since.elapsed().as_millis()));
                 "TX1;TX;".into()
             }
@@ -1012,6 +1038,12 @@ impl<P: Read + Write> YaesuLink<P> {
             return format!("{};", raw);
         }
         let on = |b: bool| if b { '1' } else { '0' };
+        if self.quiet && !matches!(c, "TX" | "RX") {
+            if c == "TQ" {
+                self.say("TQ1;"); // as far as is known
+            }
+            return String::new();
+        }
         if self.model == Model::Ft891 {
             match c {
                 "MD$" => return "OI;".into(),
@@ -1130,11 +1162,16 @@ impl<P: Read + Write> YaesuLink<P> {
             "IC" => return if self.is_cw() { "CO02;".into() } else { String::new() },
             "TX" => {
                 self.ptt = true;
-                self.key = Some(Key { next: Instant::now() + KEY_LOOK, again: 0, said: None, taken: false, since: Instant::now() });
+                self.quiet = QUIET_TX.load(std::sync::atomic::Ordering::Relaxed);
+                if self.quiet {
+                    crate::comms::ptt_log("quiet: nothing more is sent until the key-up");
+                }
+                self.key = (!self.quiet).then(|| Key { next: Instant::now() + KEY_LOOK, again: 0, said: None, taken: false, jack: false, since: Instant::now() });
                 return format!("{}TX1;", self.cw_stop());
             }
             "RX" => {
                 self.ptt = false;
+                self.quiet = false;
                 self.key = None;
                 return format!("{}{}", self.cw_stop(), self.tune_stop());
             }
@@ -2153,18 +2190,27 @@ mod tests {
             assert_eq!(run(&mut l, 9, false, 500), (false, 0));
             l.write_all(b"RX;").unwrap();
             assert_eq!(run(&mut l, 0, false, 300), (false, 0));
-            // Missed, with and without the SignaLink holding it
-            for jack in [true, false] {
-                l.write_all(b"TX;").unwrap();
-                assert_eq!(run(&mut l, 2, jack, 900), (true, 3), "{jack}");
-                l.write_all(b"RX;").unwrap();
-                assert_eq!(run(&mut l, 0, jack, 400), (false, 0), "{jack}");
-            }
-            // A radio that never does: not for ever, and nothing after RX
+            // Missed
             l.write_all(b"TX;").unwrap();
-            assert_eq!(run(&mut l, 99, true, 2000), (false, 1 + KEY_AGAIN as usize));
+            assert_eq!(run(&mut l, 2, false, 900), (true, 3));
+            l.write_all(b"RX;").unwrap();
+            assert_eq!(run(&mut l, 0, false, 400), (false, 0));
+            // A SignaLink was first: left alone, and keyed by CAT the moment it lets go
+            l.write_all(b"TX;").unwrap();
+            assert_eq!(run(&mut l, 1, true, 700), (false, 1));
+            assert_eq!(run(&mut l, 0, false, 100), (true, 1));
             l.write_all(b"RX;").unwrap();
             assert_eq!(run(&mut l, 0, true, 400), (false, 0));
+        }
+    }
+
+    #[test]
+    fn quiet_while_an_app_transmits() {
+        for mut l in [link(), link_891()] {
+            l.quiet = true; // (as TX; sets it from the setting)
+            assert_eq!(sent(&mut l, "TQ;BG;SW;PO;FA;FB;MD;SWT11;FA00014074000;"), "");
+            assert_eq!(heard(&mut l, ""), "TQ1;");
+            assert_eq!(sent(&mut l, "RX;TQ;"), "TX0;TX;");
         }
     }
 

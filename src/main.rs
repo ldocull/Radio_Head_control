@@ -3019,6 +3019,7 @@ impl ElecraftP3App {
         let out = Some(c.radio_sound_out.as_str())
             .filter(|d| !c.remote_on && !d.is_empty() && ((c.share_tx && self.base.peer().is_some()) || self.app_audio_on()));
         self.radio_out.set(out);
+        crate::yaesu::QUIET_TX.store(self.config.quiet_tx, std::sync::atomic::Ordering::Relaxed);
         self.app_audio_frame();
         if self.config.remote_on {
             self.remote_key();
@@ -4278,8 +4279,24 @@ impl ElecraftP3App {
         !self.config.remote_on && !self.config.app_sound_to.is_empty()
     }
 
-    /// What is wrong with the App Audio Interface's settings ("" = nothing)
+    /// What is wrong with the App Audio Interface ("" = nothing)
     fn app_audio_problem(&self) -> String {
+        match self.app_audio_unfinished() {
+            p if p.is_empty() => {
+                let job = |j: &Option<(String, remote::SoundJob)>| j.as_ref().map_or(String::new(), |j| j.1.problem());
+                [self.radio_out.problem(), self.app_out.problem(), job(&self.app_radio_in), job(&self.app_in)]
+                    .into_iter()
+                    .find(|p| !p.is_empty())
+                    .unwrap_or_default()
+            }
+            p => p,
+        }
+    }
+
+    /// Which of its settings is missing or wrong ("" = none). Then it carries no sound, and an
+    /// app's PTT goes straight to the radio, as without it: the app may well have its sound on
+    /// the radio's interface itself.
+    fn app_audio_unfinished(&self) -> String {
         let c = &self.config;
         if c.app_sound_to == c.radio_sound_out || c.app_sound_from == c.cw_audio_in {
             "the apps and the radio have the same sound device in Setup: apps get the cable".into()
@@ -4290,11 +4307,7 @@ impl ElecraftP3App {
         } else if c.app_sound_from.is_empty() {
             "choose \"Sound from apps\" in Setup".into()
         } else {
-            let job = |j: &Option<(String, remote::SoundJob)>| j.as_ref().map_or(String::new(), |j| j.1.problem());
-            [self.radio_out.problem(), self.app_out.problem(), job(&self.app_radio_in), job(&self.app_in)]
-                .into_iter()
-                .find(|p| !p.is_empty())
-                .unwrap_or_default()
+            String::new()
         }
     }
 
@@ -4349,7 +4362,7 @@ impl ElecraftP3App {
             p if p.is_empty() => self.app_tx_refused(),
             p => p,
         };
-        self.programs.set(true, &refuse);
+        self.programs.set(self.app_audio_unfinished().is_empty(), &refuse);
     }
 
     /// At the shack: how the apps are connected, piece by piece
@@ -4397,7 +4410,10 @@ impl ElecraftP3App {
             } else if !v.note.is_empty() {
                 v.note
             } else if !v.refuse.is_empty() {
-                format!("apps cannot transmit: {}", v.refuse)
+                match self.app_audio_unfinished() {
+                    p if p.is_empty() => format!("apps cannot transmit: {}", v.refuse),
+                    p => format!("apps have PTT, but Radio Head carries no sound for them: {}", p),
+                }
             } else if elecraft && self.config.mic_line_in.is_none() {
                 "MIC / LINE not known: click it to LINE for apps".into()
             } else {
@@ -4497,6 +4513,17 @@ impl ElecraftP3App {
             }
         });
         ui.end_row();
+        if self.config.radio.is_yaesu() {
+            ui.label("");
+            let quiet = ui.checkbox(&mut self.config.quiet_tx, "Quiet on CAT while apps transmit").on_hover_text(
+                "Once an app has the radio keyed, nothing more is sent to it until the app lets go: no \
+                 meters, no questions. The meters stand still meanwhile.",
+            );
+            if quiet.changed() {
+                self.config.save();
+            }
+            ui.end_row();
+        }
         if was != (self.config.app_sound_to.clone(), self.config.app_sound_from.clone(), self.config.app_on_mic) {
             self.config.save();
         }
