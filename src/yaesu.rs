@@ -272,11 +272,10 @@ pub struct YaesuLink<P> {
     front_end: FrontEnd,
     /// Where this mode's sound comes from, as the menu says
     sound: Option<char>,
-    /// Speech processor: level and on / off. The FT-710's is off at level 0, so its last level
-    /// is kept here, and when OFF was asked for.
+    /// Speech processor: level and on / off. The FT-710 forgets its level when off, so the last
+    /// one is kept here.
     proc_level: Option<u16>,
     proc_on: Option<bool>,
-    proc_off: Option<Instant>,
     /// VFO B's mode, as the K3's number
     mode_b: Option<u8>,
     /// A/B or A>B was just sent: see `vfo_step`
@@ -365,7 +364,6 @@ impl<P: Read + Write> YaesuLink<P> {
             sound: None,
             proc_level: None,
             proc_on: None,
-            proc_off: None,
             mode_b: None,
             vfos: None,
             sh_switch: true,
@@ -778,28 +776,19 @@ impl<P: Read + Write> YaesuLink<P> {
     }
 
     /// The speech processor on or off. The FT-891 has a switch for it (0 / 1). The FT-710's PROC
-    /// LEVEL is one control, OFF at 0: never its `PR`, where 1 is OFF.
+    /// LEVEL is on at 1 to 100 and takes no 0: `PR00;` is OFF. `PR01;` is never sent there, as
+    /// it turns it on at 50 whatever the level was (its manual, with 1 / 2 for off / on, is wrong;
+    /// measured on the radio by wfview's authors, issue 161).
     fn set_proc(&mut self, on: bool) -> String {
         match (self.model, on) {
             (Model::Ft891, _) => format!("PR0{};PR0;", u8::from(on)),
             (Model::Ft710, true) => self.set_proc_level(self.proc_level.unwrap_or(1).max(1)),
-            (Model::Ft710, false) => self.set_proc_level(0),
+            (Model::Ft710, false) => "PR00;".into(),
         }
     }
 
-    fn set_proc_level(&mut self, v: u16) -> String {
-        self.proc_off = (v == 0 && self.model == Model::Ft710).then(Instant::now);
-        format!("PL{:03};", v)
-    }
-
-    /// The manual names 001-100 for setting PROC LEVEL, 000 only as an answer. Should a radio not
-    /// take 000, its switch turns it off.
-    fn proc_not_off(&mut self) -> &'static str {
-        if self.proc_off.is_none_or(|t| t.elapsed() < Duration::from_millis(400)) {
-            return "";
-        }
-        self.proc_off = None;
-        if self.proc_on == Some(true) { "PR01;" } else { "" }
+    fn set_proc_level(&self, v: u16) -> String {
+        if v == 0 && self.model == Model::Ft710 { "PR00;".into() } else { format!("PL{:03};", v) }
     }
 
     fn got_proc_level(&mut self, v: u16) {
@@ -1193,7 +1182,7 @@ impl<P: Read + Write> YaesuLink<P> {
             "TL" => {
                 let level = self.level_menu().map(|m| format!("{};", m)).unwrap_or_default();
                 let proc = if self.model == Model::Ft891 { "PL;PR0;" } else { "PL;" };
-                return format!("{}{};{}{}", self.proc_not_off(), self.mic_menu(), level, proc);
+                return format!("{};{}{}", self.mic_menu(), level, proc);
             }
             "XP0" | "XP1" => return self.set_proc(c == "XP1"),
             // Where the transmit sound comes from
@@ -2323,20 +2312,13 @@ mod tests {
         l.mode = 'C';
         l.sound = Some('3');
         assert_eq!(sent(&mut l, "XL150;"), "EX010415100;");
-        // Its PROC LEVEL is one control, off at 0: PR (1 = OFF there) is not touched
+        // Its PROC LEVEL: 1 to 100 is on, PR00 is off, and PR01 (on at 50) is never sent
         assert_eq!(heard(&mut l, "PL020;"), "XP0201;");
-        assert_eq!(sent(&mut l, "CP025;XP1;TL;"), "PL025;PL020;MG;EX010415;PL;", "(the app does not send both)");
-        assert_eq!(sent(&mut l, "XP0;TL;"), "PL000;MG;EX010415;PL;");
+        assert_eq!(sent(&mut l, "CP025;TL;"), "PL025;MG;EX010415;PL;");
+        assert_eq!(sent(&mut l, "XP0;TL;"), "PR00;MG;EX010415;PL;");
         assert_eq!(heard(&mut l, "PL000;"), "XP0200;", "the level it had");
-        l.proc_off = Some(Instant::now() - Duration::from_secs(1));
-        assert_eq!(sent(&mut l, "TL;"), "MG;EX010415;PL;");
-        assert_eq!(sent(&mut l, "XP1;"), "PL020;");
+        assert_eq!(sent(&mut l, "XP1;CP000;"), "PL020;PR00;");
         assert_eq!(heard(&mut l, "PR01;PL020;"), "XP0201;");
-        // One that does not take 000: by its switch, once
-        sent(&mut l, "XP0;");
-        heard(&mut l, "PL020;");
-        l.proc_off = Some(Instant::now() - Duration::from_secs(1));
-        assert_eq!(sent(&mut l, "TL;TL;"), "PR01;MG;EX010415;PL;MG;EX010415;PL;");
         // FT-891: a menu for each kind of mode; no such thing in CW
         let mut l = link_891();
         for (m, menu, mic) in [('1', "EX1611", "EX1607"), ('C', "EX1614", "EX1610"), ('4', "EX1613", "EX1609"), ('5', "EX1612", "EX1608")] {

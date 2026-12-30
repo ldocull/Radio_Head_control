@@ -1337,7 +1337,7 @@ src/
 | VFO lock | `LK` / `LK$` (0 unlocked, 1 locked) |
 | Mic input | LINE: `MN015;MP000;MN053;UP;UP;UP;MN255;MG;` MIC: `MN015;MP000;MN053;DN;DN;DN;MN255;MG;` |
 | Mic input (KX3) | LINE: `MN135;MP000;MN082;MP000;MN255;MG;` MIC: `MN135;MP016;MN082;MP001;MN255;MG;` |
-| Transmit sound | `MG` (000-060; Yaesu 000-100), `CP` (000-040). Yaesu: `PL` (FT-891 also `PR0`), FT-891 `EX1607`-`EX1614`, FT-710 `EX010115`, `EX010215`, `EX010314`, `EX010415` (REAR: the next one) |
+| Transmit sound | `MG` (000-060; Yaesu 000-100), `CP` (000-040). Yaesu: `PL` and `PR0` (FT-710: `PR00` is off, `PL` on; `PR01` would set 50), FT-891 `EX1607`-`EX1614`, FT-710 `EX010115`, `EX010215`, `EX010314`, `EX010415` (REAR: the next one) |
 | Speakers | 2: `MN069;UP;MN255;` 1: `MN069;DN;MN255;` |
 | Tuning steps | `UP` / `DN`, `UPB` / `DNB` |
 | Meters | `BG` (bargraph), `SW` (SWR), `TQ` (TX state), `TM0` (SWR/RF meter mode); KX3: `PO` (power), no `TM0` |
