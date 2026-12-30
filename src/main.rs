@@ -5000,7 +5000,7 @@ impl ElecraftP3App {
                                             .on_hover_text("Use if signals move the wrong way when you tune.");
                                         ui.horizontal(|ui| {
                                             let mode = self.config.mode.clone();
-                                            ui.label(format!("Offset ({})", mode));
+                                            ui.label(format!("Offset ({})", self.config.radio.mode_label(&mode)));
                                             // (without what the wide filter adds, which is set below)
                                             let wide = if rtl { self.config.rtl_wide_now } else { 0 };
                                             let mut off = self.config.iq_offset() - wide;
@@ -5928,9 +5928,9 @@ impl ElecraftP3App {
             ui.label("moves signals:");
         });
         ui.horizontal(|ui| {
-            ui.label("CW");
+            ui.label(c.radio.mode_label("CW"));
             ui.add(egui::DragValue::new(&mut c.rtl_wide_cw).range(-3_000..=3_000).suffix(" Hz")).on_hover_text(TIP);
-            ui.label("CW-R");
+            ui.label(c.radio.mode_label("CW-R"));
             ui.add(egui::DragValue::new(&mut c.rtl_wide_cwr).range(-3_000..=3_000).suffix(" Hz")).on_hover_text(TIP);
         });
         let bw = self.rig_state.lock().unwrap().bw_hz;
@@ -5943,7 +5943,7 @@ impl ElecraftP3App {
                  jump for this mode. Not for a station on the band: it takes the strongest signal \
                  within 1 kHz.",
             )
-            .on_disabled_hover_text("In CW or CW-R, with the filter wider than the width set here");
+            .on_disabled_hover_text("In CW, with the filter wider than the width set here");
         if measure.clicked() {
             let found = self.iq.spectrum().and_then(|sp| {
                 let floor = sp.median_db();
@@ -5958,7 +5958,7 @@ impl ElecraftP3App {
                     let jump = (f + (self.config.iq_offset() - self.config.rtl_wide_now) as f64).round() as i32;
                     *(if mode == "CW" { &mut self.config.rtl_wide_cw } else { &mut self.config.rtl_wide_cwr }) = jump;
                     self.config.save();
-                    format!("{}: the wide filter moves signals by {:+} Hz.", mode, jump)
+                    format!("{}: the wide filter moves signals by {:+} Hz.", self.config.radio.mode_label(&mode), jump)
                 }
             };
         }
@@ -5975,9 +5975,9 @@ impl ElecraftP3App {
             ui.label("or less moves signals:").on_hover_text(NARROW);
         });
         ui.horizontal(|ui| {
-            ui.label("CW");
+            ui.label(c.radio.mode_label("CW"));
             ui.add(egui::DragValue::new(&mut c.rtl_narrow_cw).range(-3_000..=3_000).suffix(" Hz")).on_hover_text(NARROW);
-            ui.label("CW-R");
+            ui.label(c.radio.mode_label("CW-R"));
             ui.add(egui::DragValue::new(&mut c.rtl_narrow_cwr).range(-3_000..=3_000).suffix(" Hz")).on_hover_text(NARROW);
         });
         if before != values(c) {
@@ -6256,7 +6256,7 @@ impl ElecraftP3App {
         };
         // QSK only means something in CW (modes 3 = CW, 7 = CW-R)
         let cw = matches!(self.vfo_band_mode(TuneTarget::A).1, Some(3) | Some(7));
-        let mode = comms::mode_name_of(self.vfo_band_mode(TuneTarget::A).1).unwrap_or("");
+        let mode = self.config.radio.mode_label(comms::mode_name_of(self.vfo_band_mode(TuneTarget::A).1).unwrap_or(""));
 
         let lcd_rect = rect;
         let resp = ui.allocate_rect(lcd_rect, egui::Sense::click());
@@ -6790,7 +6790,7 @@ impl ElecraftP3App {
         format!(
             "{}  ·  {}",
             comms::band_name_of(band).unwrap_or("--"),
-            comms::mode_name_of(mode).unwrap_or("--")
+            self.config.radio.mode_label(comms::mode_name_of(mode).unwrap_or("--"))
         )
     }
 
@@ -6844,7 +6844,7 @@ impl ElecraftP3App {
         let current_info = format!(
             "{}  ·  {}",
             comms::band_name_of(dlg.current_band).unwrap_or("--"),
-            comms::mode_name_of(dlg.current_mode).unwrap_or("--")
+            self.config.radio.mode_label(comms::mode_name_of(dlg.current_mode).unwrap_or("--"))
         );
 
         egui::Window::new(format!("{}: frequency, band and mode", dlg.target.label()))
@@ -6921,7 +6921,7 @@ impl ElecraftP3App {
                             let active = dlg.pending_mode == Some(id);
                             let resp = widgets::pill_button_w(
                                 ui,
-                                name,
+                                self.config.radio.mode_label(name),
                                 active,
                                 64.0,
                                 "Click to select (click again to clear)\nDouble-click to apply now",
