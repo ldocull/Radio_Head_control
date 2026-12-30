@@ -892,6 +892,8 @@ impl Radio {
         match name {
             "CW" if self.is_yaesu() => "CW-U",
             "CW-R" if self.is_yaesu() => "CW-L",
+            "DATA" if self.is_yaesu() => "DATA-U",
+            "DATA-R" if self.is_yaesu() => "DATA-L",
             _ => name,
         }
     }
@@ -1543,9 +1545,13 @@ mod tests {
 
     /// Whatever setting an older file lacks, the rest of it counts
     #[test]
-    fn cw_is_named_as_the_radio_names_it() {
-        for (radio, cw, rev) in [(Radio::FT710, "CW-U", "CW-L"), (Radio::FT891, "CW-U", "CW-L"), (Radio::K3, "CW", "CW-R"), (Radio::KX3, "CW", "CW-R")] {
-            assert_eq!((radio.mode_label("CW"), radio.mode_label("CW-R"), radio.mode_label("USB")), (cw, rev, "USB"));
+    fn modes_are_named_as_the_radio_names_them() {
+        let names = |r: Radio| ["CW", "CW-R", "DATA", "DATA-R", "USB"].map(|m| r.mode_label(m));
+        for r in [Radio::FT710, Radio::FT891] {
+            assert_eq!(names(r), ["CW-U", "CW-L", "DATA-U", "DATA-L", "USB"]);
+        }
+        for r in [Radio::K3, Radio::KX3] {
+            assert_eq!(names(r), ["CW", "CW-R", "DATA", "DATA-R", "USB"]);
         }
     }
 
