@@ -829,13 +829,13 @@ near 20.6 MHz from folding onto the display.
     jack, tick *apps may transmit on MIC too* in Setup.
   - A line in the window shows the apps on Hamlib, both sound levels, PTT, and why an app
     cannot transmit.
-  - FT-891 with a SignaLink: only one of them may key the radio. The SignaLink pulls the
-    radio's PTT line by itself when it hears sound, and an FT-891 keyed by CAT as well drops to
-    receive for a moment whenever the SignaLink lets go: the power clicks. Disconnect the PTT
-    line inside the SignaLink (at its jumper block or module), so that it carries sound only
-    and CAT does the keying. A DigiRig, or a radio with its own USB sound, has no such conflict.
-  - FT-891: for digital modes the radio must be on
-    USB: DATA BFO (08-12) comes set to LSB, and SSB BFO (11-07) AUTO is LSB on 40 m and below.
+  - **SignaLink users: disconnect its PTT line**, with any radio. A SignaLink keys the radio by
+    itself when it hears sound. Here CAT keys the radio, and with both the transmit power can
+    click or drop out each time the SignaLink lets go. Disconnect the PTT line inside the
+    SignaLink (at its jumper block or plug-in module), so that it carries sound only. A DigiRig,
+    or a radio with its own USB sound, does not need this.
+  - FT-891: for digital modes the radio must be on USB: DATA BFO (08-12) comes set to LSB, and
+    SSB BFO (11-07) AUTO is LSB on 40 m and below.
 - **Sound to this PC** (Setup, under Radio and video, per rig): plays **Sound from the
   radio** on this PC's speaker or headphones, in transmit too: the radio's sidetone and MON come
   through as the radio puts them out (set them there), so QSK works as on the radio. Volume and
