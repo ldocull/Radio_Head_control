@@ -465,6 +465,7 @@ The Elecraft's port and panadapter choice are kept for when you switch back.
   the USB cable. Windows needs Yaesu's FT-710 USB driver and FTDI's **`LibFT4222-64.dll`**
   beside the program (or in the folder it is started from); Linux needs `libft4222.so`.
   Only one program at a time can read the scope.
+- CW and CW-R are called **CW-U** and **CW-L** here, as the radio calls them (FT-891 too).
 - **SPAN** sets the radio's span. The levels are not calibrated in dB.
 - For clicks to land, the radio's scope should be on **CENTER**, **SCOPE CTR** (DISPLAY
   SETTING > SCOPE) on **CAR POINT** and **CW FREQ DISPLAY** on **DIRECT FREQ**.
@@ -496,7 +497,7 @@ radio: menu **05-06 CAT RATE** the same as the baud rate in Setup (38400 is best
 **05-08 CAT RTS** to **DISABLE** (with it enabled the radio does not answer). Everything
 under FT-710 applies except its scope, and:
 
-- **USB / LSB, CW / CW-R, DATA / DATA-R:** the FT-891 keeps the sideband in its menus (11-07, 07-07,
+- **USB / LSB, CW-U / CW-L, DATA / DATA-R:** the FT-891 keeps the sideband in its menus (11-07, 07-07,
   08-12), one setting for all bands, so choosing a mode here changes the menu. For SSB it goes to AUTO
   where that gives the sideband you chose; the other sideband lasts until you change bands, then AUTO
   comes back.

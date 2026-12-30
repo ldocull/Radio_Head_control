@@ -887,6 +887,15 @@ impl Radio {
     }
 
     /// A Yaesu radio: reached through yaesu.rs, and without the Elecraft-only controls
+    /// A mode's name as this radio writes it (inside the program it is always the Elecrafts')
+    pub fn mode_label(self, name: &str) -> &str {
+        match name {
+            "CW" if self.is_yaesu() => "CW-U",
+            "CW-R" if self.is_yaesu() => "CW-L",
+            _ => name,
+        }
+    }
+
     pub fn is_yaesu(self) -> bool {
         self.yaesu().is_some()
     }
@@ -1533,6 +1542,13 @@ mod tests {
     use super::*;
 
     /// Whatever setting an older file lacks, the rest of it counts
+    #[test]
+    fn cw_is_named_as_the_radio_names_it() {
+        for (radio, cw, rev) in [(Radio::FT710, "CW-U", "CW-L"), (Radio::FT891, "CW-U", "CW-L"), (Radio::K3, "CW", "CW-R"), (Radio::KX3, "CW", "CW-R")] {
+            assert_eq!((radio.mode_label("CW"), radio.mode_label("CW-R"), radio.mode_label("USB")), (cw, rev, "USB"));
+        }
+    }
+
     #[test]
     fn an_older_file_keeps_its_settings() {
         let c = AppConfig { comm_port: "COM17".into(), share_password: "73".into(), ..AppConfig::default() };
