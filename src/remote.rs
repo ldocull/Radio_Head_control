@@ -300,13 +300,13 @@ pub fn allowed(cmds: &str, radio: Radio) -> bool {
             return radio == Radio::FT710 && n.len() == 5 && n.bytes().all(|b| b.is_ascii_digit());
         }
         // Read only
-        if ["AN", "GT", "VX", "IC", "BG", "SW", "PO", "TQ", "DS", "K30", "K31", "K20", "K22", "PC", "RX"].contains(&c) {
+        if ["AN", "GT", "VX", "IC", "BG", "SW", "PO", "TQ", "DS", "K30", "K31", "K20", "K22", "PC", "RX", "TL"].contains(&c) {
             return true;
         }
         // (PC: the shack holds the power to its amplifier's limit, see power.rs)
-        const SET: [&str; 20] = [
+        const SET: [&str; 24] = [
             "FA", "FB", "FT", "FR", "BN", "MD", "BW", "IS", "CW", "NB", "PA", "RA", "SB", "LK", "KS", "PC",
-            "UPB", "DNB", "UP", "DN",
+            "UPB", "DNB", "UP", "DN", "MG", "CP", "XL", "XP",
         ];
         SET.iter().any(|s| {
             c.strip_prefix(s).is_some_and(|v| v.bytes().all(|b| b.is_ascii_digit() || b"$+ ".contains(&b)))
@@ -2519,7 +2519,7 @@ mod tests {
             assert!(open <= 8, "{:?} {}", r, open);
             for good in [
                 "FA00014074000;FA;", "FB00007030000;FB;BN$;", "MD3;", "MD$2;MD$;", "BN05;", "BW0050;BW;IS;", "IS 9999;IS;",
-                "UP3;FA;", "DNB3;FB;", "NB1;NB;", "K31;DS;K30;", "AN;GT;PA;RA;BW;IS;CW;VX;NB;IC;", "KS022;KS;", "PA+;", "RX;", "K22;PC;K20;", "PC050;PC;", "K22;PC0250;PC;K20;",
+                "UP3;FA;", "DNB3;FB;", "NB1;NB;", "K31;DS;K30;", "AN;GT;PA;RA;BW;IS;CW;VX;NB;IC;", "KS022;KS;", "PA+;", "RX;", "K22;PC;K20;", "PC050;PC;", "MG030;MG;", "XL050;TL;", "CP010;CP;", "XP1;TL;", "K22;PC0250;PC;K20;",
             ] {
                 assert!(allowed(good, r), "{} on {:?}", good, r);
             }

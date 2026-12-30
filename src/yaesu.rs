@@ -270,6 +270,14 @@ pub struct YaesuLink<P> {
     /// FT-891 CAT book has none; the radio's first answer shows which it is)
     narrow: bool,
     front_end: FrontEnd,
+    /// Where this mode's sound comes from, as the menu says
+    sound: Option<char>,
+    /// Speech processor: level, on / off, what was last asked for, and whether the radio
+    /// counts 1 = off, 2 = on, as the FT-710's manual has it (`got_proc`)
+    proc_level: Option<u16>,
+    proc_on: Option<bool>,
+    proc_want: Option<bool>,
+    proc_12: bool,
     /// VFO B's mode, as the K3's number
     mode_b: Option<u8>,
     /// A/B or A>B was just sent: see `vfo_step`
@@ -355,6 +363,11 @@ impl<P: Read + Write> YaesuLink<P> {
             model,
             narrow: false,
             front_end: FrontEnd::default(),
+            sound: None,
+            proc_level: None,
+            proc_on: None,
+            proc_want: None,
+            proc_12: false,
             mode_b: None,
             vfos: None,
             sh_switch: true,
@@ -738,6 +751,63 @@ impl<P: Read + Write> YaesuLink<P> {
         })
     }
 
+    /// The menu with the gain of the input programs use in this mode
+    fn level_menu(&self) -> Option<&'static str> {
+        let rear = self.sound == Some('2');
+        Some(match (self.model, self.mode) {
+            (Model::Ft891, '1' | '2') => "EX1611",
+            (Model::Ft891, '8' | 'C') => "EX1614",
+            (Model::Ft891, '4' | 'B') => "EX1613",
+            (Model::Ft891, '5' | 'D') => "EX1612",
+            // USB MOD GAIN, or REAR MOD GAIN after it
+            (Model::Ft710, '1' | '2') => if rear { "EX010116" } else { "EX010115" },
+            (Model::Ft710, '8' | 'C' | 'E') => if rear { "EX010416" } else { "EX010415" },
+            (Model::Ft710, '4' | 'B' | 'A' | 'F') => if rear { "EX010315" } else { "EX010314" },
+            (Model::Ft710, '5' | 'D') => if rear { "EX010216" } else { "EX010215" },
+            _ => return None,
+        })
+    }
+
+    /// The speech processor's switch. The FT-710's manual has 1 = off and 2 = on, Hamlib found 0
+    /// and 1 on the radio: what is sent there comes out right either way, as a radio refuses
+    /// the number it does not know.
+    fn set_proc(&mut self, on: bool) -> String {
+        self.proc_want = Some(on);
+        match (self.model, on) {
+            (Model::Ft891, _) => format!("PR0{};PR0;", u8::from(on)),
+            (Model::Ft710, true) => "PR01;PR02;PR0;".into(),
+            (Model::Ft710, false) => "PR01;PR00;PR0;".into(),
+        }
+    }
+
+    fn got_proc(&mut self, v: char) {
+        let want = self.proc_want.take();
+        self.proc_on = Some(match (v, want, self.model) {
+            ('0', ..) => {
+                self.proc_12 = false;
+                false
+            }
+            ('2', ..) => {
+                self.proc_12 = true;
+                true
+            }
+            // 1 is on for one numbering and off for the other: the one that was asked for
+            ('1', Some(on), Model::Ft710) => {
+                self.proc_12 = !on;
+                on
+            }
+            ('1', ..) => !self.proc_12,
+            _ => return,
+        });
+        self.say_proc();
+    }
+
+    fn say_proc(&mut self) {
+        if let (Some(l), Some(on)) = (self.proc_level, self.proc_on) {
+            self.say(&format!("XP{:03}{};", l, u8::from(on)));
+        }
+    }
+
     fn is_cw(&self) -> bool {
         matches!(self.mode, '3' | '7')
     }
@@ -1107,6 +1177,11 @@ impl<P: Read + Write> YaesuLink<P> {
             // attenuator (RA+). A click asks the radio first, so a change made on its own
             // panel counts.
             "FE" => return "PA0;RA0;".into(),
+            // Transmit sound levels: the mic's, the programs' input, the speech processor
+            "MG" => return "MG;".into(),
+            "CP" => return "PL;PR0;".into(),
+            "TL" => return format!("MG;{}PL;PR0;", self.level_menu().map(|m| format!("{};", m)).unwrap_or_default()),
+            "XP0" | "XP1" => return self.set_proc(c == "XP1"),
             // Where the transmit sound comes from
             "XS" => match self.sound_menu() {
                 Some(m) => return format!("{};", m),
@@ -1259,6 +1334,15 @@ impl<P: Read + Write> YaesuLink<P> {
                 "PC" if digits(arg) && arg.len() == 3 => {
                     let w: u32 = arg.parse().unwrap_or(0);
                     return format!("PC{:03};", w.clamp(5, 100));
+                }
+                "MG" | "CP" | "XL" if is_level(arg) => {
+                    let v = arg.parse::<u16>().unwrap_or(0).min(100);
+                    return match (&c[..2], self.level_menu()) {
+                        ("MG", _) => format!("MG{:03};", v),
+                        ("CP", _) => format!("PL{:03};", v),
+                        (_, Some(m)) => format!("{}{:03};", m, v),
+                        _ => String::new(),
+                    };
                 }
                 "MD" => {
                     let (side, m) = match arg.strip_prefix('$') {
@@ -1469,6 +1553,12 @@ impl<P: Read + Write> YaesuLink<P> {
                     self.say(&format!("PC{:03};", w));
                 }
             }
+            "MG" if is_level(arg) => self.say(&format!("MG{};", arg)),
+            "PL" if is_level(arg) => {
+                self.proc_level = arg.parse().ok();
+                self.say_proc();
+            }
+            "PR" if arg.len() == 2 && arg.starts_with('0') => self.got_proc(flag(&arg[1..])),
             "SM" => {
                 if let Ok(v) = arg[1..].parse::<f32>() {
                     self.say(&format!("BG{:02};", interpolate(&S_CAL, v).round() as u32));
@@ -1510,7 +1600,13 @@ impl<P: Read + Write> YaesuLink<P> {
                     }
                     return;
                 }
+                if let Some(v) = self.level_menu().and_then(|m| arg.strip_prefix(&m[2..])).filter(|v| is_level(v)) {
+                    return self.say(&format!("XL{};", v));
+                }
                 let menu = self.sound_menu().and_then(|m| arg.strip_prefix(&m[2..]));
+                if let Some(v) = menu {
+                    self.sound = v.chars().next();
+                }
                 match (self.model, menu) {
                     (_, Some("0")) => self.say("XS0;"),
                     (Model::Ft891, Some("1")) | (Model::Ft710, Some("1" | "3")) => self.say("XS1;"),
@@ -1616,6 +1712,11 @@ impl<P: Read + Write> YaesuLink<P> {
     }
 }
 
+/// Three digits
+fn is_level(s: &str) -> bool {
+    s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Commands that are questions: the radio answers these
 fn is_question(cmd: &str) -> bool {
     matches!(
@@ -1623,6 +1724,8 @@ fn is_question(cmd: &str) -> bool {
         "FA" | "FB" | "MD0" | "MD1" | "VS" | "ST" | "TX" | "SM0" | "RM5" | "RM6" | "SH0" | "IS0" | "KP"
             | "PC" | "BI" | "KM5" | "NB0" | "NR0" | "BC0" | "GT0" | "PA0" | "RA0" | "VX" | "LK" | "KS" | "NA0"
             | "OI" | "IF" | "AC" | "KR" | "EX1105" | "CO02" | "EX1107" | "EX0707" | "EX0812" | "EX0809" | "EX0901" | "EX0605" | "EX010114" | "EX010414" | "EX010313" | "EX010214"
+            | "MG" | "PL" | "PR0" | "EX1611" | "EX1612" | "EX1613" | "EX1614" | "EX010115" | "EX010116" | "EX010215" | "EX010216"
+            | "EX010314" | "EX010315" | "EX010415" | "EX010416"
     )
 }
 
@@ -2185,6 +2288,43 @@ mod tests {
             l.write_all(b"RX;").unwrap();
             assert_eq!(run(&mut l, 0, true, 400), (false, 0));
         }
+    }
+
+    #[test]
+    fn sound_levels() {
+        // FT-710: the USB input's gain, or the rear jack's when the menu says so
+        let mut l = link();
+        l.mode = '2';
+        assert_eq!(sent(&mut l, "TL;"), "MG;EX010115;PL;PR0;");
+        assert_eq!(heard(&mut l, "MG045;EX010115050;"), "MG045;XL050;");
+        assert_eq!(heard(&mut l, "EX010415033;"), "", "another mode's");
+        assert_eq!(sent(&mut l, "MG046;XL051;CP020;"), "MG046;EX010115051;PL020;");
+        heard(&mut l, "EX0101142;");
+        assert_eq!(sent(&mut l, "XL052;"), "EX010116052;");
+        l.mode = 'C';
+        l.sound = Some('3');
+        assert_eq!(sent(&mut l, "XL150;"), "EX010415100;");
+        // Its processor: right with 0 / 1 for off / on, and with 1 / 2
+        assert_eq!(heard(&mut l, "PL020;"), "");
+        assert_eq!(heard(&mut l, "PR00;"), "XP0200;");
+        for (last_on, last_off) in [("PR01;", "PR00;"), ("PR02;", "PR01;")] {
+            assert_eq!(sent(&mut l, "XP1;"), "PR01;PR02;PR0;");
+            assert_eq!(heard(&mut l, last_on), "XP0201;");
+            assert_eq!(heard(&mut l, last_on), "XP0201;", "asked again");
+            assert_eq!(sent(&mut l, "XP0;"), "PR01;PR00;PR0;");
+            assert_eq!(heard(&mut l, last_off), "XP0200;");
+            assert_eq!(heard(&mut l, last_off), "XP0200;", "asked again");
+        }
+        // FT-891: a menu for each kind of mode; no such thing in CW
+        let mut l = link_891();
+        for (m, menu) in [('1', "EX1611"), ('C', "EX1614"), ('4', "EX1613"), ('5', "EX1612")] {
+            l.mode = m;
+            assert_eq!(sent(&mut l, "XL007;"), format!("{menu}007;"));
+        }
+        l.mode = '3';
+        assert_eq!(sent(&mut l, "TL;XL007;"), "MG;PL;PR0;");
+        assert_eq!(sent(&mut l, "XP1;XP0;"), "PR01;PR0;PR00;PR0;");
+        assert_eq!(heard(&mut l, "PR01;PL100;PR00;"), "XP1001;XP1000;");
     }
 
     #[test]
