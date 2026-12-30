@@ -1773,6 +1773,8 @@ impl ElecraftP3App {
             Level::Line => format!("XL{v:03};TL;"),
             Level::Comp if !yaesu => format!("CP{v:03};CP;"),
             Level::Comp if v == 0 => "XP0;TL;".into(),
+            // (on the FT-710 the level is the switch too)
+            Level::Comp if self.config.radio == Radio::FT710 => format!("CP{v:03};TL;"),
             Level::Comp => format!("CP{v:03};XP1;TL;"),
         };
         let slot = which as usize;
@@ -1806,6 +1808,7 @@ impl ElecraftP3App {
         };
         p.text(rect.right_center() - egui::vec2(5.0, 0.0), egui::Align2::RIGHT_CENTER, text, egui::FontId::monospace(13.0), color);
         let what = match which {
+            Level::Comp if self.config.radio == Radio::FT710 => "Speech compression, PROC LEVEL on the radio (LSB and USB only). OFF at 0.",
             Level::Comp => "Speech compression. OFF at 0; for DATA leave it off.",
             _ if line && yaesu => "Level of the sound from programs in this mode (the radio keeps one for each kind of mode).",
             _ if line => "Level of LINE IN: on LINE the radio's MIC knob sets it.",
