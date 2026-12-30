@@ -35,20 +35,6 @@ struct FrontEnd {
     since: Option<Instant>,
 }
 
-/// The sound interface keys the radio by itself (Setup; a SignaLink): PTT for sound sends no TX1.
-/// An FT-891 keyed by both goes to receive whenever the interface lets go. Set by the window,
-/// read in the CAT thread.
-pub(crate) static IFACE_KEYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// PTT left to the interface: whether it keyed the radio, for ptt.log
-struct Iface {
-    since: Instant,
-    /// Transmitting at the last look; it has been at all; times it stopped in between
-    on: bool,
-    seen: bool,
-    gaps: u32,
-    warned: bool,
-}
 
 /// Keyed by CAT for a program: seen through until the radio says that CAT holds it. An
 /// interface that keys by sound (SignaLink) lets go in every dip of the sound, so it must not
@@ -343,9 +329,6 @@ pub struct YaesuLink<P> {
     key: Option<Key>,
     /// The end of it, being watched
     let_go: Option<LetGo>,
-    /// PTT is on and left to the interface (`IFACE_KEYS` when it was keyed)
-    iface: Option<Iface>,
-    iface_keys: bool,
     /// The CW audio peak filter
     apf: bool,
     /// The FT-891 has one SSB, one CW and one DATA mode (MD01 and MD02 alike, and so on). Which
@@ -409,8 +392,6 @@ impl<P: Read + Write> YaesuLink<P> {
             sv_turns: false,
             key: None,
             let_go: None,
-            iface: None,
-            iface_keys: false,
             apf: false,
             bfo: [None; 3],
             bfo_band: None,
@@ -1169,25 +1150,11 @@ impl<P: Read + Write> YaesuLink<P> {
             "IC" => return if self.is_cw() { "CO02;".into() } else { String::new() },
             "TX" => {
                 self.ptt = true;
-                self.iface = None;
-                // (in CW and RTTY no sound would key it)
-                if (self.iface_keys || IFACE_KEYS.load(std::sync::atomic::Ordering::Relaxed)) && !matches!(self.mode, '3' | '7' | '6' | '9') {
-                    crate::comms::ptt_log("left to the interface, no TX1 (Setup)");
-                    self.key = None;
-                    self.iface = Some(Iface { since: Instant::now(), on: false, seen: false, gaps: 0, warned: false });
-                    return self.cw_stop().to_string();
-                }
                 self.key = Some(Key { next: Instant::now() + KEY_LOOK, again: 0, said: None, taken: false, jack: false, since: Instant::now() });
                 return format!("{}TX1;", self.cw_stop());
             }
             "RX" => {
                 self.ptt = false;
-                if let Some(i) = self.iface.take() {
-                    crate::comms::ptt_log(&match (i.seen, i.gaps) {
-                        (false, _) => "the interface never keyed the radio".to_string(),
-                        (_, n) => format!("the interface keyed the radio, and let go {n} times in between"),
-                    });
-                }
                 self.key = None;
                 return format!("{}{}", self.cw_stop(), self.tune_stop());
             }
@@ -1473,19 +1440,6 @@ impl<P: Read + Write> YaesuLink<P> {
                     if c == '1' && !std::mem::replace(&mut k.taken, true) {
                         crate::comms::ptt_log(&format!("CAT holds the radio after {} ms, TX1 sent {}x", k.since.elapsed().as_millis(), k.again + 1));
                     }
-                }
-                if let Some(i) = &mut self.iface {
-                    let ms = i.since.elapsed().as_millis();
-                    if tx == '1' && !std::mem::replace(&mut i.seen, true) {
-                        crate::comms::ptt_log(&format!("the interface has keyed the radio after {ms} ms"));
-                    } else if tx == '1' && !i.on {
-                        i.gaps += 1;
-                    } else if !i.seen && ms > 1000 && !std::mem::replace(&mut i.warned, true) {
-                        crate::comms::ptt_log("THE INTERFACE HAS NOT KEYED THE RADIO after 1 s: its sound level, or menus 08-10 / 11-08 not on DAKY?");
-                    }
-                    i.on = tx == '1';
-                    // The app's over goes on through the pauses in its sound
-                    return self.say("TQ1;");
                 }
                 if let Cw::Play { until, .. } = self.cw {
                     // Break-in drops to receive between words: still sending
@@ -2230,26 +2184,6 @@ mod tests {
             assert_eq!(run(&mut l, 0, false, 100), (true, 1));
             l.write_all(b"RX;").unwrap();
             assert_eq!(run(&mut l, 0, true, 400), (false, 0));
-        }
-    }
-
-    #[test]
-    fn the_interface_keys_the_radio() {
-        for mut l in [link(), link_891()] {
-            l.iface_keys = true;
-            l.mode = '2';
-            assert_eq!(sent(&mut l, "TX;TQ;"), "TX;"); // no TX1
-            assert!(l.key.is_none());
-            // Transmitting for the app from the start and through a pause in the sound
-            assert_eq!(heard(&mut l, "TX0;TX2;TX0;TX2;"), "TQ1;TQ1;TQ1;TQ1;");
-            assert_eq!(l.iface.as_ref().map(|i| (i.seen, i.gaps)), Some((true, 1)));
-            // After the key-up it is what the radio says
-            assert_eq!(sent(&mut l, "RX;"), "TX0;");
-            assert_eq!(heard(&mut l, "TX2;TX0;"), "TQ1;TQ0;");
-            // CW has no sound to key by
-            l.mode = '3';
-            assert!(sent(&mut l, "TX;").ends_with("TX1;"));
-            assert!(l.iface.is_none());
         }
     }
 
