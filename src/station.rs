@@ -1118,6 +1118,8 @@ impl Win {
 }
 
 pub struct StationPanel {
+    /// SPLIT has the VFOs on different bands: no TUNE
+    pub split_bands: bool,
     switch_win: Win,
     kat_win: Win,
     switch_started: bool,
@@ -1168,6 +1170,7 @@ impl StationPanel {
             cur_band: None,
             served: Served::default(),
             far: None,
+            split_bands: false,
         }
     }
 
@@ -1982,9 +1985,11 @@ impl StationPanel {
 
                         ui.add_space(10.0);
 
-                        let may_tune = self.far.as_ref().is_none_or(|f| f.may_tx);
+                        let split = self.split_bands && !is_tuning;
+                        let may_tune = !split && self.far.as_ref().is_none_or(|f| f.may_tx);
                         let tune = ui.add_enabled_ui(may_tune, |ui| styled_tune_button(ui, is_tuning, is_dark)).inner;
                         let tune = match &self.far {
+                            _ if split => tune.on_disabled_hover_text("SPLIT is on with the VFOs on different bands"),
                             None => tune,
                             Some(_) => tune
                                 .on_hover_text("Click again to stop. The shack PC stops it if it hears nothing from here")

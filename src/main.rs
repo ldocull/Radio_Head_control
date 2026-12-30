@@ -634,6 +634,8 @@ struct ElecraftP3App {
     programs: programs::Programs,
     /// Since when nothing has come out of the apps' cable
     app_silent: Option<Instant>,
+    // Since when SPLIT has the VFOs on different bands
+    split_since: Option<Instant>,
     /// At the shack: the radio's sound on this PC's speaker (pc_speaker), and what reads it
     pc_out: audio::Output,
     pc_in: Option<(String, remote::SoundJob)>,
@@ -976,6 +978,7 @@ impl ElecraftP3App {
             app_in: None,
             programs,
             app_silent: None,
+            split_since: None,
             pc_out: Default::default(),
             pc_in: None,
             ptt_click: false,
@@ -4487,11 +4490,12 @@ impl ElecraftP3App {
                 .response
                 .on_hover_text("The input at which the apps are heard: with VB-CABLE, CABLE Output. It goes to the radio only while an app has PTT on.");
             ui.end_row();
-            if self.config.radio == Radio::FT891 {
+            // (it changes nothing on REAR)
+            if self.config.radio == Radio::FT891 && self.rig_state.lock().unwrap().tx_sound == Some(0) {
                 ui.label("");
                 ui.checkbox(&mut self.config.app_on_mic, "FT-891: apps may transmit on MIC too").on_hover_text(
                     "For an interface on the mic jack. Off: apps may transmit only with the radio on REAR, where \
-                     a SignaLink or DigiRig is on the RTTY/DATA jack. It changes nothing while the radio is on REAR.",
+                     a SignaLink or DigiRig is on the RTTY/DATA jack.",
                 );
                 ui.end_row();
             }
@@ -8035,6 +8039,9 @@ const COMPASS_SLOT_W: f32 =
 /// Space between the compass frame's edge and what it holds.
 const COMPASS_PAD: f32 = 5.0;
 
+/// SPLIT across two bands is said once it has lasted this long
+const SPLIT_SAID: Duration = Duration::from_millis(1000);
+
 /// Wait this long for N3FJP's Call field before sending a {CALL} message with the last
 /// call known.
 const CW_CALL_WAIT: Duration = Duration::from_millis(600);
@@ -9696,6 +9703,9 @@ impl eframe::App for ElecraftP3App {
                                 if self.tune_on {
                                     self.send_cat("RX;");
                                     self.tune_on = false;
+                                } else if self.rig_state.lock().unwrap().split_bands().is_some() {
+                                    // (refused: the line under the panadapter says why)
+                                    self.split_since = Some(Instant::now() - SPLIT_SAID);
                                 } else if self.config.remote_on {
                                     // (remote_key has the base do it)
                                     self.tune_on = self.remote_may_tx(true);
@@ -10251,6 +10261,24 @@ impl eframe::App for ElecraftP3App {
             if self.config.remote_on && self.link.is_connected() {
                 self.programs_row(ui);
                 self.link_row(ui);
+            }
+            // SPLIT across two bands: said once it stays so (VFO B may just be following VFO A)
+            let split = self.rig_state.lock().unwrap().split_bands();
+            self.station.split_bands = split.is_some();
+            match split {
+                None => self.split_since = None,
+                Some(why) => {
+                    if self.split_since.get_or_insert_with(Instant::now).elapsed() >= SPLIT_SAID {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "\u{26a0} {why}. TUNE and apps' PTT are off: turn SPLIT off, or put both VFOs on one band."
+                            ))
+                            .strong()
+                            .color(widgets::readable(egui::Color32::from_rgb(230, 70, 70))),
+                        );
+                        ui.add_space(2.0);
+                    }
+                }
             }
             if self.app_audio_on() {
                 self.app_audio_row(ui);

@@ -826,7 +826,10 @@ near 20.6 MHz from folding onto the display.
     goes out in place of its tones. Programs need **LINE** on a K3 / KX3, **REAR** on an
     FT-891 (the button left of VFO A, read from the radio; menu 11-05 in SSB, 08-09 in DATA)
     and MOD SOURCE AUTO (or USB) on an FT-710. With an FT-891 whose interface is on the mic
-    jack, tick *apps may transmit on MIC too* in Setup.
+    jack, tick *apps may transmit on MIC too* in Setup (shown while the radio is on MIC).
+  - With **SPLIT** on and the two VFOs on different bands, TUNE (the KAT500's too) and every
+    app's PTT are refused, on every rig, and a red line says so: the radio would transmit into an
+    antenna set for the other band. The mic's PTT, CW and the radio's own buttons are not stopped.
   - A line in the window shows the apps on Hamlib, both sound levels, PTT, and why an app
     cannot transmit.
   - **SignaLink users: disconnect its PTT line**, with any radio. A SignaLink keys the radio by

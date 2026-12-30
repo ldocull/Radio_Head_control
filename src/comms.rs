@@ -537,6 +537,25 @@ impl RigState {
         self.tx_vfo_b && !self.rx_vfo_b
     }
 
+    /// SPLIT with the two VFOs on different bands, in words: the radio would transmit into an
+    /// antenna set for another band. TUNE and an app's PTT are refused then.
+    pub fn split_bands(&self) -> Option<String> {
+        let band = |hz| crate::rigctl::band_of_hz(hz);
+        let name = |hz| band_name_of(band(hz)).unwrap_or("no ham band");
+        (self.is_split() && band(self.frequency) != band(self.frequency_b))
+            .then(|| format!("SPLIT is on with VFO B (transmit) on {} and VFO A on {}", name(self.frequency_b), name(self.frequency)))
+    }
+
+    /// Commands on their way to the radio, without a TUNE that `split_bands` forbids. None:
+    /// nothing to change. (While it transmits the same button ends TUNE.)
+    fn hold_tune(&self, cmds: &str) -> Option<String> {
+        let tune = |c: &str| c == "SWH16";
+        if self.is_tx || !cmds.split(';').any(tune) || self.split_bands().is_none() {
+            return None;
+        }
+        Some(cmds.split(';').filter(|c| !c.is_empty() && !tune(c)).map(|c| format!("{c};")).collect())
+    }
+
     /// A frequency the radio may be sent to: up to 60 MHz, and 2 m when ticked in
     /// Setup. (Asked for a band it lacks, a K3 goes to the nearest one it has instead.)
     pub fn can_tune(&self, hz: i64) -> bool {
@@ -908,10 +927,14 @@ fn serial_worker(
                     active_until = Instant::now() + ACTIVE_HOLD;
                     // An amplifier in use: no power above its limit, whoever asks
                     let s = crate::power::hold(&s, crate::power::cap()).unwrap_or(s);
-                    let (fa, fb) = {
+                    let (fa, fb, held) = {
                         let st = rig_state.lock().unwrap();
-                        (st.frequency, st.frequency_b)
+                        (st.frequency, st.frequency_b, st.hold_tune(&s))
                     };
+                    if held.is_some() {
+                        ptt_log("TUNE refused: SPLIT is on with the VFOs on different bands");
+                    }
+                    let s = held.unwrap_or(s);
                     if let Some(p) = port.as_mut() {
                         cat_log("->", &s);
                         let _ = p.write_all(s.as_bytes());
@@ -1516,6 +1539,22 @@ fn serial_worker(
 mod tests {
     use super::*;
     use std::io::BufRead;
+
+    #[test]
+    fn split_across_bands() {
+        let mut st = RigState { frequency: 7_105_000, frequency_b: 10_120_000, ..Default::default() };
+        assert!(st.split_bands().is_none() && st.hold_tune("SWH16;").is_none()); // no SPLIT
+        st.tx_vfo_b = true;
+        assert_eq!(st.split_bands().unwrap(), "SPLIT is on with VFO B (transmit) on 30 M and VFO A on 40 M");
+        assert_eq!(st.hold_tune("SWH16;").unwrap(), "");
+        assert_eq!(st.hold_tune("PC010;SWH16;").unwrap(), "PC010;");
+        assert!(st.hold_tune("RX;FA;").is_none());
+        st.is_tx = true; // it ends TUNE then
+        assert!(st.hold_tune("SWH16;").is_none());
+        st.is_tx = false;
+        st.frequency_b = 7_200_000;
+        assert!(st.split_bands().is_none() && st.hold_tune("SWH16;").is_none());
+    }
 
     #[test]
     fn vfo_reply_above_100_mhz() {
