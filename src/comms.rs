@@ -40,6 +40,26 @@ pub(crate) fn cat_log(dir: &str, s: &str) {
     }
 }
 
+/// Who keyed the radio and whether it took it: ptt.log beside the config, always kept, new with
+/// every start of the program. For faults that come and go.
+pub(crate) fn ptt_log(s: &str) {
+    use std::sync::OnceLock;
+    static LOG: OnceLock<Option<Mutex<(std::fs::File, usize)>>> = OnceLock::new();
+    cat_log("  ptt", s);
+    if cfg!(test) {
+        return;
+    }
+    let log = LOG.get_or_init(|| std::fs::File::create(crate::platform::config_write_path("ptt.log")).ok().map(|f| Mutex::new((f, 0))));
+    if let Some(mut g) = log.as_ref().and_then(|m| m.lock().ok()) {
+        if g.1 < 1_000_000 {
+            let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_millis());
+            let line = format!("{} .{:03}  {}\n", crate::utc_now(), ms, s);
+            g.1 += line.len();
+            let _ = g.0.write_all(line.as_bytes());
+        }
+    }
+}
+
 /// Where the radio is: a COM port, or a Hamlib rigctld server that has the radio.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CatTarget {
@@ -292,6 +312,8 @@ pub enum SerialCmd {
     Pause(u64),
     /// Send nothing, but switch to fast polling for a while (e.g. a KAT500 tune is starting)
     Wake,
+    /// The antenna analyzer's sweep: the radio is its own until that ends
+    Sweep(Box<crate::analyzer::Plan>, crate::analyzer::Live),
     /// Key (true) or unkey the transmitter: sent ahead of anything queued, with polling
     /// held off for a moment so the radio acts on it at once
     Ptt(bool),
@@ -513,6 +535,25 @@ impl RigState {
     /// Split is on when transmitting on VFO B while receiving on VFO A.
     pub fn is_split(&self) -> bool {
         self.tx_vfo_b && !self.rx_vfo_b
+    }
+
+    /// SPLIT with the two VFOs on different bands, in words: the radio would transmit into an
+    /// antenna set for another band. TUNE and an app's PTT are refused then.
+    pub fn split_bands(&self) -> Option<String> {
+        let band = |hz| crate::rigctl::band_of_hz(hz);
+        let name = |hz| band_name_of(band(hz)).unwrap_or("no ham band");
+        (self.is_split() && band(self.frequency) != band(self.frequency_b))
+            .then(|| format!("SPLIT is on with VFO B (transmit) on {} and VFO A on {}", name(self.frequency_b), name(self.frequency)))
+    }
+
+    /// Commands on their way to the radio, without a TUNE that `split_bands` forbids. None:
+    /// nothing to change. (While it transmits the same button ends TUNE.)
+    fn hold_tune(&self, cmds: &str) -> Option<String> {
+        let tune = |c: &str| c == "SWH16";
+        if self.is_tx || !cmds.split(';').any(tune) || self.split_bands().is_none() {
+            return None;
+        }
+        Some(cmds.split(';').filter(|c| !c.is_empty() && !tune(c)).map(|c| format!("{c};")).collect())
     }
 
     /// A frequency the radio may be sent to: up to 60 MHz, and 2 m when ticked in
@@ -816,6 +857,7 @@ fn serial_worker(
         // change); everything else joins the queue
         while let Some(cmd) = early.take().or_else(|| rx.try_recv().ok()) {
             if let SerialCmd::Ptt(on) = cmd {
+                ptt_log(if on { "PTT on, by CAT" } else { "PTT off, by CAT" });
                 if let Some(p) = port.as_mut() {
                     cat_log("->", if on { "TX;" } else { "RX;" });
                     let _ = p.write_all(if on { b"TX;" } else { b"RX;" });
@@ -840,14 +882,59 @@ fn serial_worker(
             let Some(cmd) = pending.pop_front() else { break };
             match cmd {
                 SerialCmd::Ptt(_) => {} // handled above
+                SerialCmd::Sweep(plan, live) => {
+                    use crate::analyzer::End;
+                    let Some(p) = port.as_mut().filter(|_| matches!(target, CatTarget::Serial { .. })) else {
+                        live.finish(End::Failed("The radio is not connected.".into()));
+                        continue;
+                    };
+                    rig_state.lock().unwrap().is_tx = true; // (nobody else keys it now)
+                    // Whatever comes meanwhile is dropped, or a program's PTT would key the radio
+                    // just after. Anything that unkeys, or another connection, ends the sweep.
+                    let mut kept = Vec::new();
+                    let mut stop = || {
+                        let mut end = !running.load(Ordering::SeqCst) || !kept.is_empty();
+                        while let Ok(cmd) = rx.try_recv() {
+                            match cmd {
+                                SerialCmd::Ptt(_) => end = true,
+                                SerialCmd::Write(s) if s.split(';').any(|c| c == "RX") => end = true,
+                                SerialCmd::Reconnect(_) => {
+                                    kept.push(cmd);
+                                    end = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                        end
+                    };
+                    let mut trace = crate::analyzer::Trace::new(&crate::platform::config_write_path("analyzer.log"), &crate::platform::config_write_path("analyzer-before.log"), &plan);
+                    crate::analyzer::run(p, &plan, &live, &mut stop, &mut |way, s| {
+                        trace.line(way, s);
+                        cat_log(way, s)
+                    });
+                    trace.line("end", &format!("{:?} {}", live.get().end, live.get().note));
+                    stop();
+                    pending.clear();
+                    pending.extend(kept);
+                    read_buf.clear();
+                    let mut st = rig_state.lock().unwrap();
+                    st.is_tx = false;
+                    (st.pwr_bars, st.pwr_watts, st.swr_val) = (0.0, 0.0, 1.0);
+                    drop(st);
+                    active_until = Instant::now() + ACTIVE_HOLD;
+                }
                 SerialCmd::Write(s) => {
                     active_until = Instant::now() + ACTIVE_HOLD;
                     // An amplifier in use: no power above its limit, whoever asks
                     let s = crate::power::hold(&s, crate::power::cap()).unwrap_or(s);
-                    let (fa, fb) = {
+                    let (fa, fb, held) = {
                         let st = rig_state.lock().unwrap();
-                        (st.frequency, st.frequency_b)
+                        (st.frequency, st.frequency_b, st.hold_tune(&s))
                     };
+                    if held.is_some() {
+                        ptt_log("TUNE refused: SPLIT is on with the VFOs on different bands");
+                    }
+                    let s = held.unwrap_or(s);
                     if let Some(p) = port.as_mut() {
                         cat_log("->", &s);
                         let _ = p.write_all(s.as_bytes());
@@ -927,6 +1014,13 @@ fn serial_worker(
                         if let Some(m) = re_tq.find(&msg) {
                             // TQ0; = receive, TQ1; = transmit (cheap TX query when meters are off)
                             let tx = if ptt_settled { m.as_str().as_bytes()[2] == b'1' } else { st.is_tx };
+                            if st.is_tx != tx {
+                                ptt_log(if tx {
+                                    "the radio transmits without PTT from here (sound at its jack, mic, TUNE or CW text)"
+                                } else {
+                                    "the radio went to receive by itself"
+                                });
+                            }
                             changed |= st.is_tx != tx;
                             st.is_tx = tx;
                             if !tx {
@@ -1445,6 +1539,22 @@ fn serial_worker(
 mod tests {
     use super::*;
     use std::io::BufRead;
+
+    #[test]
+    fn split_across_bands() {
+        let mut st = RigState { frequency: 7_105_000, frequency_b: 10_120_000, ..Default::default() };
+        assert!(st.split_bands().is_none() && st.hold_tune("SWH16;").is_none()); // no SPLIT
+        st.tx_vfo_b = true;
+        assert_eq!(st.split_bands().unwrap(), "SPLIT is on with VFO B (transmit) on 30 M and VFO A on 40 M");
+        assert_eq!(st.hold_tune("SWH16;").unwrap(), "");
+        assert_eq!(st.hold_tune("PC010;SWH16;").unwrap(), "PC010;");
+        assert!(st.hold_tune("RX;FA;").is_none());
+        st.is_tx = true; // it ends TUNE then
+        assert!(st.hold_tune("SWH16;").is_none());
+        st.is_tx = false;
+        st.frequency_b = 7_200_000;
+        assert!(st.split_bands().is_none() && st.hold_tune("SWH16;").is_none());
+    }
 
     #[test]
     fn vfo_reply_above_100_mhz() {

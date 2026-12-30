@@ -186,6 +186,18 @@ pub struct AppConfig {
     /// Where the tuner's window was last, in the screen's pixels
     #[serde(default)]
     pub atu_window_px: Option<[f32; 2]>,
+    // The antenna analyzer: power (W), range (kHz), whether it bypasses the KAT500 and sends
+    // the call at the end, and its window's place
+    #[serde(default = "default_ana_watts")]
+    pub ana_watts: f32,
+    #[serde(default = "default_ana_range")]
+    pub ana_range_khz: f64,
+    #[serde(default = "default_true")]
+    pub ana_bypass: bool,
+    #[serde(default = "default_true")]
+    pub ana_call: bool,
+    #[serde(default)]
+    pub ana_window_px: Option<[f32; 2]>,
     #[serde(default)]
     pub atu_on_top: bool,
     /// WR9R antenna switch and Elecraft KAT500, over the network (station.rs; their addresses
@@ -621,6 +633,14 @@ fn default_scope_avg() -> u32 {
 }
 
 /// 20, 15 and 10 M
+fn default_ana_watts() -> f32 {
+    5.0
+}
+
+fn default_ana_range() -> f64 {
+    5.0
+}
+
 fn default_rotator_bands() -> Vec<u8> {
     vec![5, 7, 9]
 }
@@ -736,6 +756,11 @@ impl Default for AppConfig {
             atu_enabled: false,
             atu_address: None,
             atu_window_px: None,
+            ana_watts: default_ana_watts(),
+            ana_range_khz: default_ana_range(),
+            ana_bypass: true,
+            ana_call: true,
+            ana_window_px: None,
             atu_on_top: false,
             switch_used: false,
             switch_window_px: None,

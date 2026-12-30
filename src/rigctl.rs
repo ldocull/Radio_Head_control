@@ -442,11 +442,14 @@ fn handle_command(line: &str, sh: &Shared, keyed: &mut bool) -> (String, bool) {
                 return (rprt(-1), false);
             };
             let on = *v != "0";
-            match sh.programs.ptt(on) {
+            // (one already sending is not cut off)
+            let split = if on && !*keyed { sh.rig.lock().unwrap().split_bands() } else { None };
+            match split.map_or_else(|| sh.programs.ptt(on), Err) {
                 Ok(true) => {}
                 // Ahead of anything queued, so the radio keys / unkeys at once
                 Ok(false) => drop(sh.tx.send(SerialCmd::Ptt(on))),
                 Err(why) => {
+                    crate::comms::ptt_log(&format!("PTT from a program refused: {}", why));
                     push_log(&sh.log, format!("PTT refused: {}", why));
                     return (rprt(-9), false);
                 }

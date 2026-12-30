@@ -255,7 +255,7 @@ Under the centre buttons:
 | NB | Noise blanker on / off (`NB0` / `NB1`) |
 | NTCH | Notch on / off (K3: taps NTCH; KX3: holds APF). Lit for the auto or the manual notch |
 | XFIL | K3 in CW / CW-R, in NTCH's place: DUAL PB on / off (holds XFIL on the K3). Lit from the K3's own reading (`IC` byte c bit 5). Fine-tune the width with the slider under VFO A |
-| APF | KX3 in CW / CW-R, in NTCH's place: the audio peaking filter on / off (taps APF on the KX3). Lit from the KX3's own reading (`IC` byte c bit 5) |
+| APF | KX3, FT-710 and FT-891 in CW / CW-R, in NTCH's place: the radio's audio peaking filter on / off. Lit from the radio's own reading |
 
 All three light from the radio's own state, so a change made at the radio shows too. They
 are read when the radio connects, on every band or mode change, and after each click.
@@ -496,6 +496,10 @@ radio: menu **05-06 CAT RATE** the same as the baud rate in Setup (38400 is best
 **05-08 CAT RTS** to **DISABLE** (with it enabled the radio does not answer). Everything
 under FT-710 applies except its scope, and:
 
+- **USB / LSB, CW / CW-R, DATA / DATA-R:** the FT-891 keeps the sideband in its menus (11-07, 07-07,
+  08-12), one setting for all bands, so choosing a mode here changes the menu. For SSB it goes to AUTO
+  where that gives the sideband you chose; the other sideband lasts until you change bands, then AUTO
+  comes back.
 - **Panadapter: RTL-SDR (IF tap)** shows the first IF, 69.450 MHz, from a tap inside the
   radio, 200 kHz wide. It starts with the spectrum swapped, since this IF runs backwards.
   Tune to a steady carrier and click **Calibrate on carrier**. The tap must be buffered or
@@ -822,11 +826,19 @@ near 20.6 MHz from folding onto the display.
     goes out in place of its tones. Programs need **LINE** on a K3 / KX3, **REAR** on an
     FT-891 (the button left of VFO A, read from the radio; menu 11-05 in SSB, 08-09 in DATA)
     and MOD SOURCE AUTO (or USB) on an FT-710. With an FT-891 whose interface is on the mic
-    jack, tick that in Setup.
+    jack, tick *apps may transmit on MIC too* in Setup (shown while the radio is on MIC).
+  - With **SPLIT** on and the two VFOs on different bands, TUNE (the KAT500's too) and every
+    app's PTT are refused, on every rig, and a red line says so: the radio would transmit into an
+    antenna set for the other band. The mic's PTT, CW and the radio's own buttons are not stopped.
   - A line in the window shows the apps on Hamlib, both sound levels, PTT, and why an app
     cannot transmit.
-  - FT-891 with a SignaLink: turn its DLY fully down. For digital modes the radio must be on
-    USB: DATA BFO (08-12) comes set to LSB, and SSB BFO (11-07) AUTO is LSB on 40 m and below.
+  - **SignaLink users: disconnect its PTT line**, with any radio. A SignaLink keys the radio by
+    itself when it hears sound. Here CAT keys the radio, and with both the transmit power can
+    click or drop out each time the SignaLink lets go. Disconnect the PTT line inside the
+    SignaLink (at its jumper block or plug-in module), so that it carries sound only. A DigiRig,
+    or a radio with its own USB sound, does not need this.
+  - FT-891: for digital modes the radio must be on USB: DATA BFO (08-12) comes set to LSB, and
+    SSB BFO (11-07) AUTO is LSB on 40 m and below.
 - **Sound to this PC** (Setup, under Radio and video, per rig): plays **Sound from the
   radio** on this PC's speaker or headphones, in transmit too: the radio's sidetone and MON come
   through as the radio puts them out (set them there), so QSK works as on the radio. Volume and
@@ -835,6 +847,10 @@ near 20.6 MHz from folding onto the display.
   beside the settings file (on Windows the folder the program runs from, next to
   `p3_config.json`; on Linux `~/.config/k3_p3/`), with the time (UTC) and version. Send it
   along with a report. It starts again once it reaches 1 MB.
+- **ptt.log**, beside `crash.log`: when a program keyed the radio, whether the radio took it,
+  and when it transmitted without being keyed from here. New with every start. On a Yaesu
+  the app looks 0.1 s after keying by CAT whether CAT holds the radio, and keys again if not:
+  an interface that keys by sound (SignaLink) lets go in every dip of the sound.
 - **CW decode**: a ticker of decoded CW, shown in CW and CW-REV only, over a little more than half
   the window's width so that the newest text stays in sight.
   Turn it on with the **CW Decode** button. In other modes the line goes, the decoder is
@@ -934,6 +950,36 @@ near 20.6 MHz from folding onto the display.
 - **Stay on Top**, and a **Light / Dark** theme.
 - The status bar shows TX/RX, the CAT connection, and the P3 video or I/Q input
   connection.
+
+### Antenna analyzer
+
+**Antennas > Antenna Analyzer** plots the SWR over part of a band, with the radio's own TUNE carrier.
+The Antennas menu also opens the **Antenna Selector** and the **KAT500**.
+
+- Set the middle and the range, or the start and the end, or click **Whole band**. The middle follows
+  VFO A until you type one. Power (5 W at first, 20 W at most, 5 to 10 W on a Yaesu) and range are remembered.
+- **Listen first: SWEEP transmits.** The radio goes to CW at that power, TUNE comes on, and VFO A steps
+  through the range with about 40 readings, about 10 to 20 seconds. **CANCEL** or Esc stops it.
+- Afterwards the frequency, mode and power are put back. Your call can be sent in CW at the end.
+- It stays within the US band edges, 500 Hz inside them; a sweep reaching past is cut. 60 m and 2 m
+  are left out. **The edges are those of the whole band: your license may allow less.**
+- The frequency is read back with every reading. If the VFO is turned, the radio stops answering or
+  anything else is wrong, it goes to receive.
+- It does not start in SPLIT, with RIT, XIT or the clarifier on, or with an amplifier in operate.
+- FT-710 and FT-891: a radio that stays on its frequency while it transmits is keyed anew for each
+  reading, with half as many readings; that takes longer. The FT-710's own tuner is switched off for
+  the sweep and on again.
+- The KAT500 or the ATU-100 is put in bypass for the sweep, to show the antenna itself, and back
+  afterwards. Bypass a tuner inside a K3 or KX3 by hand.
+- The GPA100's Bluetooth link is turned off for the sweep and on again afterwards. **Bypass the amplifier
+  at its front as well:** a cable from the radio can key it without that link. The window reminds you.
+- With the K3's CONFIG:TUN PWR at a fixed power, TUNE gives that power and not the one set here. The
+  program says so and asks first; it does not change that setting.
+- The radio has to be on a COM port of this PC.
+- On an FT-710 the low end is coarse: below about 1.6 : 1 its meter drops nearly to the bottom, so read
+  the 2 : 1 edges and the middle of the dip, not the exact lowest figure.
+- Each sweep's talk with the radio is kept in `analyzer.log` beside the settings file (the one before
+  in `analyzer-before.log`). If a sweep ever hangs or stops for no clear reason, send that file.
 
 ### Rotator compass (PstRotatorAz)
 

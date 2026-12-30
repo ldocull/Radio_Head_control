@@ -1118,6 +1118,8 @@ impl Win {
 }
 
 pub struct StationPanel {
+    /// SPLIT has the VFOs on different bands: no TUNE
+    pub split_bands: bool,
     switch_win: Win,
     kat_win: Win,
     switch_started: bool,
@@ -1168,6 +1170,7 @@ impl StationPanel {
             cur_band: None,
             served: Served::default(),
             far: None,
+            split_bands: false,
         }
     }
 
@@ -1336,6 +1339,20 @@ impl StationPanel {
     }
 
     /// A click in the window: carried out here, or asked of the base
+    /// For the antenna analyzer: the KAT500's mode as it reports it, while it is linked
+    pub fn kat_mode(&mut self) -> Option<String> {
+        self.start(false, self.kat_used);
+        let st = self.state.lock().unwrap();
+        (self.kat_used && st.kat_connected).then(|| st.mode.trim().to_string()).filter(|m| KAT_MODES.iter().any(|k| k.0.eq_ignore_ascii_case(m)))
+    }
+
+    /// Ask the KAT500 for a mode by its name; what `kat_mode` tells changes once it has done so
+    pub fn set_kat_mode(&mut self, name: &str) {
+        if let Some(i) = KAT_MODES.iter().position(|k| k.0.eq_ignore_ascii_case(name)) {
+            self.send_ask(Ask::KatMode(i as u8));
+        }
+    }
+
     fn click(&mut self, ask: Ask) {
         if let Some(far) = &mut self.far {
             far.asks.push(ask);
@@ -1968,9 +1985,11 @@ impl StationPanel {
 
                         ui.add_space(10.0);
 
-                        let may_tune = self.far.as_ref().is_none_or(|f| f.may_tx);
+                        let split = self.split_bands && !is_tuning;
+                        let may_tune = !split && self.far.as_ref().is_none_or(|f| f.may_tx);
                         let tune = ui.add_enabled_ui(may_tune, |ui| styled_tune_button(ui, is_tuning, is_dark)).inner;
                         let tune = match &self.far {
+                            _ if split => tune.on_disabled_hover_text("SPLIT is on with the VFOs on different bands"),
                             None => tune,
                             Some(_) => tune
                                 .on_hover_text("Click again to stop. The shack PC stops it if it hears nothing from here")

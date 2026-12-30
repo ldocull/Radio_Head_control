@@ -284,6 +284,8 @@ pub fn allowed(cmds: &str, radio: Radio) -> bool {
             || [sw.nr, sw.ntch].iter().any(|s| s.trim_end_matches(';') == c)
             // BSET and the dual passband
             || (radio == Radio::K3 && (c == "SWH11" || c == "SWH29"))
+            // APF
+            || (radio != Radio::K3 && c == "SWT20")
     };
     let mut list = cmds.split(';');
     // Nothing may follow the last ';', or it would join the next command
@@ -358,6 +360,8 @@ struct Guard {
     may_tx: bool,
     /// Why voice and data cannot be sent
     tx_problem: String,
+    /// SPLIT across two bands (`RigState::split_bands`): no TUNE, no program's PTT
+    split: Option<String>,
     /// Plays the remote's sound into the radio
     radio: Arc<Mutex<Player>>,
     sorter: Sorter,
@@ -377,6 +381,7 @@ impl Guard {
             radio,
             sorter: Sorter::default(),
             tx_problem: String::new(),
+            split: None,
             keyed: None,
             dead: None,
             press: 0,
@@ -413,6 +418,10 @@ impl Guard {
             Some(_) => self.trip("two things were keyed at once"),
             None if !self.may_tx => self.trip("transmitting is not allowed by the base"),
             None if busy => self.trip("the radio was transmitting already"),
+            None if matches!(key, Key::Tune | Key::Data) && self.split.is_some() => {
+                let why = self.split.clone().unwrap_or_default();
+                self.trip(&why)
+            }
             None if key.has_sound() && !self.tx_problem.is_empty() => self.trip(&self.tx_problem.clone()),
             None => {
                 self.amp.remote_keys();
@@ -447,7 +456,7 @@ impl Guard {
         }
         // (with the radio's own TUNE on, the KAT500 has its carrier)
         let carrier = self.keyed.as_ref().is_some_and(|k| k.key == Key::Tune);
-        if self.kat.is_none() && self.may_tx && self.tuner.is_connected() && (carrier || (!self.busy && self.keyed.is_none())) {
+        if self.kat.is_none() && self.split.is_none() && self.may_tx && self.tuner.is_connected() && (carrier || (!self.busy && self.keyed.is_none())) {
             self.tuner.tune(true);
             self.kat = Some((now, now));
         }
@@ -1638,13 +1647,17 @@ fn session(mut conn: Conn, listener: &TcpListener, p: &BaseParts) -> Result<(), 
                     p.ctx.request_repaint();
                 }
                 ToBase::Key(k, press) => {
-                    let busy = p.rig.lock().unwrap().is_tx;
+                    let (busy, split) = {
+                        let r = p.rig.lock().unwrap();
+                        (r.is_tx, r.split_bands())
+                    };
                     let mut sh = p.shared.lock().unwrap();
                     // (it says so again in a moment)
                     if k.is_some() && sh.switching.is_some_and(|t| Instant::now() < t) {
                         continue;
                     }
                     let mut g = guard.lock().unwrap();
+                    g.split = split;
                     g.key(k, press, busy, Instant::now());
                     let keyed = g.keyed.as_ref().map(|k| k.key);
                     if sh.keyed != keyed {
@@ -2409,6 +2422,8 @@ impl Link {
             }
             while let Some(cmd) = queue.pop_front() {
                 match cmd {
+                    // (the analyzer is for the shack only)
+                    SerialCmd::Sweep(_, live) => live.finish(crate::analyzer::End::Failed("Only at the shack PC.".into())),
                     SerialCmd::Reconnect(t) => return Ok(Some(t)),
                     SerialCmd::Write(c) if radio.is_some_and(|r| allowed(&c, r)) || is_cw_text(&c) || c == CW_STOP => conn.send(&ToBase::Cat(c))?,
                     SerialCmd::Write(c) => {
@@ -2887,6 +2902,23 @@ mod tests {
         let holed = run(&|n| (120..130).contains(&n));
         assert_eq!(holed.len(), whole.len());
         assert!(holed[20 * PACKET + 200].abs() < 1.0 && holed[45 * PACKET] == 145.0);
+    }
+
+    #[test]
+    fn split_across_bands_is_not_keyed() {
+        let (tx, rx) = mpsc::channel();
+        let (mut g, t) = (Guard::new(tx, Default::default(), Tuner::default(), Kpa::default()), Instant::now());
+        g.may_tx = true;
+        g.split = Some("SPLIT".into());
+        g.key(Some(Key::Tune), 1, false, t);
+        g.key(None, 0, false, t);
+        g.key(Some(Key::Data), 2, false, t);
+        assert!(!rx.try_iter().any(|c| matches!(&c, SerialCmd::Write(s) if s.contains("SWH16")) || matches!(c, SerialCmd::Ptt(true))));
+        assert_eq!(g.why, "SPLIT");
+        g.key(None, 0, false, t);
+        g.split = None;
+        g.key(Some(Key::Tune), 3, false, t);
+        assert!(rx.try_iter().any(|c| matches!(c, SerialCmd::Write(s) if s == "SWH16;")));
     }
 
     #[test]

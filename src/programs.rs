@@ -40,12 +40,30 @@ const FLOOR: f32 = 0.0005;
 /// Sound kept waiting: less than over the network, since nothing comes late on one PC
 pub const WAIT: f64 = 0.03;
 
+/// How the sound of one transmission fared, for ptt.log
+#[derive(Default, Clone, Debug, PartialEq)]
+struct Fared {
+    /// Silence in the middle of the program's sound: samples so far of the one going on, how
+    /// many of 3 ms or more, the longest in ms
+    silent: usize,
+    holes: u32,
+    longest: f32,
+    /// Where the first few were: seconds after the PTT at which the sound went on, and ms
+    at: Vec<(f32, f32)>,
+    /// The last block from the cable, and the longest wait for one, ms
+    block: Option<Instant>,
+    late: f32,
+    /// Our buffer's count of running dry when it began
+    dry: u64,
+}
+
 struct Over {
     since: Instant,
     /// The received sound is out of the cable
     empty: bool,
     /// Silent samples in a row, until then
     quiet: usize,
+    fared: Fared,
     /// The program let go; what it sent is still being played
     leaving: Option<Instant>,
     /// When sound was last taken from the cable
@@ -190,14 +208,15 @@ impl State {
             self.note = Some((format!("PTT from a program refused: {}", why), now));
             return Err(why);
         }
-        {
+        let dry = {
             let mut r = self.radio.lock().unwrap();
             r.clear();
             r.least(WAIT);
-        }
+            r.underruns
+        };
         self.feed.lock().unwrap().volume = 0.0;
         self.note = None;
-        self.over = Some(Over { since: now, empty: false, quiet: 0, leaving: None, loud: None, rx: None });
+        self.over = Some(Over { since: now, empty: false, quiet: 0, fared: Fared { dry, ..Default::default() }, leaving: None, loud: None, rx: None });
         let _ = self.tx.send(SerialCmd::Ptt(true));
         Ok(true)
     }
@@ -218,6 +237,27 @@ impl State {
             block = &block[gap..];
         }
         o.empty = true;
+        let ms = 1000.0 / rate.max(1) as f32;
+        let f = &mut o.fared;
+        if let Some(t) = f.block.replace(now) {
+            f.late = f.late.max(now.saturating_duration_since(t).as_secs_f32() * 1000.0);
+        }
+        let mut begun = o.loud.is_some();
+        for v in block {
+            if v.abs() <= FLOOR {
+                f.silent += 1;
+                continue;
+            }
+            let hole = f.silent as f32 * ms;
+            if begun && hole >= 3.0 {
+                f.holes += 1;
+                f.longest = f.longest.max(hole);
+                if f.at.len() < 8 {
+                    f.at.push((now.saturating_duration_since(o.since).as_secs_f32(), hole));
+                }
+            }
+            (begun, f.silent) = (true, 0);
+        }
         if block.iter().any(|v| v.abs() > FLOOR) {
             o.loud = Some(now);
         }
@@ -254,7 +294,20 @@ impl State {
     }
 
     fn end(&mut self) {
-        self.over = None;
+        if let Some(o) = self.over.take() {
+            let f = &o.fared;
+            let (dry, wait) = {
+                let r = self.radio.lock().unwrap();
+                (r.underruns - f.dry, r.wait_ms())
+            };
+            let at: String = f.at.iter().map(|(s, ms)| format!(" [{ms:.0} ms to {s:.2} s]")).collect();
+            crate::comms::ptt_log(&format!(
+                "app's sound, {:.1} s: {}; {} silences in it as the app made it (longest {:.0} ms){at}, blocks up to {:.0} ms apart; our buffer ran dry {} times ({} ms waiting)",
+                o.since.elapsed().as_secs_f32(),
+                if o.loud.is_some() { "heard" } else { "NONE HEARD" },
+                f.holes, f.longest, f.late, dry, wait
+            ));
+        }
         self.ended = Some(Instant::now());
         self.radio.lock().unwrap().clear();
         let _ = self.tx.send(SerialCmd::Ptt(false));
@@ -334,6 +387,27 @@ mod tests {
         }
         assert_eq!(keys(&rx), [false], "and it does not hang on");
         assert!(s.over.is_none());
+    }
+
+    #[test]
+    fn holes_in_the_sound_are_counted() {
+        let (mut s, _rx) = setup();
+        let t = Instant::now();
+        s.ptt(true, t).unwrap();
+        s.sound(&[0.0; 480], 48_000, t + ms(10)); // before it begins
+        s.sound(&[0.5; 480], 48_000, t + ms(20));
+        let mut hole = [0.5; 480];
+        hole[240..].fill(0.0);
+        s.sound(&hole, 48_000, t + ms(30));
+        s.sound(&[0.0; 480], 48_000, t + ms(40));
+        s.sound(&[0.5; 480], 48_000, t + ms(85));
+        hole[..].fill(0.5);
+        hole[100..140].fill(0.0); // under a millisecond: nothing
+        s.sound(&hole, 48_000, t + ms(95));
+        s.sound(&[0.0; 480], 48_000, t + ms(105)); // its end
+        let f = &s.over.as_ref().unwrap().fared;
+        assert_eq!((f.holes, f.longest.round(), f.late.round()), (1, 15.0, 45.0));
+        assert_eq!(f.at.iter().map(|a| (a.0 * 1000.0).round()).collect::<Vec<_>>(), [85.0]);
     }
 
     #[test]

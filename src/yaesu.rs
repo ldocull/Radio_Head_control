@@ -35,6 +35,39 @@ struct FrontEnd {
     since: Option<Instant>,
 }
 
+
+/// Keyed by CAT for a program: seen through until the radio says that CAT holds it. An
+/// interface that keys by sound (SignaLink) lets go in every dip of the sound, so it must not
+/// be the only one holding the radio.
+struct Key {
+    /// When to look (again)
+    next: Instant,
+    /// TX1 sent again so far
+    again: u8,
+    /// The radio's last answer: '1' by CAT, '2' by its own jacks only, '0' not transmitting
+    said: Option<char>,
+    /// It has been '1'
+    taken: bool,
+    /// Held by its own jack at the last look
+    jack: bool,
+    since: Instant,
+}
+
+/// TX0 sent: seen through until the radio says that CAT no longer holds it. A key-up it
+/// missed would leave it transmitting.
+struct LetGo {
+    next: Instant,
+    again: u32,
+    said: Option<char>,
+    since: Instant,
+}
+
+/// How often TX1 is sent again in one transmission, and how long after the last one
+const KEY_AGAIN: u8 = 50;
+/// How often to look while the radio's own jack holds it
+const KEY_WATCH: Duration = Duration::from_millis(25);
+const KEY_LOOK: Duration = Duration::from_millis(120);
+
 /// After A/B or A>B the radio needs a moment, longer when it changes bands, and until then it
 /// still answers with the old frequencies. So the app is told the outcome at once, and the
 /// radio's answers count again once they agree with it (or have had time enough).
@@ -43,6 +76,11 @@ struct VfoChange {
     asked: Option<Instant>,
     fa: Option<i64>,
     fb: Option<i64>,
+    /// The FT-710's main side (see `vs`), as answered since, and before the change
+    vs: Option<bool>,
+    vs_was: bool,
+    /// By the A/B button here
+    button: bool,
 }
 
 const VFO_FIRST_ASK: Duration = Duration::from_millis(120);
@@ -159,6 +197,8 @@ enum Tune {
     Set { next: Instant, tries: u32 },
     /// Keyed
     On { since: Instant, checked: bool },
+    /// Unkeyed, with TUNE's mode and power kept for the next time (the analyzer)
+    Held,
     /// Unkeyed, putting the mode and power back until the radio confirms both
     Restore { next: Instant, tries: u32 },
 }
@@ -254,6 +294,12 @@ pub struct YaesuLink<P> {
     /// Keyed by the app's own PTT
     ptt: bool,
     tune: Tune,
+    /// Watts for TUNE, at most (the analyzer may want less)
+    tune_watts: u32,
+    /// The analyzer keys again and again: TUNE keeps its mode and power in between
+    tune_hold: bool,
+    /// The analyzer asked for the mode by the radio's own letter
+    raw_mode: bool,
     /// Mode and watts before TUNE
     before: (char, u32),
     /// CW, or RTTY once CW has been seen to give no carrier
@@ -272,6 +318,28 @@ pub struct YaesuLink<P> {
     fa: i64,
     fb: i64,
     mode: char,
+    /// The FT-710 swaps its VFOs by choosing which of the two is on its main side (VS1: VFO B),
+    /// while FA and FB stay with their own VFO. The app's VFO A is the main side.
+    vs: bool,
+    /// VS was set just now: until then answers may still tell the old side
+    vs_set: Option<Instant>,
+    /// SV turned the sides over (and did not exchange the contents), as seen the last time
+    sv_turns: bool,
+    /// PTT by CAT, being watched
+    key: Option<Key>,
+    /// The end of it, being watched
+    let_go: Option<LetGo>,
+    /// The CW audio peak filter
+    apf: bool,
+    /// The FT-891 has one SSB, one CW and one DATA mode (MD01 and MD02 alike, and so on). Which
+    /// sideband: a menu for each (`side_menu`), for all bands, '0' USB, '1' LSB, '2' AUTO (by
+    /// the frequency). None: not read yet
+    bfo: [Option<char>; 3],
+    /// The band on which the app chose the SSB sideband AUTO would not. On another one: AUTO again
+    bfo_band: Option<u8>,
+    /// A band just chosen (BN): the frequency is not read from there yet
+    going: Option<(u8, Instant)>,
+    /// The app receives on its VFO B (FR1)
     vfo_b: bool,
     split: bool,
     nr: bool,
@@ -304,6 +372,9 @@ impl<P: Read + Write> YaesuLink<P> {
             got_tx: None,
             ptt: false,
             tune: Tune::Off,
+            tune_watts: TUNE_WATTS,
+            tune_hold: false,
+            raw_mode: false,
             before: ('2', 0),
             tune_mode: '3',
             got_mode: None,
@@ -316,6 +387,15 @@ impl<P: Read + Write> YaesuLink<P> {
             fa: 0,
             fb: 0,
             mode: '2',
+            vs: false,
+            vs_set: None,
+            sv_turns: false,
+            key: None,
+            let_go: None,
+            apf: false,
+            bfo: [None; 3],
+            bfo_band: None,
+            going: None,
             vfo_b: false,
             split: false,
             nr: false,
@@ -323,6 +403,11 @@ impl<P: Read + Write> YaesuLink<P> {
             pitch: 600,
             width: 2400,
         }
+    }
+
+    #[cfg(test)]
+    pub fn radio(&self) -> &P {
+        &self.port
     }
 
     /// Questions still unanswered (none once the radio has been silent for a second)
@@ -346,6 +431,22 @@ impl<P: Read + Write> YaesuLink<P> {
         }
         self.waiting += cmds.split(';').filter(|c| is_question(c)).count();
         crate::comms::cat_log("  >yaesu", cmds);
+        if self.ptt {
+            // Whatever else goes to the radio while a program has it keyed
+            let other: Vec<&str> = cmds.split(';').filter(|c| !c.is_empty() && !matches!(*c, "TX" | "TX1" | "RM5" | "RM6")).collect();
+            if !other.is_empty() {
+                crate::comms::ptt_log(&format!("sent while keyed: {};", other.join(";")));
+            }
+        }
+        // Whoever unkeys it here (PTT, TUNE, CW): make sure that it happens
+        match cmds.split(';').rev().find(|c| matches!(*c, "TX0" | "TX1")) {
+            Some("TX1") => self.let_go = None,
+            Some(_) if self.let_go.is_none() => {
+                let now = Instant::now();
+                self.let_go = Some(LetGo { next: now + KEY_LOOK, again: 0, said: None, since: now });
+            }
+            _ => {}
+        }
         self.port.write_all(cmds.as_bytes())
     }
 
@@ -523,6 +624,10 @@ impl<P: Read + Write> YaesuLink<P> {
                 self.tune = Tune::Ask { until: Instant::now() + Duration::from_secs(2) };
                 format!("{}MD0;PC;", self.cw_stop())
             }
+            Tune::Held => {
+                self.tune = Tune::On { since: Instant::now(), checked: true };
+                "TX1;".into()
+            }
             // Pressed again before everything was back: `before` still holds
             Tune::Restore { .. } => self.tune_set(0),
             // Pressed while tuning: whatever the app thought, that means stop
@@ -532,7 +637,7 @@ impl<P: Read + Write> YaesuLink<P> {
 
     fn tune_set(&mut self, tries: u32) -> String {
         self.tune = Tune::Set { next: Instant::now() + Duration::from_millis(200), tries };
-        let watts = self.before.1.min(TUNE_WATTS);
+        let watts = self.before.1.min(self.tune_watts);
         self.set_and_ask(self.tune_mode, watts)
     }
 
@@ -541,6 +646,7 @@ impl<P: Read + Write> YaesuLink<P> {
         self.tune = match self.tune {
             Tune::Off | Tune::Ask { .. } => Tune::Off,
             r @ Tune::Restore { .. } => r,
+            Tune::On { checked: true, .. } | Tune::Held if self.tune_hold => Tune::Held,
             // The radio takes a moment to leave transmit before it accepts a mode
             _ => Tune::Restore { next: Instant::now() + Duration::from_millis(120), tries: 0 },
         };
@@ -563,7 +669,7 @@ impl<P: Read + Write> YaesuLink<P> {
                 }
             }
             Tune::Set { next, tries } => {
-                if has(self, self.tune_mode, self.before.1.min(TUNE_WATTS)) {
+                if has(self, self.tune_mode, self.before.1.min(self.tune_watts)) {
                     self.got_po = None;
                     self.tune = Tune::On { since: now, checked: false };
                     return "TX1;".into();
@@ -593,7 +699,7 @@ impl<P: Read + Write> YaesuLink<P> {
                     Some(_) => self.tune = Tune::On { since, checked: true },
                 }
             }
-            Tune::On { .. } => {}
+            Tune::On { .. } | Tune::Held => {}
             Tune::Restore { next, tries } => {
                 if tries > 0 && has(self, self.before.0, self.before.1) {
                     self.mode = self.before.0;
@@ -665,7 +771,92 @@ impl<P: Read + Write> YaesuLink<P> {
             self.say(&format!("MD${};", m));
         }
         self.say_vfos();
-        self.vfos = Some(VfoChange { since: Instant::now(), asked: None, fa: None, fb: None });
+        self.vfos = Some(VfoChange {
+            since: Instant::now(),
+            asked: None,
+            fa: None,
+            fb: None,
+            vs: None,
+            vs_was: self.vs,
+            button: false,
+        });
+    }
+
+    /// Does the FT-891 take LSB on this frequency with its SSB BFO on AUTO?
+    fn auto_lsb(hz: i64) -> bool {
+        hz < 10_000_000 && !(5_000_000..5_500_000).contains(&hz)
+    }
+
+    /// The FT-891's menu for the sideband in this mode: its place in `bfo`, its number, and the
+    /// mode's name on USB and on LSB
+    fn side_menu(m: char) -> Option<(usize, &'static str, char, char)> {
+        Some(match m {
+            '1' | '2' => (0, "1107", '2', '1'), // SSB BFO
+            '3' | '7' => (1, "0707", '3', '7'), // CW BFO
+            '8' | 'C' => (2, "0812", 'C', '8'), // DATA BFO
+            _ => return None,
+        })
+    }
+
+    /// The radio's mode, with the sideband an FT-891 really is on
+    fn true_mode(&self, m: char, hz: i64) -> char {
+        if self.model != Model::Ft891 {
+            return m;
+        }
+        let Some((i, _, usb, lsb)) = Self::side_menu(m) else {
+            return m;
+        };
+        match self.bfo[i] {
+            Some('0') => usb,
+            Some('1') => lsb,
+            Some(_) if hz != 0 => if Self::auto_lsb(hz) { lsb } else { usb },
+            _ => m,
+        }
+    }
+
+    /// The question for the menu of the mode in use
+    fn ask_side(&self) -> String {
+        Self::side_menu(self.mode).map(|(_, n, ..)| format!("EX{};", n)).unwrap_or_default()
+    }
+
+    /// A mode on the FT-891, with its sideband
+    fn set_side(&mut self, m: char) -> String {
+        let Some((i, menu, _, l)) = Self::side_menu(m) else {
+            return format!("MD0{};", m);
+        };
+        // (just after a change of band the frequency known is still the old one)
+        let going = self.going.filter(|(_, t)| t.elapsed() < Duration::from_secs(2)).map(|(b, _)| b);
+        let (band, auto_lsb) = match going {
+            Some(b) => (Some(b), matches!(b, 0 | 1 | 3)),
+            None => (Self::band_code(self.fa), Self::auto_lsb(self.fa)),
+        };
+        let lsb = m == l;
+        let have = match self.bfo[i] {
+            Some('2') => lsb == auto_lsb,
+            Some(b) => lsb == (b == '1'),
+            None => false,
+        };
+        if have {
+            return format!("MD0{};", m);
+        }
+        // In SSB the menu goes for as little and as short as can be: AUTO where that gives it
+        let natural = i == 0 && lsb == auto_lsb;
+        let v = if natural { '2' } else if lsb { '1' } else { '0' };
+        self.bfo[i] = Some(v);
+        if i == 0 {
+            self.bfo_band = if natural { None } else { band };
+        }
+        format!("EX{}{};MD0{};EX{};", menu, v, m, menu)
+    }
+
+    /// The app's VFO A is the radio's VFO B, and the other way round
+    fn crossed(&self) -> bool {
+        self.model == Model::Ft710 && self.vs != self.vfo_b
+    }
+
+    /// What the radio calls the app's FA or FB (and the other way round)
+    fn vfo_name(&self, name: &str) -> &'static str {
+        if (name == "FB") != self.crossed() { "FB" } else { "FA" }
     }
 
     /// Tell the app both frequencies and their bands
@@ -682,8 +873,16 @@ impl<P: Read + Write> YaesuLink<P> {
     fn vfo_step(&mut self) -> String {
         let Some(v) = &mut self.vfos else { return String::new() };
         let age = v.since.elapsed();
-        if let (Some(fa), Some(fb)) = (v.fa, v.fb) {
+        let sides = self.model == Model::Ft710;
+        if let (Some(fa), Some(fb), true) = (v.fa, v.fb, v.vs.is_some() || !sides || age >= VFO_SETTLED) {
+            let vs = v.vs.unwrap_or(self.vs);
+            let (fa, fb) = if sides && vs != self.vfo_b { (fb, fa) } else { (fa, fb) };
             if (fa, fb) == (self.fa, self.fb) || age >= VFO_SETTLED {
+                if v.button && (vs != v.vs_was || fa != fb) {
+                    self.sv_turns = vs != v.vs_was;
+                }
+                self.vs = vs;
+                self.vs_set = None;
                 self.vfos = None;
                 if (fa, fb) != (self.fa, self.fb) {
                     // It did something else: the radio is right
@@ -701,13 +900,68 @@ impl<P: Read + Write> YaesuLink<P> {
         }
         if age >= VFO_FIRST_ASK && v.asked.is_none_or(|t| t.elapsed() >= VFO_ASK_AGAIN) {
             v.asked = Some(Instant::now());
-            return "FA;FB;".into();
+            return if sides { "VS;FA;FB;" } else { "FA;FB;" }.into();
         }
         String::new()
     }
 
     /// Carry out clicks on the preamp button (IPO, AMP1, AMP2 and round) and the attenuator
     /// button (18, 12, 6 dB, off and round), from where the radio says each is now.
+    fn let_go_step(&mut self) -> String {
+        let Some(l) = self.let_go.as_mut().filter(|l| Instant::now() >= l.next) else {
+            return String::new();
+        };
+        l.next = Instant::now() + KEY_LOOK;
+        match l.said.take() {
+            // (asked now, as an answer from just before TX0 may still say 1)
+            None => "TX;".into(),
+            // As often as it takes: nothing else here holds it
+            Some('1') => {
+                l.again += 1;
+                crate::comms::ptt_log(&format!("THE RADIO STILL TRANSMITS BY CAT {} ms after the key-up: TX0 again", l.since.elapsed().as_millis()));
+                "TX0;TX;".into()
+            }
+            Some(c) => {
+                if l.again > 0 {
+                    crate::comms::ptt_log(&format!("let go after {} ms, TX0 sent {}x", l.since.elapsed().as_millis(), l.again + 1));
+                }
+                if c == '2' {
+                    crate::comms::ptt_log("CAT let go, but the radio's own jack, mic or RTS line holds it");
+                }
+                self.let_go = None;
+                String::new()
+            }
+        }
+    }
+
+    fn key_step(&mut self) -> String {
+        let Some(k) = self.key.as_mut().filter(|k| Instant::now() >= k.next) else {
+            return String::new();
+        };
+        k.next = Instant::now() + KEY_LOOK;
+        match k.said.take() {
+            None => "TX;".into(),
+            Some('1') => String::new(),
+            // Held by its own jack: it takes no TX1 then. When that lets go it is the moment
+            Some('2') => {
+                if !std::mem::replace(&mut k.jack, true) {
+                    crate::comms::ptt_log(&format!("the radio is held by its own jack (sound or mic), not by CAT, after {} ms", k.since.elapsed().as_millis()));
+                }
+                k.next = Instant::now() + KEY_WATCH;
+                "TX;".into()
+            }
+            // It went to receive after all was well: somebody at the radio wants that
+            Some(_) if k.taken && !k.jack => String::new(),
+            Some(_) if k.again >= KEY_AGAIN => String::new(),
+            Some(_) => {
+                k.again += 1;
+                let what = if std::mem::take(&mut k.jack) { "was let go by its own jack" } else { "is not transmitting" };
+                crate::comms::ptt_log(&format!("the radio {} after {} ms: TX1 again", what, k.since.elapsed().as_millis()));
+                "TX1;TX;".into()
+            }
+        }
+    }
+
     fn front_end_step(&mut self) -> String {
         let f = &mut self.front_end;
         if f.pre_clicks == 0 && f.att_clicks == 0 {
@@ -781,6 +1035,16 @@ impl<P: Read + Write> YaesuLink<P> {
         if self.model == Model::Ft891 {
             match c {
                 "MD$" => return "OI;".into(),
+                "MD" if self.vfos.is_none() => {
+                    let moved = self.going.is_none_or(|(_, t)| t.elapsed() >= Duration::from_secs(2));
+                    let left = self.bfo_band.is_some_and(|b| Self::band_code(self.fa).is_some_and(|now| now != b));
+                    if left && moved && self.tune == Tune::Off {
+                        self.bfo_band = None;
+                        self.bfo[0] = Some('2');
+                        return format!("EX11072;MD0;{}", self.ask_side());
+                    }
+                    return format!("MD0;{}", self.ask_side());
+                }
                 "FR" => {
                     self.say("FR0;");
                     return String::new();
@@ -806,6 +1070,28 @@ impl<P: Read + Write> YaesuLink<P> {
                 }
                 return String::new();
             }
+            // For the analyzer: the mode as the radio names it, its own tuner, the clarifier
+            "XM" => {
+                self.raw_mode = true;
+                return "MD0;".into();
+            }
+            // Is TUNE over, with what it changed put back?
+            "XT" => {
+                self.say(if matches!(self.tune, Tune::Off | Tune::Held) { "XT0;" } else { "XT1;" });
+                return String::new();
+            }
+            "XH1" => {
+                self.tune_hold = true;
+                return String::new();
+            }
+            "XH0" => {
+                self.tune_hold = false;
+                return if self.tune == Tune::Held { self.tune_stop() } else { String::new() };
+            }
+            "XA" => return "AC;".into(),
+            "XA0" => return "AC000;".into(),
+            "XA1" => return "AC001;".into(),
+            "IF" => return "IF;".into(),
             "FR" => return "VS;".into(),
             "FT" => return "ST;".into(),
             "TQ" => return "TX;".into(),
@@ -860,12 +1146,16 @@ impl<P: Read + Write> YaesuLink<P> {
             "RA" => return "RA0;".into(),
             // NR and notch, which the K3 reports together
             "DS" => return "NR0;BC0;".into(),
+            // The K3's icons, of which only APF is wanted
+            "IC" => return if self.is_cw() { "CO02;".into() } else { String::new() },
             "TX" => {
                 self.ptt = true;
+                self.key = Some(Key { next: Instant::now() + KEY_LOOK, again: 0, said: None, taken: false, jack: false, since: Instant::now() });
                 return format!("{}TX1;", self.cw_stop());
             }
             "RX" => {
                 self.ptt = false;
+                self.key = None;
                 return format!("{}{}", self.cw_stop(), self.tune_stop());
             }
             // Room for more text?
@@ -876,10 +1166,23 @@ impl<P: Read + Write> YaesuLink<P> {
             // The K3's buttons
             "SWT11" => {
                 self.vfo_change(true);
+                if let Some(v) = &mut self.vfos {
+                    v.button = true;
+                }
+                if self.sv_turns {
+                    // (so that tuning right after goes to the right one)
+                    self.vs = !self.vs;
+                    self.vs_set = Some(Instant::now());
+                }
                 return "SV;".into();
             }
             "SWT13" => {
+                let crossed = self.crossed() && self.fa != 0;
                 self.vfo_change(false);
+                if crossed {
+                    // AB would copy the radio's VFO A, the one not in use, over the other
+                    return format!("FA{:09};MD1{};", self.fa, self.mode);
+                }
                 return "AB;".into();
             }
             "SWH13" => {
@@ -894,6 +1197,10 @@ impl<P: Read + Write> YaesuLink<P> {
             "SWT34" => {
                 self.nr = !self.nr;
                 return format!("NR0{};", on(self.nr));
+            }
+            "SWT20" if self.is_cw() => {
+                self.apf = !self.apf;
+                return format!("CO02000{};", on(self.apf));
             }
             "SWT32" => {
                 self.notch = !self.notch;
@@ -910,7 +1217,8 @@ impl<P: Read + Write> YaesuLink<P> {
                     return String::new();
                 }
                 *f += d;
-                return format!("F{}{:09};", if b { 'B' } else { 'A' }, f);
+                let f = *f;
+                return format!("{}{:09};", self.vfo_name(if b { "FB" } else { "FA" }), f);
             }
         }
         if c.len() > 2 && c.is_char_boundary(2) {
@@ -921,10 +1229,11 @@ impl<P: Read + Write> YaesuLink<P> {
                     self.vfos = None; // tuned since: no longer the outcome told
                     if name == "FA" {
                         self.fa = hz;
+                        self.going = None;
                     } else {
                         self.fb = hz;
                     }
-                    return format!("{}{:09};", name, hz);
+                    return format!("{}{:09};", self.vfo_name(name), hz);
                 }
                 "KY" => {
                     if arg.contains('\u{4}') {
@@ -934,8 +1243,18 @@ impl<P: Read + Write> YaesuLink<P> {
                     self.cw_text.push_str(&yaesu_text(arg.strip_prefix(' ').unwrap_or(arg)));
                     self.cw_last = Instant::now();
                 }
+                "XM" if arg.len() == 1 && arg.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                    self.mode = arg.chars().next().unwrap_or(self.mode);
+                    return format!("MD0{};", arg);
+                }
+                "XW" if digits(arg) => {
+                    self.tune_watts = arg.parse().unwrap_or(TUNE_WATTS).clamp(5, TUNE_WATTS);
+                }
                 // The same band numbers on both
-                "BN" if digits(arg) => return format!("BS{};", arg),
+                "BN" if digits(arg) => {
+                    self.going = arg.parse().ok().map(|b| (b, Instant::now()));
+                    return format!("BS{};", arg);
+                }
                 // RF power in watts (5-100 on both)
                 "PC" if digits(arg) && arg.len() == 3 => {
                     let w: u32 = arg.parse().unwrap_or(0);
@@ -949,14 +1268,20 @@ impl<P: Read + Write> YaesuLink<P> {
                     if let Some(y) = yaesu_mode(m) {
                         if side == '0' {
                             self.mode = y;
+                            if self.model == Model::Ft891 {
+                                return self.set_side(y);
+                            }
                         }
                         return format!("MD{}{};", side, y);
                     }
                 }
                 // RX on VFO A or B, then TX: split is "TX on the other one"
                 "FR" if digits(arg) => {
+                    let crossed = self.crossed();
                     self.vfo_b = arg == "1";
-                    return format!("VS{};", on(self.vfo_b));
+                    self.vs = self.vfo_b != crossed;
+                    self.vs_set = Some(Instant::now());
+                    return format!("VS{};", on(self.vs));
                 }
                 "FT" if digits(arg) => {
                     self.split = (arg == "1") != self.vfo_b;
@@ -1001,7 +1326,9 @@ impl<P: Read + Write> YaesuLink<P> {
                 }
                 "IS" => {
                     if let Ok(v) = arg.trim().parse::<i64>() {
-                        let shift = ((v - self.centre()) as f64 / 20.0).round() as i64 * 20;
+                        // (9999 is the K3's way to say "centre it", not a frequency)
+                        let shift = if v == 9999 { 0 } else { v - self.centre() };
+                        let shift = (shift as f64 / 20.0).round() as i64 * 20;
                         let shift = shift.clamp(-1200, 1200);
                         // (the FT-891's second digit turns the shift on)
                         let sw = on(self.model == Model::Ft891 && shift != 0);
@@ -1032,8 +1359,12 @@ impl<P: Read + Write> YaesuLink<P> {
                         }
                         return;
                     }
+                    let name = self.vfo_name(name);
                     if name == "FA" {
                         self.fa = hz;
+                        if self.going.is_some_and(|(b, _)| Self::band_code(hz) == Some(b)) {
+                            self.going = None; // arrived
+                        }
                     } else {
                         self.fb = hz;
                     }
@@ -1045,10 +1376,14 @@ impl<P: Read + Write> YaesuLink<P> {
                 if let (Some(side), Some(m)) = (ch.next(), ch.next()) {
                     if side == '0' {
                         self.got_mode = Some(m);
+                        if std::mem::take(&mut self.raw_mode) {
+                            self.say(&format!("XM{};", m));
+                        }
                     }
                     if self.vfos.is_some() {
                         return; // maybe still the old one
                     }
+                    let m = self.true_mode(m, if side == '0' { self.fa } else { self.fb });
                     if side == '0' {
                         self.mode = m;
                         if self.tune != Tune::Off {
@@ -1063,9 +1398,32 @@ impl<P: Read + Write> YaesuLink<P> {
                     }
                 }
             }
+            "AC" => {
+                if let Some(c) = arg.chars().nth(2) {
+                    self.say(&format!("XA{};", if c == '0' { '0' } else { '1' }));
+                }
+            }
+            // Memory channel, frequency, clarifier, and whether it is on in receive and transmit
+            "IF" if arg.len() >= 20 => {
+                let c = &arg[17..19];
+                let fa = self.fa;
+                self.say(&format!("IF{:011}     +0000{} 0000000001 ;", fa, c));
+            }
             "VS" => {
-                self.vfo_b = flag(arg) == '1';
-                self.say(&format!("FR{};", flag(arg)));
+                let vs = flag(arg) == '1';
+                if let Some(v) = &mut self.vfos {
+                    if v.asked.is_some() {
+                        v.vs = Some(vs);
+                    }
+                } else if vs == self.vs {
+                    self.vs_set = None;
+                } else if self.vs_set.is_none_or(|t| t.elapsed() >= VFO_SETTLED) {
+                    // Its own A/B button
+                    self.vs_set = None;
+                    self.vs = vs;
+                    self.vfo_change(true);
+                }
+                self.say(if self.vfo_b { "FR1;" } else { "FR0;" });
             }
             "ST" => {
                 self.split = flag(arg) == '1';
@@ -1074,6 +1432,15 @@ impl<P: Read + Write> YaesuLink<P> {
             "TX" => {
                 let tx = flag(arg);
                 self.got_tx = Some(tx == '1');
+                if let (Some(l), Some(c)) = (&mut self.let_go, arg.chars().next()) {
+                    l.said = Some(c);
+                }
+                if let (Some(k), Some(c)) = (&mut self.key, arg.chars().next()) {
+                    k.said = Some(c);
+                    if c == '1' && !std::mem::replace(&mut k.taken, true) {
+                        crate::comms::ptt_log(&format!("CAT holds the radio after {} ms, TX1 sent {}x", k.since.elapsed().as_millis(), k.again + 1));
+                    }
+                }
                 if let Cw::Play { until, .. } = self.cw {
                     // Break-in drops to receive between words: still sending
                     if Instant::now() < until {
@@ -1087,6 +1454,7 @@ impl<P: Read + Write> YaesuLink<P> {
                     Tune::Set { .. } if self.tune_mode != '3' => self.say("TQ1;"),
                     Tune::On { checked: false, .. } => self.say("TQ1;"),
                     // Unkeyed at the radio: put things back
+                    Tune::On { checked: true, since } if tx == '0' && self.tune_hold && since.elapsed() < Duration::from_millis(300) => {}
                     Tune::On { checked: true, .. } if tx == '0' => {
                         self.say("TQ0;");
                         self.tune = Tune::Restore { next: Instant::now(), tries: 0 };
@@ -1129,6 +1497,19 @@ impl<P: Read + Write> YaesuLink<P> {
             }
             // For the app: 0 the mic, 1 what programs use, 2 a jack they do not
             "EX" => {
+                let side = ['1', '3', '8'].iter().filter_map(|&m| Self::side_menu(m));
+                let side = side.filter_map(|(i, n, ..)| Some((i, arg.strip_prefix(n)?))).next();
+                if let (Model::Ft891, Some((i, v))) = (self.model, side) {
+                    self.bfo[i] = v.chars().next().filter(|v| matches!(v, '0'..='2')).or(self.bfo[i]);
+                    let m = self.true_mode(self.mode, self.fa);
+                    if m != self.mode && self.vfos.is_none() && self.tune == Tune::Off {
+                        self.mode = m;
+                        if let Some(k) = k3_mode(m) {
+                            self.say(&format!("MD{};", k));
+                        }
+                    }
+                    return;
+                }
                 let menu = self.sound_menu().and_then(|m| arg.strip_prefix(&m[2..]));
                 match (self.model, menu) {
                     (_, Some("0")) => self.say("XS0;"),
@@ -1140,7 +1521,8 @@ impl<P: Read + Write> YaesuLink<P> {
             "NA" => self.narrow = flag(&arg[1..]) == '1',
             // VFO B: memory channel, frequency, clarifier (5) and its two switches, then mode
             "OI" => {
-                if let (Some(k), None) = (arg.chars().nth(19).and_then(k3_mode), &self.vfos) {
+                let m = arg.chars().nth(19).map(|m| self.true_mode(m, self.fb));
+                if let (Some(k), None) = (m.and_then(k3_mode), &self.vfos) {
                     self.mode_b = Some(k);
                     self.say(&format!("MD${};", k));
                 }
@@ -1190,6 +1572,12 @@ impl<P: Read + Write> YaesuLink<P> {
                 self.out.push_back(f);
                 self.out.push_back(b';');
             }
+            "CO" if arg.starts_with("02") && arg.len() > 2 => {
+                self.apf = arg.ends_with('1');
+                // The K3's icon answer: five bytes of flags, APF is bit 5 of the third
+                let c = 0x80 | (self.apf as u8) << 5;
+                self.out.extend([b'I', b'C', 0x80, 0x80, c, 0x80, 0x80, b';']);
+            }
             "LK" => {
                 let f = flag(arg);
                 self.say(&format!("LK{};LK${};", f, f));
@@ -1234,7 +1622,7 @@ fn is_question(cmd: &str) -> bool {
         cmd,
         "FA" | "FB" | "MD0" | "MD1" | "VS" | "ST" | "TX" | "SM0" | "RM5" | "RM6" | "SH0" | "IS0" | "KP"
             | "PC" | "BI" | "KM5" | "NB0" | "NR0" | "BC0" | "GT0" | "PA0" | "RA0" | "VX" | "LK" | "KS" | "NA0"
-            | "OI" | "KR" | "EX1105" | "EX0809" | "EX0901" | "EX0605" | "EX010114" | "EX010414" | "EX010313" | "EX010214"
+            | "OI" | "IF" | "AC" | "KR" | "EX1105" | "CO02" | "EX1107" | "EX0707" | "EX0812" | "EX0809" | "EX0901" | "EX0605" | "EX010114" | "EX010414" | "EX010313" | "EX010214"
     )
 }
 
@@ -1243,6 +1631,10 @@ impl<P: Read + Write> Read for YaesuLink<P> {
         let step = self.tune_step();
         self.send(&step)?;
         let step = self.cw_step();
+        self.send(&step)?;
+        let step = self.let_go_step();
+        self.send(&step)?;
+        let step = self.key_step();
         self.send(&step)?;
         let step = self.front_end_step();
         self.send(&step)?;
@@ -1477,6 +1869,118 @@ mod tests {
         }
     }
 
+    /// A radio (FT-710) that swaps by turning its sides over: FA and FB stay as they are
+    #[derive(Clone)]
+    struct Sides {
+        fa: i64,
+        fb: i64,
+        vs: char,
+        main: char,
+        sub: char,
+    }
+
+    impl Sides {
+        fn turn(&mut self) {
+            self.vs = if self.vs == '0' { '1' } else { '0' };
+            std::mem::swap(&mut self.main, &mut self.sub);
+        }
+        /// Run for `ms`, polled as the app does it; what the app was told
+        fn run(&mut self, l: &mut YaesuLink<Fake>, ms: u64, lag: u64) -> Vec<String> {
+            let (start, mut told, mut polls, mut due) = (Instant::now(), String::new(), 0, None);
+            while start.elapsed() < Duration::from_millis(ms) {
+                if start.elapsed().as_millis() / 100 >= polls {
+                    polls += 1;
+                    l.write_all(b"FA;FB;MD;MD$;FR;").unwrap();
+                }
+                if due.is_some_and(|t| Instant::now() >= t) {
+                    due = None;
+                    self.turn();
+                }
+                for c in std::mem::take(&mut l.port.sent).split(';') {
+                    let r = match (c, c.len()) {
+                        ("FA", _) => format!("FA{:09};", self.fa),
+                        ("FB", _) => format!("FB{:09};", self.fb),
+                        ("VS", _) => format!("VS{};", self.vs),
+                        ("MD0", _) => format!("MD0{};", self.main),
+                        ("MD1", _) => format!("MD1{};", self.sub),
+                        ("SV", _) => {
+                            due = Some(Instant::now() + Duration::from_millis(lag));
+                            continue;
+                        }
+                        (_, 11) if c.starts_with("FA") => {
+                            self.fa = c[2..].parse().unwrap();
+                            continue;
+                        }
+                        (_, 11) if c.starts_with("FB") => {
+                            self.fb = c[2..].parse().unwrap();
+                            continue;
+                        }
+                        (_, 4) if c.starts_with("MD1") => {
+                            self.sub = c.chars().nth(3).unwrap();
+                            continue;
+                        }
+                        ("", _) => continue,
+                        _ => panic!("sent {}", c),
+                    };
+                    l.port.reply.extend(r.bytes());
+                }
+                told += &heard(l, "");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            told.split(';').filter(|s| !s.is_empty()).map(String::from).collect()
+        }
+    }
+
+    #[test]
+    fn ft710_turns_its_sides_over() {
+        let last = |told: &[String], p: &str| {
+            let is = |s: &&String| s.starts_with(p) && s[p.len()..].bytes().all(|b| b.is_ascii_digit());
+            told.iter().filter(is).next_back().unwrap()[p.len()..].parse::<i64>().unwrap()
+        };
+        let (x, y) = (14_074_000, 7_030_000);
+        let mut l = link();
+        let mut r = Sides { fa: x, fb: y, vs: '0', main: '2', sub: '3' };
+        let told = r.run(&mut l, 300, 0);
+        assert_eq!((last(&told, "FA"), last(&told, "FB")), (x, y));
+        // A/B here, again and again: told at once, and never the old state after it
+        for (i, lag) in [0u64, 300, 300, 0].into_iter().enumerate() {
+            let (a, b, ma, mb) = if i % 2 == 0 { (y, x, "MD3", "MD$2") } else { (x, y, "MD2", "MD$3") };
+            l.write_all(b"SWT11;FA;FB;").unwrap();
+            let told = r.run(&mut l, 1300, lag);
+            for s in &told {
+                let want = [format!("FA{:011}", a), format!("FB{:011}", b), ma.into(), mb.into(), "FR0".into()];
+                assert!(s.starts_with("BN") || want.contains(s), "{} {}: {:?}", i, lag, told);
+            }
+            assert_eq!((last(&told, "FA"), last(&told, "FB")), (a, b));
+        }
+        // Tuning straight after A/B goes to the one now in use
+        l.write_all(b"SWT11;").unwrap();
+        l.write_all(b"FA00007040000;FA;").unwrap();
+        let told = r.run(&mut l, 1500, 0);
+        assert_eq!((r.fa, r.fb), (x, 7_040_000));
+        assert_eq!((last(&told, "FA"), last(&told, "FB")), (7_040_000, x));
+        // The radio's own button
+        r.turn();
+        let told = r.run(&mut l, 1500, 0);
+        assert_eq!((last(&told, "FA"), last(&told, "FB"), last(&told, "MD")), (x, 7_040_000, 2));
+        r.turn();
+        let told = r.run(&mut l, 1500, 0);
+        assert_eq!((last(&told, "FA"), last(&told, "FB"), last(&told, "MD")), (7_040_000, x, 3));
+        // A>B: the one in use onto the other
+        l.write_all(b"SWT13;").unwrap();
+        let told = r.run(&mut l, 1300, 0);
+        assert_eq!((r.fa, r.fb, r.main, r.sub), (7_040_000, 7_040_000, '3', '3'));
+        assert_eq!(last(&told, "FB"), 7_040_000);
+        // The wheel on each card
+        assert_eq!(sent(&mut l, "UP3;"), "FB007040050;");
+        assert_eq!(sent(&mut l, "DNB3;"), "FA007039950;");
+        // Started with the sides turned already
+        let mut l = link();
+        let mut r = Sides { fa: x, fb: y, vs: '1', main: '3', sub: '2' };
+        let told = r.run(&mut l, 1500, 0);
+        assert_eq!((last(&told, "FA"), last(&told, "FB")), (y, x));
+    }
+
     #[test]
     fn vfo_button_the_radio_did_not_follow() {
         // (locked, say) The app goes back to what the radio has
@@ -1499,6 +2003,7 @@ mod tests {
         assert_eq!(sent(&mut l, "BW;"), "NA0;SH0;");
         assert_eq!(heard(&mut l, "MD02;NA00;SH0114;IS01+0200;"), "MD2;BW0240;IS 1700;");
         assert_eq!(sent(&mut l, "BW0270;BW0150;IS 1500;IS 1400;"), "NA00;SH0117;NA01;SH0107;IS00+0000;IS01-0100;");
+        assert_eq!(sent(&mut l, "IS 9999;"), "IS00+0000;");
         assert_eq!(heard(&mut l, "NA01;SH0014;IS00+0200;"), "BW0150;IS 1500;");
         // As in Yaesu's older CAT book, without that digit
         assert_eq!(heard(&mut l, "SH014;IS0-0200;"), "BW0240;IS 1300;");
@@ -1571,6 +2076,159 @@ mod tests {
     }
 
     #[test]
+    fn ft891_sideband_is_its_menu() {
+        let mut l = link_891();
+        assert_eq!(heard(&mut l, "FA007200000;FB014200000;EX11072;MD02;"), "FA00007200000;FB00014200000;MD1;MD1;");
+        assert_eq!(heard(&mut l, "OI000014200000+00000010000;"), "MD$2;");
+        // What AUTO gives already needs no menu
+        assert_eq!(sent(&mut l, "MD1;MD;"), "MD01;MD0;EX1107;");
+        // USB on 40 m, and what the radio then says
+        assert_eq!(sent(&mut l, "MD2;MD;"), "EX11070;MD02;EX1107;MD0;EX1107;");
+        assert_eq!(heard(&mut l, "EX11070;MD01;EX11070;"), "MD2;");
+        // and back: AUTO, not LSB for all bands
+        assert_eq!(sent(&mut l, "MD1;"), "EX11072;MD01;EX1107;");
+        assert_eq!(heard(&mut l, "EX11072;MD02;"), "MD1;");
+        // The other sideband is for this band only
+        assert_eq!(sent(&mut l, "MD2;"), "EX11070;MD02;EX1107;");
+        assert_eq!(heard(&mut l, "EX11070;FA003800000;"), "FA00003800000;");
+        assert_eq!(sent(&mut l, "MD;"), "EX11072;MD0;EX1107;");
+        assert_eq!(heard(&mut l, "MD02;EX11072;"), "MD1;");
+        assert_eq!(sent(&mut l, "MD;"), "MD0;EX1107;");
+        // Band and sideband chosen together, the frequency still the old band's
+        assert_eq!(sent(&mut l, "BN05;MD2;"), "BS05;MD02;"); // USB on 20 m is AUTO
+        assert_eq!(heard(&mut l, "FA014200000;MD02;"), "FA00014200000;MD2;");
+        assert_eq!(sent(&mut l, "BN03;MD2;MD;"), "BS03;EX11070;MD02;EX1107;MD0;EX1107;");
+        assert_eq!(heard(&mut l, "FA007200000;MD02;EX11070;"), "FA00007200000;MD2;");
+        assert_eq!(sent(&mut l, "MD;"), "MD0;EX1107;");
+        // By the band buttons too: AUTO as soon as the radio is there
+        assert_eq!(sent(&mut l, "BN01;MD;"), "BS01;MD0;EX1107;");
+        heard(&mut l, "FA003800000;MD02;EX11070;");
+        assert_eq!(sent(&mut l, "MD;"), "EX11072;MD0;EX1107;");
+        heard(&mut l, "FA007200000;MD02;EX11072;");
+        // Set to LSB at the radio itself: shown, and left alone
+        let mut l = link_891();
+        assert_eq!(heard(&mut l, "FA014200000;MD02;EX11071;"), "FA00014200000;MD2;MD1;");
+        assert_eq!(sent(&mut l, "MD1;MD;"), "MD01;MD0;EX1107;");
+        // CW and DATA have their own menus, USB and LSB only
+        assert_eq!(heard(&mut l, "FA007030000;MD03;EX07070;"), "FA00007030000;MD3;");
+        assert_eq!(sent(&mut l, "MD3;MD;"), "MD03;MD0;EX0707;");
+        assert_eq!(sent(&mut l, "MD7;"), "EX07071;MD07;EX0707;");
+        assert_eq!(heard(&mut l, "MD03;EX07071;"), "MD7;");
+        assert_eq!(heard(&mut l, "FA014030000;"), "FA00014030000;");
+        assert_eq!(sent(&mut l, "MD;"), "MD0;EX0707;");
+        assert_eq!(sent(&mut l, "MD3;"), "EX07070;MD03;EX0707;");
+        assert_eq!(heard(&mut l, "MD07;EX07070;"), "MD3;");
+        assert_eq!(heard(&mut l, "MD0C;EX08121;"), "MD6;MD9;");
+        assert_eq!(sent(&mut l, "MD6;"), "EX08120;MD0C;EX0812;");
+        assert_eq!(heard(&mut l, "MD08;EX08120;"), "MD6;");
+        // AM has none, nor has the FT-710
+        assert_eq!(sent(&mut l, "MD5;MD;"), "MD05;MD0;");
+        assert_eq!(sent(&mut link(), "MD1;MD;"), "MD01;MD0;");
+    }
+
+    #[test]
+    fn apf_in_cw() {
+        for mut l in [link(), link_891()] {
+            heard(&mut l, "MD02;");
+            assert_eq!(sent(&mut l, "SWT20;IC;"), ""); // not in SSB
+            heard(&mut l, "MD03;");
+            assert_eq!(sent(&mut l, "SWT20;IC;"), "CO020001;CO02;");
+            assert_eq!(heard(&mut l, "CO020001;"), "IC\u{80}\u{80}\u{a0}\u{80}\u{80};");
+            assert_eq!(sent(&mut l, "SWT20;"), "CO020000;");
+            assert_eq!(heard(&mut l, "CO020000;"), "IC\u{80}\u{80}\u{80}\u{80}\u{80};");
+            // Turned on at the radio: the next click turns it off
+            heard(&mut l, "CO020001;");
+            assert_eq!(sent(&mut l, "SWT20;"), "CO020000;");
+        }
+    }
+
+    #[test]
+    fn ptt_by_cat_is_seen_through() {
+        // A radio that misses the first `deaf` TX1; `jack`: a SignaLink keys it meanwhile
+        let run = |l: &mut YaesuLink<Fake>, mut deaf: usize, jack: bool, ms: u64| {
+            let (mut cat, mut keyed, start) = (false, 0, Instant::now());
+            while start.elapsed() < Duration::from_millis(ms) {
+                for c in std::mem::take(&mut l.port.sent).split(';') {
+                    match c {
+                        "TX1" => {
+                            keyed += 1;
+                            cat |= deaf == 0;
+                            deaf = deaf.saturating_sub(1);
+                        }
+                        "TX0" => cat = false,
+                        "TX" => l.port.reply.extend(if cat { *b"TX1;" } else if jack { *b"TX2;" } else { *b"TX0;" }),
+                        _ => {}
+                    }
+                }
+                heard(l, "");
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            (cat, keyed)
+        };
+        for mut l in [link(), link_891()] {
+            // Taken at once: sent once
+            l.write_all(b"TX;").unwrap();
+            assert_eq!(run(&mut l, 0, true, 500), (true, 1));
+            // Back to receive at the radio itself: not keyed again
+            assert_eq!(run(&mut l, 9, false, 500), (false, 0));
+            l.write_all(b"RX;").unwrap();
+            assert_eq!(run(&mut l, 0, false, 300), (false, 0));
+            // Missed
+            l.write_all(b"TX;").unwrap();
+            assert_eq!(run(&mut l, 2, false, 900), (true, 3));
+            l.write_all(b"RX;").unwrap();
+            assert_eq!(run(&mut l, 0, false, 400), (false, 0));
+            // A SignaLink was first: left alone, and keyed by CAT the moment it lets go
+            l.write_all(b"TX;").unwrap();
+            assert_eq!(run(&mut l, 1, true, 700), (false, 1));
+            assert_eq!(run(&mut l, 0, false, 100), (true, 1));
+            l.write_all(b"RX;").unwrap();
+            assert_eq!(run(&mut l, 0, true, 400), (false, 0));
+        }
+    }
+
+    #[test]
+    fn a_missed_key_up_is_sent_again() {
+        // `cat`: keyed by CAT; the radio misses the first `deaf` TX0
+        let run = |l: &mut YaesuLink<Fake>, cat: &mut bool, mut deaf: usize, jack: bool, ms: u64| {
+            let (mut ups, start) = (0, Instant::now());
+            while start.elapsed() < Duration::from_millis(ms) {
+                for c in std::mem::take(&mut l.port.sent).split(';') {
+                    match c {
+                        "TX1" => *cat = true,
+                        "TX0" => {
+                            ups += 1;
+                            *cat &= deaf > 0;
+                            deaf = deaf.saturating_sub(1);
+                        }
+                        "TX" => l.port.reply.extend(if jack { *b"TX2;" } else if *cat { *b"TX1;" } else { *b"TX0;" }),
+                        _ => {}
+                    }
+                }
+                heard(l, "");
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            ups
+        };
+        for mut l in [link(), link_891()] {
+            let mut cat = false;
+            for (deaf, jack, want) in [(0, false, 1), (3, false, 4), (12, false, 13), (0, true, 1)] {
+                l.write_all(b"TX;").unwrap();
+                assert_eq!(run(&mut l, &mut cat, 0, false, 300), 0);
+                assert!(cat);
+                l.write_all(b"RX;").unwrap();
+                assert_eq!(run(&mut l, &mut cat, deaf, jack, 2500), want, "{deaf} {jack}");
+                assert!(!cat);
+            }
+            // Keyed again before that was settled: left alone
+            l.write_all(b"RX;").unwrap();
+            l.write_all(b"TX;").unwrap();
+            assert_eq!(run(&mut l, &mut cat, 0, false, 600), 1);
+            assert!(cat);
+        }
+    }
+
+    #[test]
     fn split_and_vfos() {
         let mut l = link();
         assert_eq!(sent(&mut l, "FR0;FT1;FR;FT;"), "VS0;ST1;VS;ST;");
@@ -1587,11 +2245,14 @@ mod tests {
         assert_eq!(heard(&mut l, "MD02;SH0013;"), "MD2;BW0240;"); // as on WR9R's radio
         assert_eq!(heard(&mut l, "MD02;SH0014;IS00+0000;"), "MD2;BW0245;IS 1500;");
         assert_eq!(sent(&mut l, "BW0270;IS 1700;"), "SH0017;IS00+0200;");
+        // A double click on the filter centres it
+        assert_eq!(sent(&mut l, "IS 9999;"), "IS00+0000;");
         assert_eq!(heard(&mut l, "SH0017;IS00-0300;"), "BW0270;IS 1200;");
         // A small step always moves to the next width, never sticks
         assert_eq!(sent(&mut l, "BW0275;"), "SH0018;");
         assert_eq!(sent(&mut l, "BW0275;"), "SH0017;");
         assert_eq!(heard(&mut l, "MD03;KP30;SH0010;IS00+0000;"), "MD3;CW60;BW0050;IS 0600;");
+        assert_eq!(sent(&mut l, "IS 9999;"), "IS00+0000;");
     }
 
     #[test]
