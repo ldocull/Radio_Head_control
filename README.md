@@ -1133,6 +1133,11 @@ right (next to **Deck**). The drop-down's title shows which feeds are on, e.g.
   spotter and the comment (park reference and name for POTA).
 - Spots younger than 2 minutes are solid; older ones are dark with coloured text. Spots
   older than the age limit (default 15 min) disappear.
+- **New countries**: a spot of a country that is not in your N3FJP log gets a **bright red** flag,
+  whichever feed it came from, and hovering over it says so. In the log line, **COUNTRY** turns
+  into a red **COUNTRY: NEW** for such a call. N3FJP's own log is asked, a question at a time, so
+  after a band change the flags may take a few seconds to turn red. It needs the N3FJP link, and
+  AC Log.
 - When two feeds spot the same call on the same band, only the newest flag is drawn.
 - The newest 100 spots are saved to `dx_spots.json` and restored on the next start,
   minus any that have aged out.
@@ -1151,6 +1156,8 @@ the settings window:
   **NA** if North America is not DX to you). **Apply the continent filter to** chooses
   which feeds it affects: by default N3FJP and the cluster but not POTA.
 - **Hide skimmer / RBN spots**: hides spots whose spotter ends in `-#`.
+- **Mark as needed**: Off, New country (the default), or a new country and also, in yellow, one
+  that is new on the band and mode, not confirmed, or not confirmed on the band and mode.
 - **Digital spots tune to**: USB (external modem, the default) or DATA (the K3's own data
   modes).
 - **Keep spots for**: the age limit.

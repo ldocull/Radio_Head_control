@@ -294,6 +294,9 @@ pub struct AppConfig {
     pub spot_continent_filter_feeds: [bool; 3],
     #[serde(default)]
     pub spot_hide_skimmers: bool,
+    // Which countries are marked as needed, by N3FJP's log (needed::ALERTS; 0: off)
+    #[serde(default = "default_needed_alert")]
+    pub needed_alert: u8,
     // Clicking a digital-mode spot (FT8, RTTY, ...) puts the K3 in USB, for an external
     // modem / sound card, instead of the K3's DATA mode.
     #[serde(default = "default_true")]
@@ -677,6 +680,10 @@ fn default_iq_span() -> i64 {
     10_000
 }
 
+fn default_needed_alert() -> u8 {
+    1
+}
+
 fn default_spot_age_min() -> u32 {
     15
 }
@@ -798,6 +805,7 @@ impl Default for AppConfig {
             spot_hidden_continents: Vec::new(),
             spot_continent_filter_feeds: default_cont_filter_feeds(),
             spot_hide_skimmers: false,
+            needed_alert: default_needed_alert(),
             spot_digital_usb: true,
             lightning_enabled: false,
             lightning_grid: String::new(),

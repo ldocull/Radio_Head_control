@@ -16,6 +16,7 @@
 //! (any older than the age limit by then are dropped).
 
 use crate::dxcc::{self, Continent};
+use crate::needed::Mark;
 use crate::rigctl::band_of_hz;
 use eframe::egui;
 use serde::{Deserialize, Serialize};
@@ -101,6 +102,8 @@ pub struct Spot {
     pub comment: String,
     /// Continent of the spotted call (None: maritime mobile or not recognised).
     pub continent: Option<Continent>,
+    /// N3FJP relayed it as "New!" (by the alert chosen in N3FJP)
+    pub n3_new: bool,
 }
 
 impl Spot {
@@ -118,6 +121,7 @@ impl Spot {
             spotter: String::new(),
             comment: String::new(),
             continent,
+            n3_new: false,
         }
     }
 
@@ -355,6 +359,7 @@ pub fn parse_spot(record: &str) -> Option<Spot> {
     spot.country = text("COUNTRY");
     spot.spotter = text("SPOTTER");
     spot.comment = text("COMMENT");
+    spot.n3_new = text("MULT").to_ascii_uppercase().contains("NEW");
     Some(spot)
 }
 
@@ -391,6 +396,22 @@ pub struct SpotFlag {
     pub spot: Spot,
 }
 
+/// What is known of a spot's country
+#[derive(Clone, Default)]
+pub struct Country {
+    pub name: String,
+    pub mark: Option<Mark>,
+    pub note: &'static str,
+}
+
+/// The colours of a needed country's flag: fill, text
+pub fn mark_colors(m: Mark) -> (egui::Color32, egui::Color32) {
+    match m {
+        Mark::New => (egui::Color32::from_rgb(214, 16, 28), egui::Color32::WHITE),
+        Mark::Needed => (egui::Color32::from_rgb(255, 238, 0), egui::Color32::BLACK),
+    }
+}
+
 /// Draw a flag for every spot inside the displayed span and return the one under the pointer.
 ///
 /// `half_span_hz` is the same value main.rs keeps in `span_hz` (half the displayed width:
@@ -403,6 +424,7 @@ pub fn draw_spots(
     half_span_hz: i64,
     spots: &[Spot],
     pointer: Option<egui::Pos2>,
+    country_of: &dyn Fn(&Spot) -> Country,
 ) -> Option<SpotFlag> {
     if half_span_hz <= 0 || spots.is_empty() {
         return None;
@@ -421,9 +443,12 @@ pub fn draw_spots(
 
     let font = egui::FontId::proportional(12.0);
     let mut row_right = [f32::NEG_INFINITY; FLAG_ROWS];
-    let mut hovered: Option<SpotFlag> = None;
+    let mut hovered: Option<(SpotFlag, Country)> = None;
+    // Needed countries are drawn after the others, so that they stay readable in a crowd
+    let mut last = Vec::new();
 
     for (x, spot) in visible {
+        let country = country_of(spot);
         // Fresh spots: solid flag in the feed's colour. Older: dark flag, coloured text.
         let fresh = spot.received.elapsed() < Duration::from_secs(FRESH_SECS);
         let c = spot.source.color();
@@ -439,6 +464,12 @@ pub fn draw_spots(
                 c,
                 egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 90),
             )
+        };
+
+        // A needed country stands out, fresh or not
+        let (fill, text_col, pole_col) = match country.mark {
+            Some(m) => (mark_colors(m).0, mark_colors(m).1, mark_colors(m).0),
+            None => (fill, text_col, pole_col),
         };
 
         let galley = painter.layout_no_wrap(spot.call.clone(), font.clone(), text_col);
@@ -461,6 +492,11 @@ pub fn draw_spots(
         let top = rect.top() + rect.height() * FLAG_TOP_FRAC + row as f32 * FLAG_ROW_H;
         let flag = egui::Rect::from_min_size(egui::pos2(left, top), egui::vec2(w, h));
 
+        last.push((x, top, flag, galley, fill, text_col, pole_col, spot, country));
+    }
+    last.sort_by_key(|f| f.8.mark.is_some());
+
+    for (x, top, flag, galley, fill, text_col, pole_col, spot, country) in last {
         // Pole: solid under the flag, faint the rest of the way down
         painter.line_segment(
             [egui::pos2(x, top), egui::pos2(x, rect.bottom())],
@@ -470,15 +506,12 @@ pub fn draw_spots(
         painter.galley(flag.min + egui::vec2(4.0, 1.0), galley, text_col);
 
         if pointer.is_some_and(|p| flag.contains(p)) {
-            hovered = Some(SpotFlag {
-                rect: flag,
-                spot: spot.clone(),
-            });
+            hovered = Some((SpotFlag { rect: flag, spot: spot.clone() }, country));
         }
     }
 
     // Details for the hovered flag, drawn last so they sit on top
-    if let Some(h) = &hovered {
+    if let Some((h, country)) = &hovered {
         let s = &h.spot;
         let mut text = format!("{}  {}", s.call, crate::widgets::format_freq(s.freq_hz));
         if !s.time.is_empty() {
@@ -487,11 +520,15 @@ pub fn draw_spots(
         if !s.mode.is_empty() {
             text.push_str(&format!("  {}", s.mode));
         }
-        if !s.country.is_empty() {
-            text.push_str(&format!("  {}", s.country));
+        let name = if s.country.is_empty() { &country.name } else { &s.country };
+        if !name.is_empty() {
+            text.push_str(&format!("  {}", name));
         }
         if let Some(c) = s.continent {
             text.push_str(&format!("  {}", c.code()));
+        }
+        if !country.note.is_empty() {
+            text.push_str(&format!("\n{}", country.note));
         }
         text.push_str(&format!("\n{}", s.source.label()));
         if !s.spotter.is_empty() {
@@ -526,7 +563,7 @@ pub fn draw_spots(
         painter.galley(min + egui::vec2(6.0, 3.0), galley, egui::Color32::WHITE);
     }
 
-    hovered
+    hovered.map(|h| h.0)
 }
 
 #[cfg(test)]
