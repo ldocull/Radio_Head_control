@@ -220,6 +220,10 @@ impl N3fjpLink {
             .filter(|c| c.is_ascii_alphanumeric())
             .collect::<String>()
             .to_uppercase();
+        // N3FJP's lookup adds to what is in Comments, so the last call's go first
+        if self.field("TXTENTRYCALL").is_some_and(|(now, _)| is_another(&now, &call)) {
+            self.update_field("TXTENTRYCOMMENTS", "");
+        }
         let mut q = self.outbox.lock().unwrap();
         q.push_back(format!(
             "<CMD><UPDATE><CONTROL>TXTENTRYCALL</CONTROL><VALUE>{}</VALUE></CMD>\r\n",
@@ -648,6 +652,13 @@ fn next_message(buf: &mut String) -> Option<String> {
     Some(msg)
 }
 
+/// N3FJP's Call box holds `now` and `call` is to take its place: is that another contact? (Not
+/// with an empty box: N3FJP can carry comments forward from the contact just logged)
+fn is_another(now: &str, call: &str) -> bool {
+    let now = now.trim();
+    !now.is_empty() && !now.eq_ignore_ascii_case(call)
+}
+
 /// Value of `<NAME>value</NAME>` inside a message.
 fn tag<'a>(msg: &'a str, name: &str) -> Option<&'a str> {
     let open = format!("<{}>", name);
@@ -845,6 +856,13 @@ pub fn k3_data_submode(name: &str) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comments_go_with_another_call() {
+        assert!(super::is_another("W1AW", "WR9R"));
+        assert!(!super::is_another("w1aw ", "W1AW"));
+        assert!(!super::is_another("", "W1AW"));
+    }
 
     #[test]
     fn splits_messages_including_partial_and_junk() {

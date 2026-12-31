@@ -1089,7 +1089,8 @@ as N3FJP's rig interface.
     it is; it comes back with the next call. Clicks elsewhere pass through it to the spectrum.
   - **COMMENTS** has a second row of its own, as long as the line above it. It is N3FJP's
     Comments box: what you type goes there and is logged with the contact, and what N3FJP puts
-    there shows here (several lines as one). Tab reaches it after POWER.
+    there shows here (several lines as one). A spot or decoded call
+    clicked in place of another call empties it first. Tab reaches it after POWER.
   - **Tab** moves to the next box and **Shift+Tab** to the previous one, wrapping round
     at either end (Windows keeps Alt+Tab for switching programs). COUNTRY is filled by
     N3FJP and is skipped.

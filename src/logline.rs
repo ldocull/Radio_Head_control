@@ -489,8 +489,12 @@ impl LogLine {
 
             // N3FJP's lookup for the call: bearing, distance, continent
             ui.add_space(8.0);
-            ui.allocate_ui(egui::vec2(lookup_w, 0.0), |ui| {
+            // (two lines, given their height beforehand so that they stand level with the boxes
+            // and clear of the row below)
+            let two = 2.0 * ui.fonts(|f| f.row_height(&egui::FontId::proportional(body)));
+            ui.allocate_ui(egui::vec2(lookup_w, two), |ui| {
             ui.set_width(lookup_w);
+            ui.spacing_mut().item_spacing.y = 0.0;
             if !call.is_empty() {
                 let lookup = n3.lookup().filter(|l| l.call == call);
                 let cont = lookup
