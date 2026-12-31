@@ -5389,7 +5389,7 @@ impl ElecraftP3App {
                                 .checkbox(&mut self.config.log_line_shown, "Show log line")
                                 .on_hover_text(
                                     "N3FJP's entry boxes (call, RST, exchange, name, state, county, \
-                                     country, mode, power) under the panadapter / meters, with the \
+                                     country, mode, power, comments) under the panadapter / meters, with the \
                                      call's bearing, distance and continent. Tab / Shift+Tab move \
                                      between boxes, Enter logs, Esc clears.",
                                 )
@@ -6318,7 +6318,17 @@ impl ElecraftP3App {
     /// A call clicked in decoded CW: into N3FJP's call field and so into the log line
     fn log_call(&mut self, call: &str) {
         let mode = self.vfo_band_mode(TuneTarget::A).1.filter(|m| *m == 7).or(Some(3));
-        self.n3fjp.send_call(call, "CW", mode);
+        self.pick_call(call, "CW", mode);
+    }
+
+    /// A spot's or decoded call: a clean entry (unless it is that call's already), then the call,
+    /// which N3FJP looks up
+    fn pick_call(&mut self, call: &str, mode: &str, k3_mode: Option<u8>) {
+        if self.n3fjp.clear_for(call) {
+            self.log_line.reset();
+            self.serial_unsend();
+        }
+        self.n3fjp.send_call(call, mode, k3_mode);
         self.cw_last_call = call.to_string();
     }
 
@@ -11180,8 +11190,7 @@ impl eframe::App for ElecraftP3App {
                 if let Some((spot, _)) = &spot_double {
                     self.tune_to_spot(spot);
                     let (mode, k3_mode, _) = self.spot_k3_mode(spot);
-                    self.n3fjp.send_call(&spot.call, &mode, k3_mode);
-                    self.cw_last_call = spot.call.clone();
+                    self.pick_call(&spot.call, &mode, k3_mode);
                 }
 
                 if response.hovered() {
