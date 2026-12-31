@@ -373,6 +373,22 @@ impl N3fjpLink {
         true
     }
 
+    /// A call was picked (a spot, a decoded call): unless it is the one in the Call box already,
+    /// clear the whole entry for it as Esc does. N3FJP only fills in what its lookup finds, so
+    /// the last station's name or country could stay. True if cleared.
+    pub fn clear_for(&self, call: &str) -> bool {
+        let same = self.field("TXTENTRYCALL").is_some_and(|(now, _)| now.trim().eq_ignore_ascii_case(call.trim()));
+        if same || !self.clear_qso() {
+            return false;
+        }
+        self.clear_lookup();
+        // What the boxes held is gone, whether or not N3FJP reports each one
+        let mut fields = self.n3.fields.lock().unwrap();
+        fields.clear();
+        fields.insert("TXTENTRYCALL".to_string(), (call.trim().to_ascii_uppercase(), Instant::now()));
+        true
+    }
+
     /// Clear N3FJP's entry fields without logging, as if Esc were pressed there.
     pub fn clear_qso(&self) -> bool {
         if !self.is_connected() {
@@ -856,6 +872,26 @@ pub fn k3_data_submode(name: &str) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picked_call_gets_a_clean_entry() {
+        let n3 = super::N3fjpLink::new(Default::default());
+        assert!(!n3.clear_for("W1AW")); // not connected
+        n3.connected.store(true, std::sync::atomic::Ordering::SeqCst);
+        n3.update_field("TXTENTRYCALL", "W1AW");
+        n3.update_field("TXTENTRYNAMER", "Hiram");
+        n3.outbox.lock().unwrap().clear();
+        // The same one again: what was typed for it stays
+        assert!(!n3.clear_for("w1aw"));
+        assert_eq!(n3.field("TXTENTRYNAMER").unwrap().0, "Hiram");
+        assert!(n3.outbox.lock().unwrap().is_empty());
+        // Another one
+        assert!(n3.clear_for("WR9R"));
+        assert!(n3.field("TXTENTRYNAMER").is_none());
+        n3.send_call("WR9R", "CW", None);
+        let sent: Vec<String> = n3.outbox.lock().unwrap().iter().cloned().collect();
+        assert!(sent[0].contains("CLEAR") && sent[1].contains("WR9R") && sent[2].contains("CALLTAB"));
+    }
 
     #[test]
     fn comments_go_with_another_call() {
