@@ -5389,7 +5389,7 @@ impl ElecraftP3App {
                                 .checkbox(&mut self.config.log_line_shown, "Show log line")
                                 .on_hover_text(
                                     "N3FJP's entry boxes (call, RST, exchange, name, state, county, \
-                                     country, mode, power) under the panadapter / meters, with the \
+                                     country, mode, power, comments) under the panadapter / meters, with the \
                                      call's bearing, distance and continent. Tab / Shift+Tab move \
                                      between boxes, Enter logs, Esc clears.",
                                 )

@@ -1087,6 +1087,9 @@ as N3FJP's rig interface.
     spectrum: call, date, UTC time, band and mode. A call not in the log shows nothing. The frame goes when the CALL
     box empties (Esc, or after logging). The **X** in its corner closes it and leaves the log line as
     it is; it comes back with the next call. Clicks elsewhere pass through it to the spectrum.
+  - **COMMENTS** has a second row of its own, as long as the line above it. It is N3FJP's
+    Comments box: what you type goes there and is logged with the contact, and what N3FJP puts
+    there shows here (several lines as one). Tab reaches it after POWER.
   - **Tab** moves to the next box and **Shift+Tab** to the previous one, wrapping round
     at either end (Windows keeps Alt+Tab for switching programs). COUNTRY is filled by
     N3FJP and is skipped.
@@ -1096,7 +1099,7 @@ as N3FJP's rig interface.
     the rest of the window, to read from across the shack, and centred like the VFO row.
   - Each EXCH column's title is a drop-down that picks the N3FJP box it fills, which
     depends on the contest: Name, Serial Rcvd, Serial Sent, Section, Class, Check, SPC #,
-    Grid, Comments or Other 1–3. Name is the same N3FJP box as NAME, so an exchange such as
+    Grid or Other 1–3. Name is the same N3FJP box as NAME, so an exchange such as
     MST's (name and serial) can be typed in order: Name, Serial Rcvd, Serial Sent. They start as Serial Rcvd, Check and Section (e.g. for
     Sweepstakes). With a Serial Sent column, each CW message that sends `{NR}` puts the
     number it sent in that box (N3FJP's Serial No Sent).

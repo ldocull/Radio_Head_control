@@ -5,6 +5,8 @@
 //! leaving the Call box (Tab, Enter or a click) runs N3FJP's call lookup (CALLTAB), which
 //! fills in name, state, country and so on, and gives bearing, distance and continent.
 //!
+//! COMMENTS has a second row, as long as the line.
+//!
 //! Keys in the line: Tab / Shift+Tab move right / left and wrap around, Enter logs the QSO,
 //! Esc clears every box (here and in N3FJP).
 
@@ -13,7 +15,7 @@ use eframe::egui;
 use std::time::{Duration, Instant};
 
 /// Boxes N3FJP may use for the exchange (label, N3FJP control).
-pub const EXCH_BOXES: [(&str, &str); 12] = [
+pub const EXCH_BOXES: [(&str, &str); 11] = [
     // Also the NAME box: here so a contest exchange (e.g. MST: NAME, NR) reads in order
     ("Name", "TXTENTRYNAMER"),
     ("Serial Rcvd", "TXTENTRYSERIALNOR"),
@@ -24,7 +26,6 @@ pub const EXCH_BOXES: [(&str, &str); 12] = [
     ("Check", "TXTENTRYCHECK"),
     ("SPC #", "TXTENTRYSPCNUM"),
     ("Grid", "TXTENTRYGRID"),
-    ("Comments", "TXTENTRYCOMMENTS"),
     ("Other 1", "TXTENTRYOTHER1"),
     ("Other 2", "TXTENTRYOTHER2"),
     ("Other 3", "TXTENTRYOTHER3"),
@@ -43,7 +44,7 @@ struct Field {
     editable: bool,
 }
 
-const FIELDS: [Field; 12] = [
+const FIELDS: [Field; 13] = [
     Field { label: "CALL", control: "TXTENTRYCALL", width: 92.0, upper: true, editable: true },
     Field { label: "SENT", control: "TXTENTRYRSTS", width: 40.0, upper: true, editable: true },
     Field { label: "REC", control: "TXTENTRYRSTR", width: 40.0, upper: true, editable: true },
@@ -56,11 +57,14 @@ const FIELDS: [Field; 12] = [
     Field { label: "COUNTRY", control: "TXTENTRYCOUNTRYWORKED", width: 110.0, upper: false, editable: false },
     Field { label: "MODE", control: "TXTENTRYMODE", width: 46.0, upper: true, editable: true },
     Field { label: "POWER", control: "TXTENTRYPOWER", width: 46.0, upper: false, editable: true },
+    // A row of its own under the others, as long as they are together
+    Field { label: "COMMENTS", control: "TXTENTRYCOMMENTS", width: 0.0, upper: false, editable: true },
 ];
 /// Text and boxes, relative to egui's normal sizes (for readability across the room).
 const SCALE: f32 = 1.3;
 const CALL: usize = 0;
-const POWER: usize = N - 1;
+const COMMENTS: usize = N - 1;
+const POWER: usize = COMMENTS - 1;
 /// The first of the three exchange columns.
 const EXCH: usize = 3;
 const EXCH_N: usize = 3;
@@ -139,6 +143,25 @@ fn power_step(wish: &str, now: &str, auto: Option<&str>) -> Option<bool> {
 fn width_of(f: &Field, narrow: bool) -> f32 {
     let less = NARROW.iter().find(|n| narrow && n.0 == f.label);
     less.map_or(f.width, |n| n.1) * SCALE
+}
+
+/// N3FJP's Comments box can hold several lines (a callbook's address): shown as one
+fn one_line(v: &str) -> String {
+    v.split(['\r', '\n']).map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(", ")
+}
+
+/// An EXCH column on a box that is no longer offered (Comments, which has its own row now) goes
+/// to the first of the usual ones that is free
+fn known_boxes(exch: &mut [String; EXCH_N]) -> bool {
+    let mut changed = false;
+    for k in 0..EXCH_N {
+        if !EXCH_BOXES.iter().any(|(_, c)| *c == exch[k]) {
+            let free = DEFAULT_EXCH_BOXES.iter().find(|b| !exch.iter().any(|e| e == *b));
+            exch[k] = free.unwrap_or(&DEFAULT_EXCH_BOXES[k]).to_string();
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn field_id(i: usize) -> egui::Id {
@@ -243,6 +266,53 @@ impl LogLine {
         ev.cleared = true;
     }
 
+    /// One box to type in: writes to N3FJP, looks a call up, logs on Enter, clears on Esc
+    #[allow(clippy::too_many_arguments)]
+    fn edit_box(&mut self, ui: &mut egui::Ui, i: usize, width: f32, mono: f32, n3: &N3fjpLink, exch: &[String; EXCH_N], ev: &mut LineEvents) {
+        let f = &FIELDS[i];
+        let r = ui.add_enabled(
+            n3.is_connected(),
+            egui::TextEdit::singleline(&mut self.vals[i])
+                .id(field_id(i))
+                .desired_width(width)
+                .lock_focus(true)
+                .font(egui::FontId::monospace(mono)),
+        );
+        if r.changed() {
+            if f.upper {
+                self.vals[i] = self.vals[i].to_uppercase();
+            }
+            self.own_power |= i == POWER;
+            if i == CALL {
+                self.vals[i].retain(|c| c.is_ascii_alphanumeric() || c == '/');
+            }
+            let control = self.control(i, exch).to_string();
+            n3.update_field(&control, &self.vals[i]);
+            self.edited[i] = Some(Instant::now());
+            self.seen[i] = n3.field(&control).map(|(_, t)| t);
+        }
+        if r.lost_focus() {
+            let (enter, esc) = ui.input(|inp| {
+                (inp.key_pressed(egui::Key::Enter), inp.key_pressed(egui::Key::Escape))
+            });
+            if esc {
+                ev.took_key = true;
+                self.clear(n3, ev);
+            } else if enter {
+                ev.took_key = true;
+                self.enter(n3, ev);
+            } else if i == CALL {
+                // Left the Call box (Tab or a click): look the call up
+                let call = self.vals[CALL].trim().to_string();
+                if !call.is_empty() && call != self.tabbed_call {
+                    n3.call_tab();
+                    self.tabbed_call = call;
+                    self.tabbed_at = Some(Instant::now());
+                }
+            }
+        }
+    }
+
     /// Draw the line (centred) and handle its keys. `exch` are the N3FJP boxes the three
     /// EXCH columns fill.
     pub fn show(
@@ -252,7 +322,7 @@ impl LogLine {
         exch: &mut [String; EXCH_N],
         power: Option<String>,
     ) -> LineEvents {
-        let mut ev = LineEvents::default();
+        let mut ev = LineEvents { exch_changed: known_boxes(exch), ..Default::default() };
         let connected = n3.is_connected();
         if connected && !self.was_connected {
             self.reset();
@@ -286,7 +356,7 @@ impl LogLine {
                         // had its lookup run already
                         self.tabbed_call = v.trim().to_string();
                     }
-                    self.vals[i] = v;
+                    self.vals[i] = if i == COMMENTS { one_line(&v) } else { v };
                 }
             }
         }
@@ -331,7 +401,7 @@ impl LogLine {
         // Centred like the rows above it; wraps on a window too narrow for it
         let gap = 4.0 * SCALE;
         let line_w = |narrow: bool| {
-            FIELDS.iter().map(|f| width_of(f, narrow) + gap).sum::<f32>()
+            FIELDS[..COMMENTS].iter().map(|f| width_of(f, narrow) + gap).sum::<f32>()
                 + LOG_W + gap + 8.0 + if narrow { NARROW_LOOKUP_W } else { LOOKUP_W }
         };
         let narrow = ui.available_width() < line_w(false);
@@ -345,7 +415,7 @@ impl LogLine {
             w.inactive.bg_stroke = egui::Stroke::new(1.0_f32, edge);
             w.inactive.fg_stroke.color = label;
             ui.add_space(pad);
-            for i in 0..N {
+            for i in 0..COMMENTS {
                 let f = &FIELDS[i];
                 let width = width_of(f, narrow);
                 ui.vertical(|ui| {
@@ -401,47 +471,7 @@ impl LogLine {
                         return;
                     }
 
-                    let r = ui.add_enabled(
-                        connected,
-                        egui::TextEdit::singleline(&mut self.vals[i])
-                            .id(field_id(i))
-                            .desired_width(width)
-                            .lock_focus(true)
-                            .font(egui::FontId::monospace(mono)),
-                    );
-                    if r.changed() {
-                        if f.upper {
-                            self.vals[i] = self.vals[i].to_uppercase();
-                        }
-                        self.own_power |= i == POWER;
-                        if i == CALL {
-                            self.vals[i].retain(|c| c.is_ascii_alphanumeric() || c == '/');
-                        }
-                        let control = self.control(i, exch).to_string();
-                        n3.update_field(&control, &self.vals[i]);
-                        self.edited[i] = Some(Instant::now());
-                        self.seen[i] = n3.field(&control).map(|(_, t)| t);
-                    }
-                    if r.lost_focus() {
-                        let (enter, esc) = ui.input(|inp| {
-                            (inp.key_pressed(egui::Key::Enter), inp.key_pressed(egui::Key::Escape))
-                        });
-                        if esc {
-                            ev.took_key = true;
-                            self.clear(n3, &mut ev);
-                        } else if enter {
-                            ev.took_key = true;
-                            self.enter(n3, &mut ev);
-                        } else if i == CALL {
-                            // Left the Call box (Tab or a click): look the call up
-                            let call = self.vals[CALL].trim().to_string();
-                            if !call.is_empty() && call != self.tabbed_call {
-                                n3.call_tab();
-                                self.tabbed_call = call;
-                                self.tabbed_at = Some(Instant::now());
-                            }
-                        }
-                    }
+                    self.edit_box(ui, i, width, mono, n3, exch, &mut ev);
                 });
             }
 
@@ -507,12 +537,36 @@ impl LogLine {
             }
             });
         });
+        // Comments, a second row from CALL to the end of the line
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, edge);
+            let left = ui.cursor().left();
+            ui.add_space(pad);
+            ui.label(egui::RichText::new(FIELDS[COMMENTS].label).size(small).color(label));
+            let used = ui.cursor().left() - left - pad;
+            let width = (line_w.min(ui.available_width() + used) - used - 8.0).max(100.0);
+            self.edit_box(ui, COMMENTS, width, mono, n3, exch, &mut ev);
+        });
         ev
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn comments() {
+        use super::*;
+        assert_eq!((FIELDS[POWER].label, FIELDS[COMMENTS].label), ("POWER", "COMMENTS"));
+        assert_eq!(one_line("123 Main St\r\nTown, IN \r\n"), "123 Main St, Town, IN");
+        assert_eq!(one_line("new K3, 100 W "), "new K3, 100 W");
+        // A column that was on Comments
+        let mut e = ["TXTENTRYSERIALNOR", "TXTENTRYCOMMENTS", "TXTENTRYCHECK"].map(String::from);
+        assert!(known_boxes(&mut e));
+        assert_eq!(e, ["TXTENTRYSERIALNOR", "TXTENTRYSECTION", "TXTENTRYCHECK"]);
+        assert!(!known_boxes(&mut e));
+    }
+
     #[test]
     fn power_is_filled_in_unless_by_hand() {
         // Empty, or what N3FJP had there before this contact: ours goes in
