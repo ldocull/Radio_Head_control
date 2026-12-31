@@ -64,6 +64,49 @@ fn no_zones(lo: i64, hi: i64) -> Vec<(i64, i64)> {
     v
 }
 
+/// What to say on 60 m about transmitting with the dial at `hz` in this mode (the K3's number),
+/// by where the signal lies: 1.5 kHz above the dial in USB, and 2.8 kHz wide in SSB
+fn sixty_note(hz: i64, mode: Option<u8>) -> Option<(i64, &'static str)> {
+    if !(SIXTY.0..SIXTY.1).contains(&hz) {
+        return None;
+    }
+    let (at, half) = match mode {
+        Some(1) => (hz - 1500, 1400),
+        Some(2) => (hz + 1500, 1400),
+        // (digital signals are narrower, and may be anywhere in the passband)
+        Some(6) => (hz + 1500, 0),
+        Some(9) => (hz - 1500, 0),
+        _ => (hz, 0),
+    };
+    // (100 Hz over is let pass: nobody's channel is that exact)
+    let inside = |b: &&(i64, i64)| b.0 - 100 <= at - half && at + half <= b.1 + 100;
+    let text = match BANDS.iter().find(inside) {
+        Some((lo, hi)) if hi - lo > 10_000 => "9W ERP MAX",
+        Some(_) => "100W ERP MAX",
+        None => "OUT OF BAND",
+    };
+    Some((at, text))
+}
+
+/// 60 m: the power limit, large and red where the radio would transmit
+pub fn draw_sixty(painter: &egui::Painter, rect: egui::Rect, center_hz: i64, half_span_hz: i64, tx_hz: i64, tx_mode: Option<u8>) {
+    let Some((at, text)) = sixty_note(tx_hz, tx_mode) else { return };
+    if half_span_hz <= 0 || (at - center_hz).abs() > half_span_hz {
+        return;
+    }
+    let x = rect.center().x + ((at - center_hz) as f32 / (2 * half_span_hz) as f32) * rect.width();
+    let galley = painter.layout_no_wrap(text.into(), egui::FontId::proportional(22.0), RED);
+    // Under the spot flags
+    let y = rect.top() + (rect.height() * 0.3).clamp(100.0, 150.0);
+    let left = (x - galley.size().x / 2.0).clamp(rect.left() + 8.0, (rect.right() - galley.size().x - 8.0).max(rect.left() + 8.0));
+    let at = egui::pos2(left, y);
+    let back = egui::Rect::from_min_size(at, galley.size()).expand2(egui::vec2(8.0, 3.0));
+    painter.rect(back, 4.0, egui::Color32::from_black_alpha(215), egui::Stroke::new(1.5_f32, RED));
+    // (twice, a hair apart: bold)
+    painter.galley(at + egui::vec2(0.7, 0.0), galley.clone(), RED);
+    painter.galley(at, galley, RED);
+}
+
 pub fn draw(painter: &egui::Painter, rect: egui::Rect, center_hz: i64, half_span_hz: i64) {
     if half_span_hz <= 0 {
         return;
@@ -115,6 +158,18 @@ mod tests {
         assert_eq!(no_zones(5_360_000, 5_375_000), [(5_366_500, 5_371_600), (5_374_400, 5_375_000)]);
         assert_eq!(no_zones(5_325_000, 5_420_000).len(), 6);
         assert!(no_zones(5_353_000, 5_360_000).is_empty() && no_zones(14_000_000, 14_400_000).is_empty());
+        // The power limits: the segment, the channels by their usual USB dial, and elsewhere
+        let note = |hz, m| sixty_note(hz, Some(m)).map(|n| n.1);
+        assert_eq!(note(5_355_000, 2), Some("9W ERP MAX"));
+        for dial in [5_330_500, 5_346_500, 5_371_500, 5_403_500] {
+            assert_eq!(note(dial, 2), Some("100W ERP MAX"));
+            assert_eq!(note(dial + 1_500, 3), Some("100W ERP MAX")); // CW on the centre
+        }
+        assert_eq!(note(5_365_000, 2), Some("OUT OF BAND")); // the dial is inside, the signal is not
+        assert_eq!(note(5_365_000, 3), Some("9W ERP MAX"));
+        assert_eq!(note(5_357_000, 6), Some("9W ERP MAX"));
+        assert_eq!(note(5_390_000, 2), Some("OUT OF BAND"));
+        assert_eq!(note(14_100_000, 2), None);
         // Every phone line lies inside a band, and the bands are the ones the program knows
         for f in PHONE {
             assert!(BANDS.iter().any(|b| b.0 < f && f < b.1));

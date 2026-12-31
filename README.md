@@ -340,7 +340,10 @@ radio's display flicks into its menu for a moment when you click one.
 
 Lines in the panadapter, whichever source it has: a **red** line at each end of the band, and a
 **dashed orange** one where phone begins (**SSB**). On 60 m the red lines mark the segment and
-the four channels, and everything outside them is shaded pale yellow. These are the US limits
+the four channels, and everything outside them is shaded pale yellow. Large red letters say how
+much power is allowed where you would transmit: **9W ERP MAX** in the segment (9.15 W ERP),
+**100W ERP MAX** in a channel, **OUT OF BAND** elsewhere; in SSB they go by the whole signal, not
+the dial. ERP includes the antenna's gain, which the program cannot know. These are the US limits
 for an Extra class license; other classes and countries have others. The lines only show the
 limits: they stop nothing from transmitting. A signal has width, too: on USB it lies above the
 dial. **Setup > Band edges** turns them off.

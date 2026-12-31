@@ -11251,6 +11251,15 @@ impl eframe::App for ElecraftP3App {
                     meters::draw_classic_meter(ui.painter(), at, which, &mut self.meters, &readings);
                 }
 
+                // 60 m: how much power is allowed where the radio would transmit
+                if self.config.band_edges {
+                    let (hz, mode) = {
+                        let st = self.rig_state.lock().unwrap();
+                        if st.is_split() { (st.frequency_b, st.mode_b) } else { (st.frequency, st.mode_a) }
+                    };
+                    bandedges::draw_sixty(ui.painter(), rect, pan_center, self.span_hz, hz, mode);
+                }
+
                 // The second click of a double-click that started on a spot flag belongs to
                 // that flag, wherever it has moved: send the call to N3FJP (making sure the rig
                 // is on the spot) instead of tuning to the pointer.
