@@ -311,10 +311,13 @@ Either side of the VFO cards:
 | Button | What it does |
 |---|---|
 | MIC / LINE (left) | Mic input: the mic or LINE IN, set through the radio's menu (KX3: LINE turns MIC BIAS and the mic's PTT off, MIC turns them on) |
+| LVL / GAIN (under it) | Transmit sound level: scroll to step it, click to type a value, both ways as with the power. On the K3 and KX3 it is the radio's MIC knob (0 to 60): **LVL** on LINE, **GAIN** on MIC. FT-891: **LVL** on REAR (menus 16-11 to 16-14, one for each kind of mode), **GAIN** on MIC (16-07 to 16-10, the same way). The FT-710 has both boxes: **GAIN** for the mic and **LVL** for USB (USB MOD GAIN of the mode in use; REAR MOD GAIN when its MOD SOURCE is REAR) |
+| CMP | Speech compression, the same way; OFF at 0 (K3 and KX3 0 to 40, Yaesus 0 to 100). On the FT-710 it is PROC LEVEL, which works in LSB and USB only. On a Yaesu scrolling up from OFF goes back to the level it had |
 | SPKRS (right) | One or two speakers (CONFIG:SPKRS), set through the K3 menu |
 
-The radio cannot report either setting over CAT, so these buttons show what the app last
-sent ("MIC ?" until the first click). A change made at the radio is not seen. The
+The levels are read from the radio, so a change made at its own knobs shows after a second or
+two (not while it transmits). MIC / LINE and SPKRS it cannot report over CAT: those buttons show
+what the app last sent ("MIC ?" until the first click). A change made at the radio is not seen. The
 radio's display flicks into its menu for a moment when you click one.
 
 ### P3 panadapter (P3 mode)
@@ -1332,8 +1335,9 @@ src/
 | XFIL (K3, CW) | `SWH29` holds XFIL (DUAL PB on / off); `IC;` reads it back, on a band / mode change and after each click |
 | APF (KX3, CW) | `SWT20` taps APF; `IC;` reads it back the same way |
 | VFO lock | `LK` / `LK$` (0 unlocked, 1 locked) |
-| Mic input | LINE: `MN015;MP000;MN053;UP;UP;UP;MN255;` MIC: `MN015;MP000;MN053;DN;DN;DN;MN255;` |
-| Mic input (KX3) | LINE: `MN135;MP000;MN082;MP000;MN255;` MIC: `MN135;MP016;MN082;MP001;MN255;` |
+| Mic input | LINE: `MN015;MP000;MN053;UP;UP;UP;MN255;MG;` MIC: `MN015;MP000;MN053;DN;DN;DN;MN255;MG;` |
+| Mic input (KX3) | LINE: `MN135;MP000;MN082;MP000;MN255;MG;` MIC: `MN135;MP016;MN082;MP001;MN255;MG;` |
+| Transmit sound | `MG` (000-060; Yaesu 000-100), `CP` (000-040). Yaesu: `PL` and `PR0` (FT-710: `PR00` is off, `PL` on; `PR01` would set 50), FT-891 `EX1607`-`EX1614`, FT-710 `EX010115`, `EX010215`, `EX010314`, `EX010415` (REAR: the next one) |
 | Speakers | 2: `MN069;UP;MN255;` 1: `MN069;DN;MN255;` |
 | Tuning steps | `UP` / `DN`, `UPB` / `DNB` |
 | Meters | `BG` (bargraph), `SW` (SWR), `TQ` (TX state), `TM0` (SWR/RF meter mode); KX3: `PO` (power), no `TM0` |

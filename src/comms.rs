@@ -432,6 +432,13 @@ pub struct RigState {
     pub tx_sound: Option<u8>,
     /// RF power the radio is set to, watts (PC; see power.rs)
     pub power: Option<f32>,
+    /// Transmit sound levels as the radio has them: the mic's gain (MG; an Elecraft's LINE IN
+    /// too), on a Yaesu the gain of the input programs use in this mode (XL), and the speech
+    /// compression with its own switch on a Yaesu (CP / XP; an Elecraft is off at 0)
+    pub mic_gain: Option<u16>,
+    pub line_level: Option<u16>,
+    pub comp: Option<u16>,
+    pub comp_on: Option<bool>,
     pub nb: Option<bool>,       // NB; (main receiver)
     pub dual_pb: Option<bool>,  // IC; byte c bit 5: CW dual passband (K3) or APF on
     pub full_qsk: Option<bool>, // IC; byte c bit 6: full QSK (1) or semi break-in (0)
@@ -505,6 +512,10 @@ impl Default for RigState {
             vox: None,
             tx_sound: None,
             power: None,
+            mic_gain: None,
+            line_level: None,
+            comp: None,
+            comp_on: None,
             nb: None,
             dual_pb: None,
             full_qsk: None,
@@ -776,6 +787,8 @@ fn serial_worker(
     // CW pitch, 10 Hz units (anchored: "CW" can turn up inside other text)
     let re_cwp = Regex::new(r"^CW(\d{2});").unwrap();
     let re_ks = Regex::new(r"^KS(\d{3});").unwrap();
+    // (XPnnnb: a Yaesu's, with its switch)
+    let re_level = Regex::new(r"^(MG|XL|CP|XP)(\d{3})([01]?);").unwrap();
     let re_ky = Regex::new(r"^KY([0-2]);").unwrap();
     // Power output, tenths of a watt: three digits from a KX3, four from yaesu.rs (100 W)
     let re_po = Regex::new(r"^PO(\d{3,4});").unwrap();
@@ -964,6 +977,7 @@ fn serial_worker(
                     st.b_follows_a = !target.is_yaesu();
                     st.front_end = None;
                     st.tx_sound = None;
+                    (st.mic_gain, st.line_level, st.comp, st.comp_on) = (None, None, None, None);
                     st.connected = port.is_some();
                     st.status_msg = if port.is_some() {
                         format!("CAT: {}", target.label())
@@ -1229,6 +1243,18 @@ fn serial_worker(
                             let v = Some(m.as_str().as_bytes()[2] - b'0');
                             changed |= st.tx_sound != v;
                             st.tx_sound = v;
+                        } else if let Some(c) = re_level.captures(&msg) {
+                            let v: Option<u16> = c[2].parse().ok();
+                            let now = (st.mic_gain, st.line_level, st.comp, st.comp_on);
+                            match &c[1] {
+                                "MG" => st.mic_gain = v,
+                                "XL" => st.line_level = v,
+                                what => {
+                                    st.comp = v;
+                                    st.comp_on = Some(if what == "XP" { &c[3] == "1" } else { v > Some(0) });
+                                }
+                            }
+                            changed |= now != (st.mic_gain, st.line_level, st.comp, st.comp_on);
                         } else if let Some(m) = re_pc.find(&msg) {
                             let v = crate::power::parse(m.as_str().trim_end_matches(';'));
                             changed |= st.power != v;
@@ -1484,8 +1510,8 @@ fn serial_worker(
                             }
                             c
                         }
-                        4 if target.is_yaesu() => b"BN;BN$;FT;LK;LK$;KS;FE;PC;XS;".to_vec(),
-                        4 => [b"BN;BN$;FT;LK;LK$;KS;" as &[u8], power_ask.as_bytes()].concat(),
+                        4 if target.is_yaesu() => b"BN;BN$;FT;LK;LK$;KS;FE;PC;XS;TL;".to_vec(),
+                        4 => [b"BN;BN$;FT;LK;LK$;KS;MG;CP;" as &[u8], power_ask.as_bytes()].concat(),
                         _ => b"MD;MD$;FR;".to_vec(),
                     }
                 } else {
@@ -1496,6 +1522,7 @@ fn serial_worker(
                     }
                     c.extend_from_slice(if idle_step == 0 { b"BN$;MD$;" as &[u8] } else { b"FT;FR;SB;" });
                     if idle_step == 1 {
+                        c.extend_from_slice(if target.is_yaesu() { b"TL;" as &[u8] } else { b"MG;CP;" });
                         c.extend_from_slice(power_ask.as_bytes());
                     }
                     if target.is_yaesu() {

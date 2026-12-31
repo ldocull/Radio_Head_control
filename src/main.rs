@@ -60,6 +60,16 @@ use std::{
 use video::{detect_cameras, video_worker, VideoFrame, VideoStatus};
 use widgets::{Dim, TuneTarget};
 
+/// A transmit sound level with a box of its own beside VFO A
+#[derive(Clone, Copy, PartialEq)]
+enum Level {
+    /// The mic's gain (on an Elecraft on LINE that knob is the line input's)
+    Mic,
+    /// Yaesu: the input programs use
+    Line,
+    Comp,
+}
+
 #[derive(PartialEq, Clone, Copy)]
 enum ActiveMarker {
     None,
@@ -662,6 +672,9 @@ struct ElecraftP3App {
     kpa_was_oper: bool,
     power_pending: Option<(f32, Instant)>,
     power_edit: Option<String>,
+    // The same for the sound levels, by `Level`
+    level_pending: [Option<(u16, Instant)>; 3],
+    level_edit: Option<(Level, String)>,
     power_note: Option<(String, Instant)>,
     // At the remote: how often the base had unkeyed us when last looked, and when the radio
     // was last seen sending our CW
@@ -996,6 +1009,8 @@ impl ElecraftP3App {
             kpa_was_oper: false,
             power_pending: None,
             power_edit: None,
+            level_pending: [None; 3],
+            level_edit: None,
             power_note: None,
             base_trips: 0,
             wsjtx_now: Default::default(),
@@ -1724,6 +1739,106 @@ impl ElecraftP3App {
                     self.send_cat(&power::set(radio, new, vhf));
                 }
                 self.power_pending = Some((new, Instant::now()));
+                ctx.request_repaint_after(Duration::from_millis(1600));
+            }
+        }
+    }
+
+    /// A transmit sound level (LVL, GAIN, CMP): the wheel steps it, a click types a value
+    fn level_box(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, which: Level) {
+        let yaesu = self.config.radio.is_yaesu();
+        let (reported, on, connected) = {
+            let st = self.rig_state.lock().unwrap();
+            let v = match which {
+                Level::Mic => st.mic_gain,
+                Level::Line => st.line_level,
+                Level::Comp => st.comp,
+            };
+            (v, which != Level::Comp || st.comp_on != Some(false), st.connected)
+        };
+        let most: u16 = match which {
+            _ if yaesu => 100,
+            Level::Comp => 40,
+            _ => 60,
+        };
+        let line = which == Level::Line || (!yaesu && self.config.mic_line_in == Some(true));
+        let name = match which {
+            Level::Comp => "CMP",
+            _ if line => "LVL",
+            _ => "GAIN",
+        };
+        // What to send for a value. A Yaesu's processor has a switch besides its level.
+        let set = |v: u16| match which {
+            Level::Mic => format!("MG{v:03};MG;"),
+            Level::Line => format!("XL{v:03};TL;"),
+            Level::Comp if !yaesu => format!("CP{v:03};CP;"),
+            Level::Comp if v == 0 => "XP0;TL;".into(),
+            // (on the FT-710 the level is the switch too)
+            Level::Comp if self.config.radio == Radio::FT710 => format!("CP{v:03};TL;"),
+            Level::Comp => format!("CP{v:03};XP1;TL;"),
+        };
+        let slot = which as usize;
+        let size = egui::vec2(widgets::PILL_W, widgets::PILL_H);
+        if let Some((_, mut text)) = self.level_edit.take_if(|e| e.0 == which) {
+            let r = ui.add_sized(size, egui::TextEdit::singleline(&mut text).horizontal_align(egui::Align::Center));
+            r.request_focus();
+            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                if let Ok(v) = text.trim().parse::<u16>() {
+                    self.send_cat(&set(v.min(most)));
+                    self.level_pending[slot] = Some((v.min(most), Instant::now()));
+                }
+            } else if !ui.input(|i| i.key_pressed(egui::Key::Escape)) && !r.clicked_elsewhere() {
+                self.level_edit = Some((which, text));
+            }
+            return;
+        }
+        let pending = self.level_pending[slot].filter(|p| p.1.elapsed() < Duration::from_millis(1500)).map(|p| p.0);
+        let shown = pending.or(reported.filter(|_| connected).map(|v| if on { v } else { 0 }));
+        let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+        let dark = ui.visuals().dark_mode;
+        let edge = if resp.hovered() { ui.visuals().widgets.hovered.fg_stroke.color } else { egui::Color32::from_gray(if dark { 70 } else { 170 }) };
+        let p = ui.painter();
+        p.rect_filled(rect, 6.0, if dark { egui::Color32::from_gray(22) } else { egui::Color32::from_gray(235) });
+        p.rect_stroke(rect, 6.0, egui::Stroke::new(1.0_f32, edge));
+        p.text(rect.left_center() + egui::vec2(4.0, 0.0), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(9.0), widgets::dim());
+        let (text, color) = match shown {
+            None => ("--".to_string(), widgets::dim()),
+            Some(0) if which == Level::Comp => ("OFF".to_string(), widgets::dim()),
+            Some(v) => (v.to_string(), if dark { egui::Color32::from_rgb(110, 220, 140) } else { egui::Color32::from_rgb(20, 130, 60) }),
+        };
+        p.text(rect.right_center() - egui::vec2(5.0, 0.0), egui::Align2::RIGHT_CENTER, text, egui::FontId::monospace(13.0), color);
+        let what = match which {
+            Level::Comp if self.config.radio == Radio::FT710 => "Speech compression, PROC LEVEL on the radio (LSB and USB only). OFF at 0.",
+            Level::Comp => "Speech compression. OFF at 0; for DATA leave it off.",
+            _ if line && yaesu => "Level of the sound from programs in this mode (the radio keeps one for each kind of mode).",
+            _ if line => "Level of LINE IN: on LINE the radio's MIC knob sets it.",
+            _ => "Mic gain.",
+        };
+        let resp = resp.on_hover_text(format!(
+            "{what}\nScroll to step it, click to type a value (0 to {most}).{}",
+            if shown.is_none() { "\nNot read from the radio yet." } else { "" }
+        ));
+        if !connected || shown.is_none() {
+            return;
+        }
+        if resp.clicked() {
+            self.level_edit = Some((which, shown.map_or(String::new(), |v| v.to_string())));
+        }
+        if resp.hovered() {
+            let notches = wheel_notches(ctx);
+            if let (true, Some(base)) = (notches != 0, shown) {
+                let new = (base as i64 + notches).clamp(0, most as i64) as u16;
+                // Out of OFF a Yaesu goes on at the level it kept
+                let back = reported.filter(|&v| yaesu && which == Level::Comp && base == 0 && notches > 0 && v > 0);
+                if let Some(v) = back {
+                    self.send_cat("XP1;TL;");
+                    self.level_pending[slot] = Some((v, Instant::now()));
+                } else {
+                    if new != base {
+                        self.send_cat(&set(new));
+                    }
+                    self.level_pending[slot] = Some((new, Instant::now()));
+                }
                 ctx.request_repaint_after(Duration::from_millis(1600));
             }
         }
@@ -7075,13 +7190,14 @@ impl ElecraftP3App {
             return self.link.set_note("MIC / LINE is set at the base");
         }
         self.send_cat(match (self.config.radio, line_in) {
-            (Radio::K3, true) => "MN015;MP000;MN053;UP;UP;UP;MN255;",
-            (Radio::K3, false) => "MN015;MP000;MN053;DN;DN;DN;MN255;",
-            (Radio::KX3, true) => "MN135;MP000;MN082;MP000;MN255;",
-            (Radio::KX3, false) => "MN135;MP016;MN082;MP001;MN255;",
+            (Radio::K3, true) => "MN015;MP000;MN053;UP;UP;UP;MN255;MG;",
+            (Radio::K3, false) => "MN015;MP000;MN053;DN;DN;DN;MN255;MG;",
+            (Radio::KX3, true) => "MN135;MP000;MN082;MP000;MN255;MG;",
+            (Radio::KX3, false) => "MN135;MP016;MN082;MP001;MN255;MG;",
             (Radio::FT710 | Radio::FT891, _) => return, // (no such button)
         });
         self.config.mic_line_in = Some(line_in);
+        self.level_pending[Level::Mic as usize] = None;
         self.config.save();
     }
 
@@ -7160,12 +7276,12 @@ impl ElecraftP3App {
     fn top_group_w(&self, gap: f32) -> f32 {
         // MIC, four centre columns (the 4th: PRE, ATT, power) and SPKRS on a K3; the KX3
         // has no SPKRS menu entry; a Yaesu has three centre columns (the FT-891 MIC / REAR too), and its
-        // ATT and power readout under VFO B.
+        // ATT and power readout under VFO B. The sound levels are in MIC's column.
         let pills = match self.config.radio {
             Radio::K3 => 6.0,
             Radio::KX3 => 5.0,
             Radio::FT891 => 4.0, // (MIC / REAR)
-            Radio::FT710 => 3.0,
+            Radio::FT710 => 4.0, // (GAIN, LVL, CMP)
         };
         2.0 * widgets::VFO_CARD_W + pills * widgets::PILL_W + (pills + 1.0) * gap
     }
@@ -9511,6 +9627,7 @@ impl eframe::App for ElecraftP3App {
             // classic meter and the compass leave room for it
             let row_rect = ui.available_rect_before_wrap();
             let mut a_card_rect = egui::Rect::NOTHING;
+            let mut mic_col_rect = egui::Rect::NOTHING;
             let mut centre_col_rect = egui::Rect::NOTHING;
             let mut b_card_rect = egui::Rect::NOTHING;
             let row_size = egui::vec2(ui.available_width(), widgets::VFO_CARD_H);
@@ -9527,57 +9644,73 @@ impl eframe::App for ElecraftP3App {
                     }
                     ui.add_space(left);
 
-                    // FT-891: MIC or REAR, as the radio reports it for the mode in use
-                    if self.config.radio == Radio::FT891 {
-                        let source = self.rig_state.lock().unwrap().tx_sound;
-                        let text = match source {
-                            Some(0) => "MIC",
-                            Some(1) => "REAR",
-                            Some(_) => "MIC -",
-                            None => "MIC ?",
-                        };
-                        let tip = "Transmit sound in this mode (menu 11-05 in SSB, 08-09 in DATA), read from the radio.\n\
-                                   MIC: the front mic, with its own PTT. REAR: the RTTY/DATA jack, for WSJT-X and the \
-                                   like by CAT; the front mic is off then.";
-                        if widgets::pill_button(ui, text, source == Some(1), tip).clicked() {
-                            if self.config.remote_on {
-                                self.link.set_note("MIC / REAR is set at the base");
-                            } else if let Some(s @ (0 | 1)) = source {
-                                self.send_cat(if s == 0 { "XS1;" } else { "XS0;" });
+                    // The first column: the sound's source, its level under it (and CMP on row 3)
+                    mic_col_rect = ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        // FT-891: MIC or REAR, as the radio reports it for the mode in use
+                        if self.config.radio == Radio::FT891 {
+                            let source = self.rig_state.lock().unwrap().tx_sound;
+                            let text = match source {
+                                Some(0) => "MIC",
+                                Some(1) => "REAR",
+                                Some(_) => "MIC -",
+                                None => "MIC ?",
+                            };
+                            let tip = "Transmit sound in this mode (menu 11-05 in SSB, 08-09 in DATA), read from the radio.\n\
+                                       MIC: the front mic, with its own PTT. REAR: the RTTY/DATA jack, for WSJT-X and the \
+                                       like by CAT; the front mic is off then.";
+                            if widgets::pill_button(ui, text, source == Some(1), tip).clicked() {
+                                if self.config.remote_on {
+                                    self.link.set_note("MIC / REAR is set at the base");
+                                } else if let Some(s @ (0 | 1)) = source {
+                                    self.send_cat(if s == 0 { "XS1;" } else { "XS0;" });
+                                }
                             }
                         }
-                    }
-                    // Mic input: MIC or LINE, as last sent from this app (see set_mic_line_in)
-                    let line_in = self.config.mic_line_in;
-                    if !yaesu && widgets::pill_button(
-                        ui,
-                        match line_in {
-                            Some(true) => "LINE",
-                            Some(false) => "MIC",
-                            None => "MIC ?",
-                        },
-                        line_in == Some(true),
-                        &format!(
-                            "{}\n{}",
+                        // Mic input: MIC or LINE, as last sent from this app (see set_mic_line_in)
+                        let line_in = self.config.mic_line_in;
+                        if !yaesu && widgets::pill_button(
+                            ui,
                             match line_in {
-                                Some(true) => "Last set from this app: LINE IN. Click for the mic.",
-                                Some(false) => "Last set from this app: MIC. Click for LINE IN.",
-                                None => "Not set from this app yet. Click for LINE IN.",
+                                Some(true) => "LINE",
+                                Some(false) => "MIC",
+                                None => "MIC ?",
                             },
-                            if k3 {
-                                "The K3 cannot report its mic input, so a change made at the radio \
-                                 is not shown here."
-                            } else {
-                                "KX3: LINE turns MIC BIAS and the mic's PTT off, MIC turns them on \
-                                 (the mic's UP/DN buttons are left off). A change made at the \
-                                 radio is not shown here."
+                            line_in == Some(true),
+                            &format!(
+                                "{}\n{}",
+                                match line_in {
+                                    Some(true) => "Last set from this app: LINE IN. Click for the mic.",
+                                    Some(false) => "Last set from this app: MIC. Click for LINE IN.",
+                                    None => "Not set from this app yet. Click for LINE IN.",
+                                },
+                                if k3 {
+                                    "The K3 cannot report its mic input, so a change made at the radio \
+                                     is not shown here."
+                                } else {
+                                    "KX3: LINE turns MIC BIAS and the mic's PTT off, MIC turns them on \
+                                     (the mic's UP/DN buttons are left off). A change made at the \
+                                     radio is not shown here."
+                                }
+                            ),
+                        )
+                        .clicked()
+                        {
+                            self.set_mic_line_in(line_in != Some(true));
+                        }
+                        // FT-710: no such button, as it takes the mic with the mic's PTT and
+                        // programs' USB sound with theirs. Both levels then.
+                        match self.config.radio {
+                            Radio::FT710 => {
+                                self.level_box(ui, ctx, Level::Mic);
+                                self.level_box(ui, ctx, Level::Line);
                             }
-                        ),
-                    )
-                    .clicked()
-                    {
-                        self.set_mic_line_in(line_in != Some(true));
-                    }
+                            Radio::FT891 if self.rig_state.lock().unwrap().tx_sound == Some(1) => self.level_box(ui, ctx, Level::Line),
+                            _ => self.level_box(ui, ctx, Level::Mic),
+                        }
+                    })
+                    .response
+                    .rect;
 
                     // In split, VFO A is the receive VFO and VFO B is the transmit VFO
                     let a_role = if split {
@@ -9856,6 +9989,12 @@ impl eframe::App for ElecraftP3App {
                 );
                 self.noise_buttons(&mut btn_ui);
                 self.power_readout(&mut btn_ui, ctx);
+                let mut cmp_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(egui::Rect::from_x_y_ranges(mic_col_rect.x_range(), row.y_range()))
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                self.level_box(&mut cmp_ui, ctx, Level::Comp);
             }
 
             ui.add_space(2.0);
@@ -9871,8 +10010,8 @@ impl eframe::App for ElecraftP3App {
 
             // What the mouse tunes, with the cursor readout above it: at the far left, over
             // the TX / RX badge (click-to-tune is a panadapter feature, P3 or I/Q)
-            // With the classic meter there, it goes under MIC (a Yaesu, which has none: under
-            // VFO B).
+            // With the classic meter there, it goes under SPKRS (the others, which have none:
+            // under VFO B).
             let (tgt_label, tgt_color) = match self.active_marker {
                 ActiveMarker::A => ("MKR A", TuneTarget::A.ui_color(dark)),
                 ActiveMarker::B => ("MKR B", TuneTarget::A.ui_color(dark)),
@@ -9883,10 +10022,11 @@ impl eframe::App for ElecraftP3App {
             let moved = classic.is_some() && classic_beside;
             if self.config.pan_shown() && moved {
                 let what = if self.mouse_target_locked() { "Locked" } else { "Mouse" };
-                // Under MIC (the column under SPKRS has the power readout above it)
-                let (at, align) = if !self.config.radio.is_yaesu() {
-                    let x = a_card_rect.left() - gap - widgets::PILL_W / 2.0;
-                    (egui::pos2(x, a_card_rect.bottom() + 2.0), egui::Align2::CENTER_TOP)
+                // Under SPKRS on a K3, whose VFO B has its filter under it (MIC has the sound
+                // levels under it)
+                let (at, align) = if self.config.radio == Radio::K3 {
+                    let x = b_card_rect.right() + gap + widgets::PILL_W / 2.0;
+                    (egui::pos2(x, b_card_rect.bottom() + 2.0), egui::Align2::CENTER_TOP)
                 } else {
                     (b_card_rect.right_bottom() + egui::vec2(-4.0, 4.0), egui::Align2::RIGHT_TOP)
                 };
