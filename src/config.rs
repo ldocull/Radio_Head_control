@@ -386,6 +386,9 @@ pub struct AppConfig {
     pub rigs: Vec<Rig>,
     #[serde(default)]
     pub rig: Option<usize>,
+    // Lines in the panadapter at the band edges and where phone begins (US limits)
+    #[serde(default = "default_band_edges")]
+    pub band_edges: bool,
     // Frames of the FT-710's scope averaged into each waterfall line
     #[serde(default = "default_scope_avg")]
     pub scope_avg: u32,
@@ -680,6 +683,10 @@ fn default_iq_span() -> i64 {
     10_000
 }
 
+fn default_band_edges() -> bool {
+    true
+}
+
 fn default_needed_alert() -> u8 {
     1
 }
@@ -835,6 +842,7 @@ impl Default for AppConfig {
             other_make: None,
             rigs: Vec::new(),
             rig: None,
+            band_edges: default_band_edges(),
             scope_avg: default_scope_avg(),
             has_2m: false,
             radio: Radio::K3,

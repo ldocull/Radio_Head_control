@@ -26,6 +26,7 @@ mod lightning;
 mod meters;
 mod logline;
 mod n3fjp;
+mod bandedges;
 mod needed;
 mod platform;
 mod power;
@@ -4871,6 +4872,15 @@ impl ElecraftP3App {
                                         }
                                     });
                                 ui.end_row();
+
+                                if self.config.pan_shown() {
+                                    ui.label("Band edges:");
+                                    ui.checkbox(&mut self.config.band_edges, "Show in the panadapter").on_hover_text(
+                                        "Red: the end of the band. Orange, dashed: where phone begins. Pale yellow: on 60 m, \
+                                         where transmitting is not allowed. US limits, for an Extra class license.",
+                                    );
+                                    ui.end_row();
+                                }
 
                                 ui.label("Panadapter:");
                                 // 0 = P3 video, 1 = I/Q sound card, 2 = RTL-SDR on the IF output, 3 = none,
@@ -11208,6 +11218,11 @@ impl eframe::App for ElecraftP3App {
                     );
                 }
 
+                // Band edges, under the flags (the P3's picture has the same centre and span)
+                if self.config.band_edges {
+                    bandedges::draw(ui.painter(), rect, pan_center, self.span_hz);
+                }
+
                 // DX spot flags. The video shows the P3 centred on VFO A (the polled
                 // frequency), so the flags use that (the I/Q display, its own centre), not
                 // the frozen drag anchor.
@@ -11234,6 +11249,15 @@ impl eframe::App for ElecraftP3App {
                         meters::CLASSIC_SIZE,
                     );
                     meters::draw_classic_meter(ui.painter(), at, which, &mut self.meters, &readings);
+                }
+
+                // 60 m: how much power is allowed where the radio would transmit
+                if self.config.band_edges {
+                    let (hz, mode) = {
+                        let st = self.rig_state.lock().unwrap();
+                        if st.is_split() { (st.frequency_b, st.mode_b) } else { (st.frequency, st.mode_a) }
+                    };
+                    bandedges::draw_sixty(ui.painter(), rect, pan_center, self.span_hz, hz, mode);
                 }
 
                 // The second click of a double-click that started on a spot flag belongs to

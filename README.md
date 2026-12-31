@@ -336,6 +336,18 @@ radio's display flicks into its menu for a moment when you click one.
   marker instead of the VFO.
 - **SCALE** (left slider, 10–80 dB) and **REF** level (right slider, −170 to +10 dBm).
 
+### Band edges
+
+Lines in the panadapter, whichever source it has: a **red** line at each end of the band, and a
+**dashed orange** one where phone begins (**SSB**). On 60 m the red lines mark the segment and
+the four channels, and everything outside them is shaded pale yellow. Large red letters say how
+much power is allowed where you would transmit: **9W ERP MAX** in the segment (9.15 W ERP),
+**100W ERP MAX** in a channel, **OUT OF BAND** elsewhere; in SSB they go by the whole signal, not
+the dial. ERP includes the antenna's gain, which the program cannot know. These are the US limits
+for an Extra class license; other classes and countries have others. The lines only show the
+limits: they stop nothing from transmitting. A signal has width, too: on USB it lies above the
+dial. **Setup > Band edges** turns them off.
+
 ### The deck
 
 The **Deck** dropdown, in the menu row above the spectrum, chooses what sits under the panadapter:
@@ -1300,6 +1312,7 @@ wr9r.ico        App icon
 src/
   main.rs       Main window, Setup window, VFO dialog, panadapter tuning
   comms.rs      Serial CAT thread, rig state, band/mode tables
+  bandedges.rs  The lines at the band edges in the panadapter
   yaesu.rs      Yaesu radios: K3 CAT to Yaesu CAT and back
   remote.rs     The link between two PCs: sharing the radio, and using a shared one
   audio.rs      The radio's received audio, from a sound-card input
