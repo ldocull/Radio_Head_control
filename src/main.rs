@@ -26,6 +26,7 @@ mod lightning;
 mod meters;
 mod logline;
 mod n3fjp;
+mod bandedges;
 mod needed;
 mod platform;
 mod power;
@@ -4871,6 +4872,15 @@ impl ElecraftP3App {
                                         }
                                     });
                                 ui.end_row();
+
+                                if self.config.pan_shown() {
+                                    ui.label("Band edges:");
+                                    ui.checkbox(&mut self.config.band_edges, "Show in the panadapter").on_hover_text(
+                                        "Red: the end of the band. Orange, dashed: where phone begins. Pale yellow: on 60 m, \
+                                         where transmitting is not allowed. US limits, for an Extra class license.",
+                                    );
+                                    ui.end_row();
+                                }
 
                                 ui.label("Panadapter:");
                                 // 0 = P3 video, 1 = I/Q sound card, 2 = RTL-SDR on the IF output, 3 = none,
@@ -11206,6 +11216,11 @@ impl eframe::App for ElecraftP3App {
                         egui::FontId::proportional(16.0),
                         egui::Color32::GRAY,
                     );
+                }
+
+                // Band edges, under the flags (the P3's picture has the same centre and span)
+                if self.config.band_edges {
+                    bandedges::draw(ui.painter(), rect, pan_center, self.span_hz);
                 }
 
                 // DX spot flags. The video shows the P3 centred on VFO A (the polled
