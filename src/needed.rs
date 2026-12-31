@@ -123,6 +123,25 @@ impl Entity {
     }
 }
 
+/// The 48 states and DC (Alaska and Hawaii are countries of their own here)
+const STATES: &str = " AL AR AZ CA CO CT DC DE FL GA IA ID IL IN KS KY LA MA MD ME MI MN MO MS MT NC ND NE NH NJ NM NV \
+                      NY OH OK OR PA RI SC SD TN TX UT VA VT WA WI WV WY ";
+
+/// The call to ask N3FJP about. A US call with a district and state after it ("W1AW/7OR") is in
+/// the USA: N3FJP can take such an ending for a prefix (7O is Yemen) when it does not know the
+/// call, as with a misspelled one.
+fn to_look_up(call: &str) -> &str {
+    let Some((base, end)) = call.split_once('/') else { return call };
+    let b = base.as_bytes();
+    let us = match b {
+        [b'K' | b'N' | b'W', ..] => true,
+        [b'A', b'A'..=b'L', ..] => true,
+        _ => false,
+    } && b.iter().any(u8::is_ascii_digit);
+    let at_state = end.len() == 3 && end.as_bytes()[0].is_ascii_digit() && STATES.contains(&format!(" {} ", &end[1..]));
+    if us && at_state { "W1AW" } else { call }
+}
+
 /// N3FJP's name for a band (meters)
 fn band_name(hz: i64) -> Option<&'static str> {
     const NAMES: [&str; 11] = ["160", "80", "60", "40", "30", "20", "17", "15", "12", "10", "6"];
@@ -217,7 +236,7 @@ pub struct Needed(Arc<Mutex<Inner>>);
 impl Needed {
     /// A call's country and its status on the band of `hz` and in `mode`, as far as known yet
     pub fn call_status(&self, call: &str, hz: i64, mode: &str) -> (Option<Entity>, Option<Status>) {
-        let call: String = call.trim().to_ascii_uppercase();
+        let call = to_look_up(&call.trim().to_ascii_uppercase()).to_string();
         if call.is_empty() || !call.chars().all(|c| c.is_ascii_alphanumeric() || c == '/') {
             return (None, None);
         }
@@ -365,6 +384,17 @@ mod tests {
         n.got_status("Kenya", "430", "20", "OWBMW");
         assert_eq!(n.call_status("5Z4B", HZ, "CW").1, Some(Status::WorkedHere));
         assert_eq!(n.next(), None);
+    }
+
+    #[test]
+    fn a_state_is_no_prefix() {
+        for c in ["WW1AW/7OR", "W1AW/4SC", "AB2C/9WI", "KH6XX/7OR"] {
+            assert_eq!(to_look_up(c), "W1AW", "{c}");
+        }
+        // Left as they are
+        for c in ["W1AW", "W1AW/7", "W1AW/P", "W1AW/KH6", "W1AW/KL7", "7O/W1AW", "W1AW/7O", "DL1ABC/7OR", "DL/W1AW", "W1AW/7AK", "OE3TBU/P", "WALES/7OR"] {
+            assert_eq!(to_look_up(c), c);
+        }
     }
 
     #[test]
