@@ -21,6 +21,7 @@
 
 use crate::comms::{RigState, SerialCmd};
 use crate::rigctl::{band_of_hz, push_log};
+use crate::needed::{Entity, Needed};
 use crate::spots::{self, SpotList};
 use std::{
     collections::{HashMap, VecDeque},
@@ -76,6 +77,8 @@ struct N3Input {
     lookup: Arc<Mutex<Option<CallLookup>>>,
     // Earlier QSOs with the call last searched for (SEARCH)
     history: Arc<Mutex<Option<CallHistory>>>,
+    // Which countries N3FJP's log still needs
+    needed: Needed,
 }
 
 /// One earlier QSO, as N3FJP's SEARCH gives it.
@@ -131,6 +134,14 @@ pub struct CallLookup {
     pub distance: String,
     pub cq_zone: String,
     pub itu_zone: String,
+    /// The ADIF country number
+    pub dxcc: String,
+}
+
+impl CallLookup {
+    pub fn entity(&self) -> Option<Entity> {
+        Entity::new(&self.country, &self.dxcc)
+    }
 }
 
 impl CallLookup {
@@ -149,6 +160,7 @@ impl CallLookup {
             distance: get("DISTANCE"),
             cq_zone: get("CQZ"),
             itu_zone: get("ITUZ"),
+            dxcc: get("DXCC"),
         })
     }
 }
@@ -326,6 +338,11 @@ impl N3fjpLink {
                 .unwrap()
                 .push_back("<CMD><ACTION><VALUE>CALLTAB</VALUE></CMD>\r\n".to_string());
         }
+    }
+
+    /// Which countries N3FJP's log still needs (empty while not connected)
+    pub fn needed(&self) -> &Needed {
+        &self.n3.needed
     }
 
     /// N3FJP's last call lookup, if any.
@@ -570,6 +587,7 @@ fn session(mut stream: TcpStream, sh: &Shared) -> String {
     sh.n3.fields.lock().unwrap().clear();
     *sh.n3.lookup.lock().unwrap() = None;
     *sh.n3.history.lock().unwrap() = None;
+    sh.n3.needed.restart();
     if let Err(e) = stream.write_all(b"<CMD><SETUPDATESTATE><VALUE>TRUE</VALUE></CMD>\r\n") {
         return e.to_string();
     }
@@ -593,6 +611,12 @@ fn session(mut stream: TcpStream, sh: &Shared) -> String {
             }
             // The API asks for at least 5 ms after an ACTION before the next command.
             thread::sleep(Duration::from_millis(10));
+        }
+        // A needed country? One question at a time
+        if let Some(line) = sh.n3.needed.next() {
+            if let Err(e) = stream.write_all(line.as_bytes()) {
+                return e.to_string();
+            }
         }
 
         // ---- N3FJP -> K3 ----
@@ -736,6 +760,23 @@ fn handle_message(msg: &str, sh: &Shared) {
                 format!("<- ENTEREVENT {}", tag(msg, "CALL").unwrap_or("")),
             );
             *sh.n3.logged.lock().unwrap() += 1;
+            sh.n3.needed.log_changed(tag(msg, "COUNTRY").unwrap_or(""));
+        }
+        "EDITDELETEEVENT" => sh.n3.needed.log_changed(""),
+        "COUNTRYLISTLOOKUPRESPONSE" => {
+            let get = |t: &str| tag(msg, t).unwrap_or("");
+            sh.n3.needed.got_call(get("CALL"), get("COUNTRY"), get("DXCC"));
+        }
+        "ATNORESPONSE" => {
+            let get = |t: &str| tag(msg, t).unwrap_or("");
+            if let Some(new) = sh.n3.needed.got_status(get("COUNTRYWORKED"), get("DXCC"), get("BAND"), get("VALUE")) {
+                push_log(&sh.log, format!("<- new country: {new}"));
+            }
+        }
+        "CMD_NOT_FOUND" => {
+            if sh.n3.needed.not_found() {
+                push_log(&sh.log, "This N3FJP program does not tell which countries are needed".to_string());
+            }
         }
         "NEXTSERIALNUMBERRESPONSE" => {
             // Sent on request and after every enter / edit / delete (contest programs)

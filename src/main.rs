@@ -26,6 +26,7 @@ mod lightning;
 mod meters;
 mod logline;
 mod n3fjp;
+mod needed;
 mod platform;
 mod power;
 mod programs;
@@ -3806,6 +3807,32 @@ impl ElecraftP3App {
                     )
                     .changed();
                 ui.horizontal(|ui| {
+                    ui.label("Mark as needed");
+                    let at = (self.config.needed_alert as usize).min(needed::ALERTS.len() - 1);
+                    egui::ComboBox::from_id_salt("needed_combo")
+                        .width(330.0)
+                        .selected_text(needed::ALERTS[at])
+                        .show_ui(ui, |ui| {
+                            for (i, t) in needed::ALERTS.into_iter().enumerate() {
+                                changed |= ui.selectable_value(&mut self.config.needed_alert, i as u8, t).changed();
+                            }
+                        })
+                        .response
+                        .on_hover_text(
+                            "Looks each spot's country up in N3FJP's log. A country that is not in the log at all \
+                             gets a red flag, one needed in the other way a yellow flag; COUNTRY in the log line \
+                             is marked the same way.",
+                        );
+                });
+                if self.config.needed_alert != 0 && (!self.n3fjp.is_connected() || self.n3fjp.needed().unanswered()) {
+                    let why = if self.n3fjp.is_connected() {
+                        "This N3FJP program does not tell which countries are needed (AC Log does)."
+                    } else {
+                        "Needed countries come from N3FJP's log: needs the N3FJP link (Setup)."
+                    };
+                    ui.label(egui::RichText::new(why).small().dim());
+                }
+                ui.horizontal(|ui| {
                     ui.label("Digital spots (FT8, RTTY, ...) tune to");
                     egui::ComboBox::from_id_salt("digital_mode_combo")
                         .width(190.0)
@@ -6315,6 +6342,17 @@ impl ElecraftP3App {
         self.tune_to_spot(&spot);
     }
 
+    /// What N3FJP's log says of the country of the call in the log line, on this band and mode
+    fn log_line_country(&self) -> Option<needed::Status> {
+        if self.config.needed_alert == 0 {
+            return None;
+        }
+        let l = self.n3fjp.lookup().filter(|l| !l.call.is_empty() && l.call == self.log_line.call())?;
+        let mode = self.n3fjp.field("TXTENTRYMODE")?.0;
+        let hz = self.rig_state.lock().unwrap().frequency;
+        self.n3fjp.needed().entity_status(&l.entity()?, hz, &mode)
+    }
+
     /// A call clicked in decoded CW: into N3FJP's call field and so into the log line
     fn log_call(&mut self, call: &str) {
         let mode = self.vfo_band_mode(TuneTarget::A).1.filter(|m| *m == 7).or(Some(3));
@@ -8000,6 +8038,25 @@ impl ElecraftP3App {
             TuneTarget::A => format!("LK{};LK;", n),
             TuneTarget::B => format!("LK${};LK$;", n),
         });
+    }
+
+    /// A spot's country and whether N3FJP's log needs it
+    fn spot_country(&self, s: &spots::Spot) -> spots::Country {
+        let alert = self.config.needed_alert;
+        if alert == 0 || !self.n3fjp.is_connected() {
+            return Default::default();
+        }
+        let n = self.n3fjp.needed();
+        let (e, st) = n.call_status(&s.call, s.freq_hz, &spot_mode(s));
+        spots::Country {
+            name: e.map(|e| e.country).unwrap_or_default(),
+            // (an N3FJP program that cannot be asked still says so of the spots it relays)
+            mark: match st {
+                Some(st) => needed::mark(alert, st),
+                None => (n.unanswered() && s.n3_new).then_some(needed::Mark::New),
+            },
+            note: st.map_or("", |s| s.text()),
+        }
     }
 
     /// A spot's mode name, the K3 mode to use for it and (DATA only) the DATA sub-mode.
@@ -10376,9 +10433,10 @@ impl eframe::App for ElecraftP3App {
                 // (a laptop fills in POWER itself, through the same link)
                 let fill = self.config.log_power_auto && self.base.peer().is_none();
                 let power = self.log_power_now.clone().filter(|_| fill);
+                let needed = self.log_line_country();
                 let ev = self
                     .log_line
-                    .show(ui, &self.n3fjp, &mut self.config.log_exch_boxes, power);
+                    .show(ui, &self.n3fjp, &mut self.config.log_exch_boxes, power, needed, self.config.needed_alert);
                 if ev.took_key {
                     self.log_line_took_key = true;
                 }
@@ -11163,6 +11221,7 @@ impl eframe::App for ElecraftP3App {
                         self.span_hz,
                         &list,
                         response.hover_pos(),
+                        &|s| self.spot_country(s),
                     )
                 } else {
                     None

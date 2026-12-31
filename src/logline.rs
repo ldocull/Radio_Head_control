@@ -11,6 +11,7 @@
 //! Esc clears every box (here and in N3FJP).
 
 use crate::n3fjp::N3fjpLink;
+use crate::needed::{self, Mark, Status};
 use eframe::egui;
 use std::time::{Duration, Instant};
 
@@ -321,6 +322,8 @@ impl LogLine {
         n3: &N3fjpLink,
         exch: &mut [String; EXCH_N],
         power: Option<String>,
+        needed: Option<Status>,
+        alert: u8,
     ) -> LineEvents {
         let mut ev = LineEvents { exch_changed: known_boxes(exch), ..Default::default() };
         let connected = n3.is_connected();
@@ -447,6 +450,12 @@ impl LogLine {
                             })
                             .response
                             .on_hover_text("Which N3FJP box EXCH fills: depends on the contest");
+                    } else if let Some((s, m)) = needed.filter(|_| f.label == "COUNTRY").and_then(|s| Some((s, needed::mark(alert, s)?))) {
+                        // As N3FJP's own red "New" box
+                        let (fill, ink) = crate::spots::mark_colors(m);
+                        let word = if m == Mark::New { " COUNTRY: NEW " } else { " COUNTRY: NEED " };
+                        ui.label(egui::RichText::new(word).size(small).strong().color(ink).background_color(fill))
+                            .on_hover_text(s.text());
                     } else {
                         ui.label(egui::RichText::new(f.label).size(small).color(label));
                     }
