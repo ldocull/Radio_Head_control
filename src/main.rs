@@ -503,7 +503,7 @@ fn fit_name(ui: &egui::Ui, name: &str) -> String {
 
 fn status_line(ui: &mut egui::Ui, color: egui::Color32, text: &str) {
     ui.horizontal_top(|ui| {
-        ui.colored_label(widgets::readable(color), "●");
+        widgets::dot(ui, color);
         ui.add(egui::Label::new(text).wrap());
     });
 }
@@ -3536,7 +3536,7 @@ impl ElecraftP3App {
             for (i, src) in spots::SpotSource::ALL.into_iter().enumerate() {
                 ui.horizontal(|ui| {
                     let (dot, status) = self.feed_status(src);
-                    ui.colored_label(widgets::readable(dot), "●").on_hover_text(&status);
+                    widgets::dot(ui, dot).on_hover_text(&status);
                     let mut on = self.feed_on(src);
                     let label = egui::RichText::new(src.label()).color(widgets::readable(src.color()));
                     if ui.checkbox(&mut on, label).on_hover_text(&status).changed() {
@@ -3590,7 +3590,7 @@ impl ElecraftP3App {
                         self.set_feed(src, on);
                     }
                     let (dot, status) = self.feed_status(src);
-                    ui.colored_label(widgets::readable(dot), "●");
+                    widgets::dot(ui, dot);
                     ui.label(egui::RichText::new(status).small());
                 });
                 ui.label(
@@ -3618,7 +3618,7 @@ impl ElecraftP3App {
                         self.set_feed(src, on);
                     }
                     let (dot, _) = self.feed_status(src);
-                    ui.colored_label(widgets::readable(dot), "●");
+                    widgets::dot(ui, dot);
                 });
                 egui::Grid::new("cluster_grid")
                     .num_columns(2)
@@ -3691,7 +3691,7 @@ impl ElecraftP3App {
                         changed = true;
                     }
                     let (dot, status) = self.feed_status(spots::SpotSource::Cluster);
-                    ui.colored_label(widgets::readable(dot), "●");
+                    widgets::dot(ui, dot);
                     ui.label(egui::RichText::new(status).small());
                 });
                 egui::CollapsingHeader::new("Cluster activity log")
@@ -3738,7 +3738,7 @@ impl ElecraftP3App {
                         restart_pota = self.pota.is_running();
                     }
                     let (dot, status) = self.feed_status(spots::SpotSource::Pota);
-                    ui.colored_label(widgets::readable(dot), "●");
+                    widgets::dot(ui, dot);
                     ui.label(egui::RichText::new(status).small());
                 });
                 ui.label(
@@ -10739,7 +10739,7 @@ impl eframe::App for ElecraftP3App {
                         egui::Color32::from_rgb(220, 60, 60)
                     };
                     ui.label(egui::RichText::new(&status_msg).small().dim());
-                    ui.colored_label(widgets::readable(cat_dot), "●");
+                    widgets::dot(ui, cat_dot);
 
                     // Video capture status indicator (P3 only)
                     if self.config.p3_present {
@@ -10750,7 +10750,7 @@ impl eframe::App for ElecraftP3App {
                             egui::Color32::from_rgb(230, 150, 40)
                         };
                         ui.label(egui::RichText::new(&self.video_status_msg).small().dim());
-                        ui.colored_label(widgets::readable(vid_dot), "●");
+                        widgets::dot(ui, vid_dot);
                     } else if self.config.iq_active() {
                         ui.separator();
                         let (msg, ok) = self.iq.status();
@@ -10760,7 +10760,7 @@ impl eframe::App for ElecraftP3App {
                             egui::Color32::from_rgb(230, 150, 40)
                         };
                         ui.label(egui::RichText::new(msg).small().dim());
-                        ui.colored_label(widgets::readable(dot), "●");
+                        widgets::dot(ui, dot);
                     }
                 });
             });
