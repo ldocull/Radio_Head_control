@@ -925,8 +925,8 @@ near 20.6 MHz from folding onto the display.
      takes one Bluetooth connection at a time.
   2. Click **Scan**. The amp shows in **bold** as `XG_GPA100`. Click **Connect**.
 
-  The **AMP** button then turns the link on and off: green when linked, amber while
-  connecting. The app sends VFO A's frequency at once on a band change, and at most
+  The **AMP** button then turns the link on and off: green once the amp has been
+  heard from, amber before that (hover over it to see what it is doing). The app sends VFO A's frequency at once on a band change, and at most
   twice a second while tuning. **PTT over Bluetooth** also sends TX on and off; it
   arrives a little after the radio keys, so for digital modes and anything timing
   critical wire the amp's **KEY** jack to the radio's PTT output and leave it off.

@@ -10,16 +10,17 @@
 //! connected: GPA100-Server, an IC-705 or a phone app must let go of it first.
 
 use std::collections::VecDeque;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use btleplug::api::bleuuid::uuid_from_u16;
 use btleplug::api::{
     Central, CentralEvent, CharPropFlags, Characteristic, Manager as _, Peripheral as _,
-    ScanFilter, WriteType,
+    ScanFilter, ValueNotification, WriteType,
 };
 use btleplug::platform::{Adapter, Manager, Peripheral};
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{interval, sleep, timeout, Instant};
 use uuid::Uuid;
@@ -66,7 +67,8 @@ pub struct FoundDevice {
 #[derive(Default)]
 struct Status {
     link: AmpLink,
-    handshake: bool,
+    /// The amp has sent something since it was connected: the link works both ways
+    heard: bool,
     last_sent_hz: Option<u64>,
     devices: Vec<FoundDevice>,
     log: VecDeque<String>,
@@ -206,10 +208,11 @@ impl Amp {
         self.shared.lock().link.clone()
     }
 
-    /// Connected and the amp has finished its pairing handshake
+    /// Connected, and the amp has been heard from. (Not only its pairing handshake counts: it
+    /// was seen to follow the band without ever completing that.)
     pub fn is_ready(&self) -> bool {
         let s = self.shared.lock();
-        matches!(s.link, AmpLink::Connected(_)) && s.handshake
+        matches!(s.link, AmpLink::Connected(_)) && s.heard
     }
 
     pub fn devices(&self) -> Vec<FoundDevice> {
@@ -238,8 +241,9 @@ impl Amp {
                     .last_sent_hz
                     .and_then(|hz| crate::rigctl::band_of_hz(hz as i64))
                     .and_then(|b| crate::comms::band_name_of(Some(b)));
-                match (s.handshake, band) {
-                    (false, _) => format!("Connected to {}, waiting for the amp's handshake", a),
+                match (s.heard, band) {
+                    (false, Some(b)) => format!("Connected to {}, sending band {} (the amp has not answered yet)", a, b),
+                    (false, None) => format!("Connected to {} (the amp has not answered yet)", a),
                     (true, Some(b)) => format!("Linked to {}, band {}", a, b),
                     (true, None) => format!("Linked to {}", a),
                 }
@@ -315,10 +319,13 @@ async fn scan(central: &Adapter, shared: &Shared) -> Result<(), String> {
     Ok(())
 }
 
+/// What the amp sends
+type Notes = Pin<Box<dyn Stream<Item = ValueNotification> + Send>>;
+
 async fn find_and_connect(
     central: &Adapter,
     address: &str,
-) -> Result<(Peripheral, Characteristic), String> {
+) -> Result<(Peripheral, Characteristic, Notes), String> {
     central
         .start_scan(ScanFilter::default())
         .await
@@ -359,12 +366,15 @@ async fn find_and_connect(
         .into_iter()
         .find(|c| c.uuid == CHAR_UUID && c.service_uuid == SERVICE_UUID)
         .ok_or_else(|| "FFE0/FFE1 serial service not found: is this a GPA100?".to_string())?;
+    // Listening before it may speak: what comes before that is lost, and the amp may well send
+    // its handshake at once
+    let notes = peripheral.notifications().await.map_err(|e| e.to_string())?;
     if ch.properties.contains(CharPropFlags::NOTIFY)
         || ch.properties.contains(CharPropFlags::INDICATE)
     {
         peripheral.subscribe(&ch).await.map_err(|e| e.to_string())?;
     }
-    Ok((peripheral, ch))
+    Ok((peripheral, ch, notes))
 }
 
 async fn write(p: &Peripheral, ch: &Characteristic, frame: &[u8]) -> Result<(), String> {
@@ -405,19 +415,32 @@ pub(crate) fn send_freq(freq_hz: Option<u64>, last_hz: &mut Option<u64>, last_se
     }
 }
 
+/// For the activity log
+fn says(req: &AmpRequest) -> String {
+    match req {
+        AmpRequest::ReadFrequency { .. } => "amp asks for the frequency".into(),
+        AmpRequest::ReadTxState { .. } => "amp asks whether the radio transmits".into(),
+        AmpRequest::ReadTransceiverId { .. } => "amp asks which radio this is".into(),
+        AmpRequest::Handshake { cmd: 0x63 } => "amp handshake complete".into(),
+        AmpRequest::Handshake { cmd } => format!("amp handshake, step {cmd:02X}"),
+        AmpRequest::Unknown(f) => format!("amp sent unknown frame {}", civ::hex(f)),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn session(
     central: &Adapter,
     p: &Peripheral,
     ch: &Characteristic,
+    mut notifications: Notes,
     report_ptt: &mut bool,
     shared: &Shared,
     rig: &mut watch::Receiver<RigFeed>,
     cmds: &mut mpsc::UnboundedReceiver<AmpCommand>,
 ) -> Result<SessionEnd, String> {
-    let mut notifications = p.notifications().await.map_err(|e| e.to_string())?;
     let mut events = central.events().await.map_err(|e| e.to_string())?;
     let mut parser = FrameParser::default();
+    let mut logged = Vec::new();
     let mut health = interval(Duration::from_secs(2));
     // Catches the last frequency of a tune that was held back by FREQ_MIN_GAP
     let mut freq_tick = interval(FREQ_MIN_GAP);
@@ -443,15 +466,16 @@ async fn session(
                 }
                 for frame in parser.push(&n.value) {
                     let req = civ::parse_request(&frame);
-                    match &req {
-                        AmpRequest::Handshake { cmd: 0x63 } => {
-                            shared.lock().handshake = true;
-                            shared.log("amp handshake complete");
-                        }
-                        AmpRequest::Unknown(f) => {
-                            shared.log(format!("amp sent unknown frame {}", civ::hex(f)))
-                        }
-                        _ => {}
+                    if req.is_from_amp() {
+                        shared.lock().heard = true;
+                    }
+                    // (each kind once per connection: it may ask several times a second)
+                    let what = says(&req);
+                    if matches!(req, AmpRequest::Unknown(_)) {
+                        shared.log(what);
+                    } else if !logged.contains(&what) {
+                        shared.log(what.clone());
+                        logged.push(what);
                     }
                     let state = *rig.borrow();
                     let ptt = *report_ptt && state.ptt;
@@ -550,20 +574,20 @@ async fn run(
 
         shared.lock().link = AmpLink::Connecting(addr.clone());
         let end = match find_and_connect(&central, &addr).await {
-            Ok((p, ch)) => {
+            Ok((p, ch, notes)) => {
                 shared.log(format!("connected to amp {}", addr));
                 {
                     let mut s = shared.lock();
                     s.link = AmpLink::Connected(addr.clone());
-                    s.handshake = false;
+                    s.heard = false;
                 }
                 let end =
-                    session(&central, &p, &ch, &mut report_ptt, &shared, &mut rig, &mut cmds)
+                    session(&central, &p, &ch, notes, &mut report_ptt, &shared, &mut rig, &mut cmds)
                         .await;
                 let _ = p.disconnect().await;
                 {
                     let mut s = shared.lock();
-                    s.handshake = false;
+                    s.heard = false;
                     s.last_sent_hz = None;
                 }
                 end.unwrap_or_else(|e| {
