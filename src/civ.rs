@@ -126,6 +126,17 @@ pub enum AmpRequest {
     Unknown(Vec<u8>),
 }
 
+impl AmpRequest {
+    /// The amp speaking to the radio: anything understood, or any other frame with the radio's
+    /// address on it. (Not an echo of what was sent to the amp, nor noise.)
+    pub fn is_from_amp(&self) -> bool {
+        match self {
+            AmpRequest::Unknown(f) => f.starts_with(&[PREAMBLE, PREAMBLE, RADIO_ADDR]),
+            _ => true,
+        }
+    }
+}
+
 pub fn parse_request(frame: &[u8]) -> AmpRequest {
     match frame {
         [PREAMBLE, HANDSHAKE_MARK, 0x00, cmd, ..] => AmpRequest::Handshake { cmd: *cmd },
@@ -207,6 +218,17 @@ mod tests {
         assert_eq!(frames.len(), 2);
         assert_eq!(parse_request(&frames[0]), AmpRequest::ReadFrequency { from: 0xE0 });
         assert_eq!(parse_request(&frames[1]), AmpRequest::ReadTxState { from: 0xE0 });
+    }
+
+    #[test]
+    fn what_shows_that_the_amp_is_there() {
+        let from_amp = |f: &[u8]| parse_request(f).is_from_amp();
+        assert!(from_amp(&[0xFE, 0xFE, 0xA4, 0xE0, 0x03, 0xFD])); // asks the frequency
+        assert!(from_amp(&[0xFE, 0xF1, 0x00, 0x61, 0xFD])); // a handshake step
+        assert!(from_amp(&[0xFE, 0xFE, 0xA4, 0xE0, 0xFB, 0xFD])); // "OK"
+        // Our own frames coming back say nothing about the amp
+        assert!(!from_amp(&frequency_frame(CONTROLLER_ADDR, 7_074_000)));
+        assert!(!from_amp(&tx_state_frame(CONTROLLER_ADDR, true)));
     }
 
     #[test]

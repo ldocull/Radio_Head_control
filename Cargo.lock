@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "Radio_Head"
-version = "2.10.6"
+version = "2.10.7"
 dependencies = [
  "btleplug",
  "cpal",
